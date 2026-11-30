@@ -1,4 +1,4 @@
-"""Apply a bulk Wazuh CTI snapshot to the local DEB passport catalog."""
+"""Apply a bulk Wazuh CTI snapshot to the local Linux passport catalog."""
 
 import json
 import logging
@@ -213,7 +213,7 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
                     offset = int(member[1])
                     if not check_offset(offset, scope):
                         return f"Снимок Wazuh CTI {offset} уже применён к этому набору паспортов."
-                report(40, "filter", "Отбор CVE для Ubuntu и Debian.", force=True)
+                report(40, "filter", "Отбор CVE по инвентарю Linux.", force=True)
                 with archive.open(members[0]) as stream:
                     entries, seen, failures = collect_snapshot(
                         stream, targets, inventory, cancel,

@@ -1,8 +1,10 @@
-"""Match local Ubuntu and Debian package inventories against local CTI rules."""
+"""Match local Linux package inventories against local Wazuh CTI rules."""
 
 import re
 import subprocess
 from collections import defaultdict
+from ctypes import CDLL, c_char_p, c_int, c_void_p
+from ctypes.util import find_library
 from datetime import datetime
 from functools import lru_cache
 from threading import Event
@@ -14,13 +16,21 @@ from ..persistence import connection, schema
 from ..repositories.asset_cards import wazuh_match
 
 PLATFORMS = {
+    ("ubuntu", "20.04"): ("canonical", "focal"),
     ("ubuntu", "22.04"): ("canonical", "jammy"),
     ("ubuntu", "24.04"): ("canonical", "noble"),
     ("ubuntu", "26.04"): ("canonical", "resolute"),
     ("debian", "12"): ("debian", "bookworm"),
+    ("debian", "13"): ("debian", "trixie"),
+    ("almalinux", "9"): ("almalinux", "cpe:/o:almalinux:almalinux:9"),
+    # Wazuh uses the Red Hat 7 feed for CentOS 7.
+    ("centos", "7"): ("redhat", "cpe:/o:redhat:enterprise_linux:7"),
 }
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+RPM_PACKAGE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_+.-]*")
+RPM_VENDORS = {"almalinux", "redhat"}
 VERSION = re.compile(r"(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~:-]*")
+RPM_VERSION = re.compile(r"(?:[0-9]+:)?[a-zA-Z0-9._+~^]+(?:-[a-zA-Z0-9._+~^]+)?")
 STATUSES = {"affected": True, "unaffected": False, "unknown": None}
 PackageRule = tuple[str, str, str, str, list[dict[str, Any]]]
 
@@ -43,12 +53,13 @@ def extract_rules(providers: list[Any]) -> list[PackageRule]:
         allowed = {release for source, release in PLATFORMS.values() if source == vendor}
         if not allowed:
             continue
+        package_pattern = RPM_PACKAGE if vendor in RPM_VENDORS else PACKAGE
         for item in provider.get("affected") or []:
             if not isinstance(item, dict) or item.get("vendor") != vendor:
                 continue
             package = item.get("product")
             platforms = item.get("platforms")
-            if not isinstance(package, str) or not PACKAGE.fullmatch(package) or not isinstance(platforms, list):
+            if not isinstance(package, str) or not package_pattern.fullmatch(package) or not isinstance(platforms, list):
                 continue
             versions = item.get("versions", [])
             if not isinstance(versions, list) or any(not isinstance(rule, dict) for rule in versions):
@@ -77,20 +88,54 @@ def _compare(version: str, operator: str, bound: str) -> bool | None:
     return result.returncode == 0 if result.returncode in (0, 1) and not result.stderr else None
 
 
-def applies_to_version(version: str, default: str, rules: list[dict[str, Any]]) -> bool | None:
-    if not VERSION.fullmatch(version):
+@lru_cache(maxsize=1)
+def _rpm_library() -> CDLL:
+    library = CDLL(find_library("rpm") or "librpm.so")
+    library.rpmverParse.argtypes = [c_char_p]
+    library.rpmverParse.restype = c_void_p
+    library.rpmverCmp.argtypes = [c_void_p, c_void_p]
+    library.rpmverCmp.restype = c_int
+    library.rpmverFree.argtypes = [c_void_p]
+    library.rpmverFree.restype = c_void_p
+    return library
+
+
+@lru_cache(maxsize=16384)
+def _compare_rpm(version: str, operator: str, bound: str) -> bool | None:
+    if not RPM_VERSION.fullmatch(version) or not RPM_VERSION.fullmatch(bound):
+        return None
+    library = _rpm_library()
+    installed = library.rpmverParse(version.encode())
+    limit = library.rpmverParse(bound.encode())
+    try:
+        if not installed or not limit:
+            return None
+        result = library.rpmverCmp(installed, limit)
+        return {"eq": result == 0, "ge": result >= 0, "lt": result < 0, "le": result <= 0}[operator]
+    finally:
+        if installed:
+            library.rpmverFree(installed)
+        if limit:
+            library.rpmverFree(limit)
+
+
+def applies_to_version(version: str, default: str, rules: list[dict[str, Any]], *, rpm: bool = False) -> bool | None:
+    version_pattern = RPM_VERSION if rpm else VERSION
+    compare = _compare_rpm if rpm else _compare
+    version_types = ("rpm",) if rpm else (None, "deb", "custom")
+    if not version_pattern.fullmatch(version):
         return None
     matches = set()
     for rule in rules:
         lower = rule.get("version")
         upper = rule.get("lessThan", rule.get("lessThanOrEqual"))
         if (not isinstance(lower, str) or rule.get("changes")
-                or rule.get("versionType") not in (None, "deb", "custom")
+                or rule.get("versionType") not in version_types
                 or ("lessThan" in rule and "lessThanOrEqual" in rule)
                 or (upper is not None and not isinstance(upper, str))):
             return None
-        after = _compare(version, "ge" if upper is not None else "eq", lower)
-        before = True if upper == "*" or upper is None else _compare(
+        after = compare(version, "ge" if upper is not None else "eq", lower)
+        before = True if upper == "*" or upper is None else compare(
             version, "lt" if "lessThan" in rule else "le", upper,
         )
         if after is None or before is None:
@@ -124,6 +169,7 @@ def _assess_asset(
         if name and version:
             packages[name].add(version)
     rules = wazuh_match.read_rules(conn, *platform, sorted(packages)) if platform and packages else []
+    rpm = platform is not None and platform[0] in RPM_VENDORS
     by_package = defaultdict(list)
     for rule in rules:
         by_package[rule["package_name"], rule["passport_id"]].append(rule)
@@ -134,7 +180,10 @@ def _assess_asset(
         if stop is not None and stop.is_set():
             return None
         for version in sorted(packages[package]):
-            outcomes = {applies_to_version(version, row["default_status"], row["versions"]) for row in applicable}
+            outcomes = {
+                applies_to_version(version, row["default_status"], row["versions"], rpm=rpm)
+                for row in applicable
+            }
             if outcomes == {True}:
                 matches.append({
                     "passport_id": passport_id, "cve": passport_id.split(":", 1)[1],
