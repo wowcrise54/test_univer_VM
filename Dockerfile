@@ -11,6 +11,8 @@ RUN npm config set registry "${NPM_REGISTRY}" \
 
 FROM python:3.14-slim
 
+RUN apt-get update && apt-get install -y --no-install-recommends rpm && rm -rf /var/lib/apt/lists/*
+
 ARG PIP_INDEX_URL=https://nexus.utmn.ru/repository/pypi-proxy/simple
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

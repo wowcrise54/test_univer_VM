@@ -22,7 +22,9 @@ def inventory_package_names() -> list[dict[str, Any]]:
               ON item.asset_id = collection.asset_id AND item.collection_path = collection.path
             WHERE item.object_type IN (
                 'OperatingSystem.UNIX.Linux.Debian.UbuntuPackage',
-                'OperatingSystem.UNIX.Linux.Debian.DebianPackage'
+                'OperatingSystem.UNIX.Linux.Debian.DebianPackage',
+                'OperatingSystem.UNIX.Linux.Redhat.AlmaLinuxPackage',
+                'OperatingSystem.UNIX.Linux.Redhat.CentosPackage'
             )
             """
         ).fetchall()
@@ -49,6 +51,8 @@ def read_inventory(conn: psycopg.Connection[dict[str, Any]], asset_id: str) -> d
               AND item.object_type = CASE lower(trim(card.os_name))
                   WHEN 'ubuntu' THEN 'OperatingSystem.UNIX.Linux.Debian.UbuntuPackage'
                   WHEN 'debian' THEN 'OperatingSystem.UNIX.Linux.Debian.DebianPackage'
+                  WHEN 'almalinux' THEN 'OperatingSystem.UNIX.Linux.Redhat.AlmaLinuxPackage'
+                  WHEN 'centos' THEN 'OperatingSystem.UNIX.Linux.Redhat.CentosPackage'
               END
             GROUP BY collection.path, collection.truncated,
                      collection.reported_count, collection.fetched_count
@@ -93,7 +97,7 @@ def due_asset_ids(after: str, cutoff: datetime, limit: int) -> list[str]:
             FROM asset_cards AS card
             LEFT JOIN wazuh_asset_assessments AS assessment USING (asset_id)
             WHERE card.asset_id > %s
-              AND lower(trim(card.os_name)) IN ('ubuntu', 'debian')
+              AND lower(trim(card.os_name)) IN ('ubuntu', 'debian', 'almalinux', 'centos')
               AND (assessment.inventory_at IS DISTINCT FROM card.last_seen
                    OR assessment.checked_at < %s)
             ORDER BY card.asset_id
@@ -120,7 +124,7 @@ def claim_due_asset(conn: psycopg.Connection[dict[str, Any]], asset_id: str, cut
         FROM asset_cards AS card
         LEFT JOIN wazuh_asset_assessments AS assessment USING (asset_id)
         WHERE card.asset_id = %s
-          AND lower(trim(card.os_name)) IN ('ubuntu', 'debian')
+          AND lower(trim(card.os_name)) IN ('ubuntu', 'debian', 'almalinux', 'centos')
           AND (assessment.inventory_at IS DISTINCT FROM card.last_seen
                OR assessment.checked_at < %s)
         """,
