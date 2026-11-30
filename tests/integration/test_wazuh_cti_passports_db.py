@@ -119,7 +119,8 @@ def test_bulk_snapshot_updates_local_passports_once_and_reports_invalid_records(
     inbox.mkdir()
     local_zip = inbox / "cves.zip"
     new_cve = "CVE-2025-1003"
-    db.upsert_vulnerability_passports([{"internal_id": "mpvm-new", "cves": [new_cve]}])
+    inventory = [{"os_name": "Ubuntu", "os_version": "24.04", "package": "example"}]
+    monkeypatch.setattr(wazuh_snapshot, "inventory_package_names", lambda: inventory)
     payload["cveMetadata"]["cveId"] = new_cve
 
     def write_local_snapshot(offset):
@@ -130,13 +131,19 @@ def test_bulk_snapshot_updates_local_passports_once_and_reports_invalid_records(
             )
 
     write_local_snapshot(4)
+    no_match = run_job()
+    assert no_match["status"] == "completed"
+    assert db.get_vulnerability_passport("wazuh-cti:" + new_cve) is None
+    inventory.append({"os_name": "Debian", "os_version": "12", "package": "example"})
     job = run_job()
     assert job["status"] == "completed"
     assert job["result"]["snapshot"]["offset"] == 4
     assert job["result"]["wazuh_cti"]["created"] == 1
     assert job["result"]["wazuh_cti"]["updated"] == 1
     assert db.get_vulnerability_passport("wazuh-cti:" + new_cve)["raw_detail"]["cves"] == [new_cve]
-    assert run_job()["result"]["snapshot"]["offset"] == 4
+    repeated = run_job()
+    assert repeated["result"]["snapshot"]["offset"] == 4
+    assert "уже применён" in repeated["message"]
     second_zip = inbox / "second.zip"
     second_zip.touch()
     assert "только один ZIP" in run_job()["message"]
