@@ -6,6 +6,7 @@ from threading import Event
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import psycopg
 import pytest
 from fastapi import BackgroundTasks, HTTPException
 from fastapi.testclient import TestClient
@@ -14,9 +15,10 @@ from openpyxl import load_workbook
 from app import db, main
 from app.api.asset_cards import local_asset_wazuh_cti_matches
 from app.api.passports import create_vulnerability_passport_refresh_job, export_wazuh_refresh_errors
+from app.persistence import locks
 from app.repositories import passport_refresh
+from app.repositories.passports.wazuh_cti import create_passports, iter_refresh_failures, save_snapshot_batch
 from app.repositories.vulnerabilities import VulnerabilityAnalyticsRepository
-from app.repositories.passports.wazuh_cti import create_passports, iter_refresh_failures
 from app.services import wazuh_cti, wazuh_snapshot
 from app.services.wazuh_asset_match import assess_asset
 from app.services.wazuh_asset_scheduler import reconcile_due_assets
@@ -319,6 +321,33 @@ def test_wazuh_passport_is_unique_and_caches_cti(test_db, monkeypatch):
     assert local_asset_wazuh_cti_matches("linux-test")["matches"] == result["matches"]
     reconcile_due_assets(Event())
     assert local_asset_wazuh_cti_matches("linux-test")["matches"] == []
+
+    parsed = wazuh_cti.summarize_record(cve, document)
+    assert parsed is not None
+    snapshot_detail, rules = parsed
+    assert save_snapshot_batch([(passport_id, snapshot_detail, rules)]) == 0
+    before_reset = local_asset_wazuh_cti_matches("linux-test")
+    assert before_reset["checked_at"]
+
+    document["containers"]["cna"]["affected"][0]["versions"][0]["lessThan"] = "2.0-3"
+    parsed = wazuh_cti.summarize_record(cve, document)
+    assert parsed is not None
+    snapshot_detail, rules = parsed
+    snapshot_detail["rules_hash"] = "changed"
+    vendor, release, package, _, versions = rules[0]
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        save_snapshot_batch([(passport_id, snapshot_detail, [(vendor, release, package, None, versions)])])
+    assert local_asset_wazuh_cti_matches("linux-test") == before_reset
+    assert save_snapshot_batch([(passport_id, snapshot_detail, rules)]) == 1
+    assert local_asset_wazuh_cti_matches("linux-test")["pending"]
+    with db.connect() as conn:
+        locks._lock_vulnerability_passport_writes(conn)
+        reconcile_due_assets(Event())
+        assert local_asset_wazuh_cti_matches("linux-test")["pending"]
+    reconcile_due_assets(Event())
+    recalculated = local_asset_wazuh_cti_matches("linux-test")
+    assert recalculated["checked_at"]
+    assert {match["version"] for match in recalculated["matches"]} == {"2.0-1", "2.0-2"}
 
     def unavailable(*args, **kwargs):
         raise wazuh_cti.requests.Timeout
