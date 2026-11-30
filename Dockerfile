@@ -11,6 +11,11 @@ RUN npm config set registry "${NPM_REGISTRY}" \
 
 FROM python:3.14-slim
 
+RUN sed -i \
+    -e 's|^URIs: http://deb.debian.org/debian-security$|URIs: https://nexus.utmn.ru/repository/apt_proxy_debian_security/|' \
+    -e 's|^URIs: http://deb.debian.org/debian$|URIs: https://nexus.utmn.ru/repository/apt_proxy_debian/|' \
+    /etc/apt/sources.list.d/debian.sources
+
 RUN apt-get update && apt-get install -y --no-install-recommends rpm && rm -rf /var/lib/apt/lists/*
 
 ARG PIP_INDEX_URL=https://nexus.utmn.ru/repository/pypi-proxy/simple
