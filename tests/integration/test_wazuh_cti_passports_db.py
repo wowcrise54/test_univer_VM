@@ -58,6 +58,8 @@ def test_bulk_snapshot_updates_local_passports_once_and_reports_invalid_records(
 
     monkeypatch.setattr(wazuh_snapshot.requests.Session, "get", get)
     monkeypatch.setattr(wazuh_snapshot, "SNAPSHOT_CACHE", tmp_path)
+    inbox = tmp_path / "inbox"
+    monkeypatch.setattr(wazuh_snapshot, "SNAPSHOT_INBOX", inbox)
 
     def run_job():
         tasks = BackgroundTasks()
@@ -114,29 +116,36 @@ def test_bulk_snapshot_updates_local_passports_once_and_reports_invalid_records(
     assert fallback_job["result"]["wazuh_cti"]["updated"] == 2
     assert len(fallback_requests) == 2
 
-    payload["containers"]["cna"]["affected"][0]["versions"][0]["lessThan"] = "3"
-    with ZipFile(archive_bytes := io.BytesIO(), "w") as archive:
-        archive.writestr("snapshot.json", json.dumps(records[0]))
-    client = TestClient(main.app)
-    path = "/api/vulnerability-passports/refresh-jobs/wazuh-snapshot"
+    inbox.mkdir()
+    local_zip = inbox / "cves.zip"
+    new_cve = "CVE-2025-1003"
+    db.upsert_vulnerability_passports([{"internal_id": "mpvm-new", "cves": [new_cve]}])
+    payload["cveMetadata"]["cveId"] = new_cve
 
-    def upload(offset, content):
-        return client.post(path, data={"offset": str(offset)}, files={"file": ("snapshot.zip", content)})
+    def write_local_snapshot(offset):
+        with ZipFile(local_zip, "w") as archive:
+            archive.writestr(
+                f"vd_1.0.0_vd_4.8.0_{offset}_1748864308.json",
+                json.dumps({"name": new_cve, "payload": payload}),
+            )
 
-    with patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": "viewer"}):
-        assert upload(4, archive_bytes.getvalue()).status_code == 403
-    with patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": "admin"}):
-        response = upload(4, archive_bytes.getvalue())
-        assert response.status_code == 202
-        job = passport_refresh.get(response.json()["job"]["operation_id"])
-        assert job["status"] == "completed"
-        assert job["result"]["snapshot"]["offset"] == 4
-        assert job["result"]["wazuh_cti"]["updated"] == 1
-        for offset, content in [(1, archive_bytes.getvalue()), (5, b"invalid zip")]:
-            response = upload(offset, content)
-            assert response.status_code == 202
-            job = passport_refresh.get(response.json()["job"]["operation_id"])
-            assert job["status"] == "failed"
+    write_local_snapshot(4)
+    job = run_job()
+    assert job["status"] == "completed"
+    assert job["result"]["snapshot"]["offset"] == 4
+    assert job["result"]["wazuh_cti"]["created"] == 1
+    assert job["result"]["wazuh_cti"]["updated"] == 1
+    assert db.get_vulnerability_passport("wazuh-cti:" + new_cve)["raw_detail"]["cves"] == [new_cve]
+    assert run_job()["result"]["snapshot"]["offset"] == 4
+    second_zip = inbox / "second.zip"
+    second_zip.touch()
+    assert "только один ZIP" in run_job()["message"]
+    second_zip.unlink()
+    write_local_snapshot(1)
+    assert run_job()["status"] == "failed"
+    local_zip.write_bytes(b"invalid zip")
+    assert run_job()["status"] == "failed"
+    assert local_zip.read_bytes() == b"invalid zip"
     assert len(fallback_requests) == 2
     assert len(downloads) == 2
 

@@ -36,6 +36,7 @@ output/diagnostics/
 output/coverage-*/
 output/coverage-*.json
 output/playwright/
+/output/wazuh-snapshots/
 output/preset_sql_regression.py
 
 # Docker test containers (compose.test.yml) state and reports
