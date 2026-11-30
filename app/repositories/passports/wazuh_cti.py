@@ -61,7 +61,7 @@ def refresh_candidates(ttl_hours: int) -> tuple[list[str], int]:
     return due, len(rows) - len(due)
 
 
-def snapshot_targets() -> dict[str, bool]:
+def snapshot_targets(*, include_observed: bool = False) -> dict[str, bool]:
     schema.init_db()
     with connection.connect() as conn:
         rows = conn.execute(
@@ -71,8 +71,18 @@ def snapshot_targets() -> dict[str, bool]:
                            WHERE passport_id = vulnerability_passports.internal_id) AS has_rules
             FROM vulnerability_passports
             WHERE internal_id ~ '^wazuh-cti:CVE-[0-9]{4}-[0-9]{4,}$'
+            UNION ALL
+            SELECT DISTINCT 'wazuh-cti:' || observed.cve_name, FALSE
+            FROM vulnerability_passport_cves AS observed
+            WHERE %s AND observed.cve_name ~ '^CVE-[0-9]{4}-[0-9]{4,}$'
+              AND observed.passport_internal_id NOT LIKE 'wazuh-cti:%%'
+              AND NOT EXISTS (
+                  SELECT 1 FROM vulnerability_passports
+                  WHERE internal_id = 'wazuh-cti:' || observed.cve_name
+              )
             ORDER BY internal_id
             """,
+            (include_observed,),
         ).fetchall()
     return {row["internal_id"].removeprefix("wazuh-cti:"): row["has_rules"] for row in rows}
 

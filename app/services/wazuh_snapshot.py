@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import IO, Any, BinaryIO
+from typing import IO, Any
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
 from zlib import error as ZipDecodeError
@@ -22,6 +22,7 @@ from ..diagnostics import log_event
 from ..repositories import passport_refresh
 from ..repositories.asset_cards.wazuh_match import inventory_package_names
 from ..repositories.passports.wazuh_cti import (
+    create_passports,
     newer_snapshot_recorded,
     record_refresh_failures,
     save_snapshot_batch,
@@ -37,6 +38,8 @@ CATALOG_URL = "https://cti.wazuh.com/api/v1/catalog/contexts/vd_1.0.0/consumers/
 CVE_LINE = re.compile(rb'^\s*\{\s*"name"\s*:\s*"(CVE-[0-9]{4}-[0-9]{4,})"')
 BATCH_SIZE = 500
 SNAPSHOT_CACHE = Path("output/wazuh-cti")
+SNAPSHOT_INBOX = Path("output/wazuh-snapshots")
+SNAPSHOT_MEMBER = re.compile(r"vd_1\.0\.0_vd_4\.8\.0_([0-9]{1,18})_[0-9]+\.json")
 
 
 def collect_snapshot(
@@ -107,13 +110,12 @@ def snapshot_metadata(session: requests.Session) -> tuple[int, str]:
     return offset, url
 
 
-def refresh_local_passports(
-    operation_id: str, cancel: Event, upload: tuple[int, BinaryIO] | None = None,
-) -> None:
+def refresh_local_passports(operation_id: str, cancel: Event) -> None:
     counts = {"total": 0, "updated": 0, "failed": 0, "unchanged": 0, "outside_scope": 0, "not_in_snapshot": 0}
     checkpoint: dict[str, int | str] = {}
     progress = 0
     last_report = 0.0
+    server_archives: list[Path] = []
 
     def report(percent: int, stage: str, message: str, *, force: bool = False) -> None:
         nonlocal progress, last_report
@@ -162,37 +164,50 @@ def refresh_local_passports(
                 raise SnapshotUnavailable("Не удалось сохранить ZIP Wazuh CTI.") from exc
 
     def apply_snapshot() -> str:
-        targets = snapshot_targets()
+        if len(server_archives) > 1:
+            raise SnapshotUnavailable("В папке снимков Wazuh CTI должен быть только один ZIP.")
+        targets = snapshot_targets(include_observed=bool(server_archives))
         counts["total"] = len(targets)
         if not targets:
             return "Локальных паспортов Wazuh CTI нет."
         scope = sha256(json.dumps([list(targets), sorted(PLATFORMS.items())]).encode()).hexdigest()
-        archive_source: Path | BinaryIO | None
-        if upload is None:
-            offset, archive_source = fetch_snapshot(scope)
+        archive_source: Path | None
+        if server_archives:
+            archive_source = server_archives[0]
+            if archive_source.is_symlink() or not archive_source.is_file():
+                raise SnapshotUnavailable("ZIP-снимок Wazuh CTI должен быть обычным файлом.")
+            report(3, "snapshot", "Найден ZIP-снимок Wazuh CTI на сервере.", force=True)
         else:
-            offset, file = upload
-            archive_source = file if check_offset(offset, scope) else None
-        if archive_source is None:
-            return f"Снимок Wazuh CTI {offset} уже применён к этому набору паспортов."
-        report(40, "filter", "Отбор CVE для Ubuntu и Debian.", force=True)
-        inventory = {
-            (*platform, row["package"])
-            for row in inventory_package_names() if row["package"]
-            if (platform := platform_for(row["os_name"], row["os_version"]))
-        }
+            offset, archive_source = fetch_snapshot(scope)
+            if archive_source is None:
+                return f"Снимок Wazuh CTI {offset} уже применён к этому набору паспортов."
         try:
             with ZipFile(archive_source) as archive:
                 members = [name for name in archive.namelist() if name.endswith(".json")]
                 if len(members) != 1:
                     raise ValueError("Снимок должен содержать один JSON-файл.")
+                if server_archives:
+                    member = SNAPSHOT_MEMBER.fullmatch(members[0])
+                    if member is None:
+                        raise SnapshotUnavailable("В имени JSON отсутствует номер снимка Wazuh CTI.")
+                    offset = int(member[1])
+                    if not check_offset(offset, scope):
+                        return f"Снимок Wazuh CTI {offset} уже применён к этому набору паспортов."
+                report(40, "filter", "Отбор CVE для Ubuntu и Debian.", force=True)
+                inventory = {
+                    (*platform, row["package"])
+                    for row in inventory_package_names() if row["package"]
+                    if (platform := platform_for(row["os_name"], row["os_version"]))
+                }
                 with archive.open(members[0]) as stream:
                     entries, seen, failures = collect_snapshot(
                         stream, targets, inventory, cancel,
                         lambda: report(40, "filter", "Чтение и отбор CVE из снимка Wazuh CTI."),
                     )
+        except OSError as exc:
+            raise SnapshotUnavailable("Не удалось прочитать ZIP-снимок Wazuh CTI.") from exc
         except (BadZipFile, ZipDecodeError, EOFError, ValueError, RuntimeError) as exc:
-            if isinstance(archive_source, Path):
+            if not server_archives:
                 archive_source.unlink(missing_ok=True)
             raise SnapshotUnavailable("ZIP Wazuh CTI повреждён или имеет неожиданный формат.") from exc
         counts["not_in_snapshot"] = len(targets) - seen
@@ -205,6 +220,8 @@ def refresh_local_passports(
             counts["failed"] += len(batch)
         checkpoint.update(offset=offset, scope=scope)
         report(60, "save", f"Отобрано {len(entries)} паспортов для записи правил.", force=True)
+        if server_archives:
+            counts["created"] = create_passports()
         for start in range(0, len(entries), BATCH_SIZE):
             if cancel.is_set():
                 raise SnapshotCancelled
@@ -214,12 +231,14 @@ def refresh_local_passports(
             counts["unchanged"] += len(batch_entries) - changed
             processed = start + len(batch_entries)
             report(60 + 39 * processed // len(entries), "save", f"Проверено для записи {processed} из {len(entries)} паспортов.")
-        return (f"Wazuh CTI: обновлено {counts['updated']}, без изменений {counts['unchanged']}, "
+        created_summary = f"создано {counts['created']}, " if server_archives else ""
+        return (f"Wazuh CTI: {created_summary}обновлено {counts['updated']}, без изменений {counts['unchanged']}, "
                 f"вне охвата {counts['outside_scope']}, нет в снимке {counts['not_in_snapshot']}, ошибок {counts['failed']}.")
 
     try:
         if cancel.is_set():
             raise SnapshotCancelled
+        server_archives = list(SNAPSHOT_INBOX.glob("*.zip"))
         message = apply_snapshot()
         if cancel.is_set():
             raise SnapshotCancelled
@@ -235,7 +254,7 @@ def refresh_local_passports(
                 message="Обновление Wazuh CTI остановлено.", result={"wazuh_cti": counts},
             )
             return
-        if upload is None:
+        if not server_archives:
             passport_refresh.update(
                 operation_id, status="running", stage="wazuh-cti-fallback", percent=progress,
                 message=f"{exc} Переключение на per-CVE.", result={"wazuh_cti": counts, "mode": "per-cve"},
