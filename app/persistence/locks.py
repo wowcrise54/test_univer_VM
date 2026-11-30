@@ -48,3 +48,14 @@ def _lock_vulnerability_passport_writes(
         _VULNERABILITY_PASSPORT_WRITE_LOCK,
     )
     conn.execute("SELECT set_config('statement_timeout', %s, true)", (previous_value,))
+
+
+def try_lock_vulnerability_passport_reads(
+    conn: psycopg.Connection[dict[str, Any]],
+) -> bool:
+    """Keep a derived write based on passport data consistent with catalog writes."""
+    row = conn.execute(
+        "SELECT pg_try_advisory_xact_lock_shared(%s, %s) AS acquired",
+        _VULNERABILITY_PASSPORT_WRITE_LOCK,
+    ).fetchone()
+    return bool(row and row["acquired"])

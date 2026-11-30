@@ -6,7 +6,7 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
-from ...persistence import connection
+from ...persistence import connection, locks
 
 
 def inventory_package_names() -> list[dict[str, Any]]:
@@ -105,6 +105,9 @@ def due_asset_ids(after: str, cutoff: datetime, limit: int) -> list[str]:
 
 
 def claim_due_asset(conn: psycopg.Connection[dict[str, Any]], asset_id: str, cutoff: datetime) -> bool:
+    # A worker must not publish findings based on rules from before a batch reset.
+    if not locks.try_lock_vulnerability_passport_reads(conn):
+        return False
     claim = conn.execute(
         "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS acquired",
         (f"wazuh-asset-assessment:{asset_id}",),

@@ -161,6 +161,8 @@ def save_snapshot_batch(
                         """,
                         values,
                     )
+            # Reset assessments in the same transaction as the new rules.
+            conn.execute("DELETE FROM wazuh_asset_assessments")
     if changed_ids:
         invalidate_passport_totals()
     return len(changed_ids)
