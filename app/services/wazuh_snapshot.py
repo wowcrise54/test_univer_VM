@@ -1,4 +1,4 @@
-"""Apply the official bulk CTI snapshot to existing local DEB passports."""
+"""Apply a bulk Wazuh CTI snapshot to the local DEB passport catalog."""
 
 import json
 import logging
@@ -48,6 +48,8 @@ def collect_snapshot(
     inventory: set[tuple[str, str, str]],
     cancel: Event,
     tick: Callable[[], None],
+    *,
+    discover_installed: bool = False,
 ):
     records: dict[str, tuple[str, dict[str, Any], list[PackageRule]]] = {}
     failures = {}
@@ -62,26 +64,32 @@ def collect_snapshot(
         if not match:
             continue
         cve = match[1].decode("ascii")
-        if found_schema and cve not in targets:
+        known = cve in targets
+        if found_schema and not known and not discover_installed:
             continue
         passport_id = f"wazuh-cti:{cve}"
         try:
             payload = json.loads(line)["payload"]
             parsed = summarize_record(cve, payload, require_rules=not targets.get(cve))
         except (HTTPException, KeyError, TypeError, ValueError):
-            if cve in targets:
+            if known:
                 observed.add(cve)
                 failures[cve] = (passport_id, 502, 1, "Некорректная запись CVE в снимке Wazuh CTI.")
             continue
         found_schema = True
-        if cve not in targets:
-            continue
-        observed.add(cve)
-        failures.pop(cve, None)
+        if known:
+            observed.add(cve)
+            failures.pop(cve, None)
         if parsed is None:
             records.pop(cve, None)
             continue
         detail, rules = parsed
+        if not known and (
+            not discover_installed
+            or not any((vendor, release, package) in inventory for vendor, release, package, _, _ in rules)
+        ):
+            records.pop(cve, None)
+            continue
         detail["rules_hash"] = sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
         records[cve] = (passport_id, detail, rules)
 
@@ -168,9 +176,21 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
             raise SnapshotUnavailable("В папке снимков Wazuh CTI должен быть только один ZIP.")
         targets = snapshot_targets(include_observed=bool(server_archives))
         counts["total"] = len(targets)
-        if not targets:
+        if not targets and not server_archives:
             return "Локальных паспортов Wazuh CTI нет."
-        scope = sha256(json.dumps([list(targets), sorted(PLATFORMS.items())]).encode()).hexdigest()
+        inventory = {
+            (*platform, row["package"])
+            for row in inventory_package_names() if row["package"]
+            if (platform := platform_for(row["os_name"], row["os_version"]))
+        }
+
+        def snapshot_scope(cves: list[str]) -> str:
+            scope_inputs: list[Any] = [sorted(cves), sorted(PLATFORMS.items())]
+            if server_archives:
+                scope_inputs.append(sorted(inventory))
+            return sha256(json.dumps(scope_inputs).encode()).hexdigest()
+
+        scope = snapshot_scope(list(targets))
         archive_source: Path | None
         if server_archives:
             archive_source = server_archives[0]
@@ -194,15 +214,11 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
                     if not check_offset(offset, scope):
                         return f"Снимок Wazuh CTI {offset} уже применён к этому набору паспортов."
                 report(40, "filter", "Отбор CVE для Ubuntu и Debian.", force=True)
-                inventory = {
-                    (*platform, row["package"])
-                    for row in inventory_package_names() if row["package"]
-                    if (platform := platform_for(row["os_name"], row["os_version"]))
-                }
                 with archive.open(members[0]) as stream:
                     entries, seen, failures = collect_snapshot(
                         stream, targets, inventory, cancel,
                         lambda: report(40, "filter", "Чтение и отбор CVE из снимка Wazuh CTI."),
+                        discover_installed=bool(server_archives and inventory),
                     )
         except OSError as exc:
             raise SnapshotUnavailable("Не удалось прочитать ZIP-снимок Wazuh CTI.") from exc
@@ -210,8 +226,11 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
             if not server_archives:
                 archive_source.unlink(missing_ok=True)
             raise SnapshotUnavailable("ZIP Wazuh CTI повреждён или имеет неожиданный формат.") from exc
+        discovered = [cve for passport_id, _, _ in entries
+                      if (cve := passport_id.removeprefix("wazuh-cti:")) not in targets]
+        counts["total"] += len(discovered)
         counts["not_in_snapshot"] = len(targets) - seen
-        counts["outside_scope"] = seen - len(entries) - len(failures)
+        counts["outside_scope"] = seen - (len(entries) - len(discovered)) - len(failures)
         for start in range(0, len(failures), BATCH_SIZE):
             if cancel.is_set():
                 raise SnapshotCancelled
@@ -221,7 +240,7 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
         checkpoint.update(offset=offset, scope=scope)
         report(60, "save", f"Отобрано {len(entries)} паспортов для записи правил.", force=True)
         if server_archives:
-            counts["created"] = create_passports()
+            counts["created"] = create_passports(discovered)
         for start in range(0, len(entries), BATCH_SIZE):
             if cancel.is_set():
                 raise SnapshotCancelled
@@ -231,6 +250,8 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
             counts["unchanged"] += len(batch_entries) - changed
             processed = start + len(batch_entries)
             report(60 + 39 * processed // len(entries), "save", f"Проверено для записи {processed} из {len(entries)} паспортов.")
+        if discovered:
+            checkpoint["scope"] = snapshot_scope([*targets, *discovered])
         created_summary = f"создано {counts['created']}, " if server_archives else ""
         return (f"Wazuh CTI: {created_summary}обновлено {counts['updated']}, без изменений {counts['unchanged']}, "
                 f"вне охвата {counts['outside_scope']}, нет в снимке {counts['not_in_snapshot']}, ошибок {counts['failed']}.")

@@ -166,7 +166,7 @@ def save_snapshot_batch(
     return len(changed_ids)
 
 
-def create_passports() -> int:
+def create_passports(discovered_cves: list[str] | None = None) -> int:
     schema.init_db()
     now = codecs.now_utc()
     with connection.connect() as conn:
@@ -183,10 +183,13 @@ def create_passports() -> int:
                 SELECT DISTINCT cve_name FROM vulnerability_passport_cves
                 WHERE cve_name ~ '^CVE-[0-9]{4}-[0-9]{4,}$'
                   AND passport_internal_id NOT LIKE 'wazuh-cti:%%'
+                UNION
+                SELECT cve FROM unnest(%s::text[]) AS snapshot(cve)
+                WHERE cve ~ '^CVE-[0-9]{4}-[0-9]{4,}$'
             ) AS observed
             ON CONFLICT (internal_id) DO NOTHING
             """,
-            (now, now),
+            (now, now, discovered_cves or []),
         ).rowcount
     if inserted:
         invalidate_passport_totals()
