@@ -190,20 +190,26 @@ def synchronize(session: requests.Session, stop: Event) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    proxy = os.getenv("CIRCL_PROXY_URL", "")
-    try:
-        proxy_url = urlsplit(proxy)
-        valid_proxy = proxy_url.scheme in {"http", "https"} and bool(proxy_url.hostname)
-    except ValueError:
-        valid_proxy = False
-    if not valid_proxy:
-        raise SystemExit("Set CIRCL_PROXY_URL to an HTTP(S) proxy")
+    proxy_enabled = os.getenv("CIRCL_PROXY_ENABLED", "true").strip().lower()
+    if proxy_enabled not in {"true", "false"}:
+        raise SystemExit("Set CIRCL_PROXY_ENABLED to true or false")
+    proxy = None
+    if proxy_enabled == "true":
+        proxy = os.getenv("CIRCL_PROXY_URL", "")
+        try:
+            proxy_url = urlsplit(proxy)
+            valid_proxy = proxy_url.scheme in {"http", "https"} and bool(proxy_url.hostname)
+        except ValueError:
+            valid_proxy = False
+        if not valid_proxy:
+            raise SystemExit("Set CIRCL_PROXY_URL to an HTTP(S) proxy")
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     with requests.Session() as session:
         session.trust_env = False
-        session.proxies["https"] = proxy
+        if proxy:
+            session.proxies["https"] = proxy
         session.verify = os.getenv("CIRCL_CA_BUNDLE") or True
         session.headers["User-Agent"] = os.getenv("CIRCL_USER_AGENT", "MP-VM-Client/CIRCL")
         backoff = 60
