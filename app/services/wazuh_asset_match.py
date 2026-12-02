@@ -13,10 +13,7 @@ from typing import Any
 import psycopg
 
 from ..persistence import connection, schema
-from ..persistence.codecs import now_utc
 from ..repositories.asset_cards import wazuh_match
-from ..repositories.circl import create_finding_passports
-from ..repositories.passports.counts import invalidate_passport_totals
 
 PLATFORMS = {
     ("ubuntu", "20.04"): ("canonical", "focal"),
@@ -215,7 +212,6 @@ def _exclude_existing(conn: psycopg.Connection[dict[str, Any]], asset_id: str, r
 
 
 def reconcile_asset(asset_id: str, cutoff: datetime, stop: Event) -> None:
-    created = 0
     with connection.connect() as conn:
         if not wazuh_match.claim_due_asset(conn, asset_id, cutoff):
             return
@@ -227,15 +223,9 @@ def reconcile_asset(asset_id: str, cutoff: datetime, stop: Event) -> None:
             return
         circl = _assess_asset(conn, asset_id, stop, source="circl", inventory=inventory)
         if circl is not None and not stop.is_set():
-            if circl["matches"]:
-                created = create_finding_passports(
-                    conn, sorted({match["cve"] for match in circl["matches"]}), now_utc(),
-                )
             result["circl"] = {key: value for key, value in circl.items() if key != "matches"}
             result["matches"].extend(circl["matches"])
             wazuh_match.save_assessment(conn, asset_id, result)
-    if created:
-        invalidate_passport_totals()
 
 
 def load_asset_assessment(

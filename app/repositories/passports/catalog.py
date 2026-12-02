@@ -376,9 +376,12 @@ def list_vulnerability_passports(
             name NULLS LAST, internal_id
         """
 
-    counts_key = passport_total_key(q, severity, pdql_token)
-    total = cached_passport_total(counts_key)
     with connection.connect() as conn:
+        revision = conn.execute(
+            "SELECT passport_revision FROM circl_sync_state WHERE source = 'cvelistv5'",
+        ).fetchone()
+        counts_key = passport_total_key(q, severity, pdql_token, revision["passport_revision"] if revision else 0)
+        total = cached_passport_total(counts_key)
         if total is None:
             # The total only changes when the catalog changes (every write
             # path invalidates the memo), so page switches reuse it.

@@ -178,6 +178,11 @@ def synchronize(session: requests.Session, stop: Event) -> None:
         if not lock or not lock["acquired"]:
             return
         state = circl.state(conn)
+        after = state["passport_cursor"]
+        while after is not None and not stop.is_set():
+            after = circl.backfill_passports(conn, after)
+        if stop.is_set():
+            return
         now = datetime.now(UTC)
         snapshot_at = state["snapshot_at"]
         if snapshot_at is None:

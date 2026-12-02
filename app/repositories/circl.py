@@ -6,7 +6,7 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
-from ..persistence import locks
+from ..persistence import codecs, locks
 
 
 def save_batch(
@@ -88,6 +88,7 @@ def save_batch(
                 "UPDATE circl_sync_state SET snapshot_rows = GREATEST(snapshot_rows, %s) WHERE source = 'cvelistv5'",
                 (snapshot_rows,),
             )
+        save_passports(conn, list(rules))
 
 
 def state(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
@@ -125,16 +126,44 @@ def for_passport(conn: psycopg.Connection[dict[str, Any]], passport_id: str) -> 
     return [row["detail"] for row in rows]
 
 
-def create_finding_passports(conn: psycopg.Connection[dict[str, Any]], ids: list[str], now: str) -> int:
-    return conn.execute(
+def backfill_passports(conn: psycopg.Connection[dict[str, Any]], after: str) -> str | None:
+    with conn.transaction():
+        ids = [
+            row["cve"] for row in conn.execute(
+                "SELECT cve FROM circl_vulnerabilities WHERE cve > %s ORDER BY cve LIMIT 500",
+                (after,),
+            ).fetchall()
+        ]
+        save_passports(conn, ids)
+        next_cursor = ids[-1] if ids else None
+        conn.execute("UPDATE circl_sync_state SET passport_cursor = %s WHERE source = 'cvelistv5'", (next_cursor,))
+        return next_cursor
+
+
+def save_passports(conn: psycopg.Connection[dict[str, Any]], ids: list[str]) -> None:
+    if not ids:
+        return
+    locks._lock_vulnerability_passport_writes(conn)
+    now = codecs.now_utc()
+    changed = conn.execute(
         """
         INSERT INTO vulnerability_passports
-            (internal_id, name, cves_json, severity, score, raw_detail_json, first_seen, last_seen)
+            (internal_id, name, cves_json, severity, score, issue_time,
+             raw_detail_json, first_seen, last_seen, detail_updated_at)
         SELECT 'circl:' || cve, COALESCE(NULLIF(detail->>'title', ''), cve),
-               jsonb_build_array(jsonb_build_object('display_name', cve))::text,
+               jsonb_build_array(jsonb_build_object('display_name', cve,
+                   'url', 'https://vulnerability.circl.lu/vuln/' || cve))::text,
                lower(metric.value->>'baseSeverity'), metric.value->>'baseScore',
-               jsonb_build_object('source', 'circl', 'description', detail->>'description',
-                                  'solution', detail->'solutions'->>0)::text, %s, %s
+               detail->>'published_at',
+               jsonb_build_object('source', 'circl', 'name', COALESCE(NULLIF(detail->>'title', ''), cve),
+                   'description', detail->>'description', 'score', metric.value->'baseScore',
+                   'severityRating', lower(metric.value->>'baseSeverity'), 'issueTime', detail->>'published_at',
+                   'howToFix', (SELECT string_agg(solution, E'\\n' ORDER BY position)
+                                FROM jsonb_array_elements_text(detail->'solutions') WITH ORDINALITY AS fixes(solution, position)),
+                   'status', detail->>'state',
+                   'cwe', detail->'cwe', 'affected', detail->'affected',
+                   'url', 'https://vulnerability.circl.lu/vuln/' || cve,
+                   'updatedAt', detail->>'updated_at')::text, %s, %s, %s
         FROM circl_vulnerabilities
         LEFT JOIN LATERAL (
             SELECT value FROM jsonb_array_elements(detail->'cvss')
@@ -145,10 +174,14 @@ def create_finding_passports(conn: psycopg.Connection[dict[str, Any]], ids: list
         ORDER BY cve
         ON CONFLICT (internal_id) DO UPDATE SET
             name = EXCLUDED.name, severity = EXCLUDED.severity, score = EXCLUDED.score,
-            raw_detail_json = EXCLUDED.raw_detail_json, last_seen = EXCLUDED.last_seen
+            cves_json = EXCLUDED.cves_json, issue_time = EXCLUDED.issue_time,
+            raw_detail_json = EXCLUDED.raw_detail_json, last_seen = EXCLUDED.last_seen,
+            detail_updated_at = EXCLUDED.detail_updated_at
         WHERE (vulnerability_passports.name, vulnerability_passports.severity, vulnerability_passports.score,
                vulnerability_passports.raw_detail_json)
               IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.severity, EXCLUDED.score, EXCLUDED.raw_detail_json)
         """,
-        (now, now, ids),
+        (now, now, now, ids),
     ).rowcount
+    if changed:
+        conn.execute("UPDATE circl_sync_state SET passport_revision = passport_revision + 1 WHERE source = 'cvelistv5'")

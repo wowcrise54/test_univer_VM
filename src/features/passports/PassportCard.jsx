@@ -82,12 +82,16 @@ export function PassportCard({ row, detail, loading }) {
         <PassportSummaryTab model={model} row={row} loading={loading} />
         {row?.circl?.map((record) => (
           <PassportSection key={record.cve} title={`CIRCL cvelistv5 · ${record.cve}`}>
-            <KeyValue label="Статус" value={record.state} />
-            <KeyValue label="Опубликовано" value={record.published_at} />
-            <KeyValue label="Обновлено" value={record.updated_at} />
+            {raw.source !== "circl" ? (
+              <>
+                <KeyValue label="Статус" value={record.state} />
+                <KeyValue label="Опубликовано" value={record.published_at} />
+                <KeyValue label="Обновлено" value={record.updated_at} />
+              </>
+            ) : null}
             <KeyValue label="CVSS" value={record.cvss.map((score) => `${score.version}: ${score.baseScore}`).join(", ")} />
             <KeyValue label="CWE" value={record.cwe.join(", ")} />
-            <p>{record.description}</p>
+            {raw.source !== "circl" ? <p>{record.description}</p> : null}
             {record.affected.length ? (
               <details>
                 <summary>Затронутые продукты и версии</summary>
@@ -107,7 +111,9 @@ export function PassportCard({ row, detail, loading }) {
                 </ul>
               </details>
             ) : null}
-            {record.solutions.map((solution, index) => <p key={index}>{solution}</p>)}
+            {raw.source !== "circl"
+              ? record.solutions.map((solution, index) => <p key={index}>{solution}</p>)
+              : null}
           </PassportSection>
         ))}
       </div>
@@ -120,6 +126,8 @@ function PassportSummaryTab({ model, row, loading }) {
     <div className="asset-summary-grid">
       <div className="asset-summary-main">
         <PassportSection title="Основная информация">
+          <KeyValue label="Источник" value={model.source === "circl" ? "CIRCL" : null} />
+          <KeyValue label="Статус" value={model.source === "circl" ? model.status : null} />
           <KeyValue label="Критичность" value={severityLabel(model.severity)} />
           <KeyValue label="Оценка" value={model.score} />
           <KeyValue label="Внешний ID" value={row?.external_id} />
@@ -250,6 +258,8 @@ function buildPassportModel(row, raw) {
 
   return {
     title,
+    source: raw.source,
+    status: raw.status,
     score,
     severity,
     cves,
