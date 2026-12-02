@@ -80,6 +80,36 @@ export function PassportCard({ row, detail, loading }) {
         aria-labelledby="passport-summary-tab"
       >
         <PassportSummaryTab model={model} row={row} loading={loading} />
+        {row?.circl?.map((record) => (
+          <PassportSection key={record.cve} title={`CIRCL cvelistv5 · ${record.cve}`}>
+            <KeyValue label="Статус" value={record.state} />
+            <KeyValue label="Опубликовано" value={record.published_at} />
+            <KeyValue label="Обновлено" value={record.updated_at} />
+            <KeyValue label="CVSS" value={record.cvss.map((score) => `${score.version}: ${score.baseScore}`).join(", ")} />
+            <KeyValue label="CWE" value={record.cwe.join(", ")} />
+            <p>{record.description}</p>
+            {record.affected.length ? (
+              <details>
+                <summary>Затронутые продукты и версии</summary>
+                <ul>
+                  {record.affected.map((item, index) => (
+                    <li key={index}>
+                      {[item.vendor, item.product, item.packageName].filter(Boolean).join(" · ")}
+                      {" "}
+                      {item.versions?.map((version) => [
+                        version.version,
+                        version.lessThan ? `< ${version.lessThan}` : null,
+                        version.lessThanOrEqual ? `≤ ${version.lessThanOrEqual}` : null,
+                        version.status,
+                      ].filter(Boolean).join(" ")).join(", ")}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            ) : null}
+            {record.solutions.map((solution, index) => <p key={index}>{solution}</p>)}
+          </PassportSection>
+        ))}
       </div>
     </div>
   );

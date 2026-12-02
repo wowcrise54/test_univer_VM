@@ -20,7 +20,7 @@ SeverityFilter = Literal[
     "empty",
     "unrated",
 ]
-SourceFilter = Literal["os", "software", "docker", "wazuh"]
+SourceFilter = Literal["os", "software", "docker", "wazuh", "circl"]
 HasFixFilter = Literal["yes", "no", "any"]
 SortDirection = Literal["asc", "desc"]
 TrendBucket = Literal["day", "week"]

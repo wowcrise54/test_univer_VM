@@ -606,6 +606,14 @@ def local_asset_wazuh_cti_matches(asset_id: str, additional_only: bool = False) 
     return result
 
 
+@asset_cards_router.get("/api/asset-cards/{asset_id}/vulnerabilities/circl")
+def local_asset_circl_matches(asset_id: str, additional_only: bool = False) -> dict[str, Any]:
+    result = load_asset_assessment(asset_id, additional_only=additional_only, source="circl")
+    if result is None:
+        raise HTTPException(status_code=404, detail="Карточка актива не найдена.")
+    return result
+
+
 @asset_cards_router.get("/api/asset-cards/{asset_id}/vulnerabilities/groups")
 def local_asset_card_vulnerability_groups(asset_id: str) -> dict[str, Any]:
     groups = db.list_asset_card_vulnerability_groups(asset_id)

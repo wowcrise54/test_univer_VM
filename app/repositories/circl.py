@@ -1,0 +1,154 @@
+"""Persistent catalog used by CIRCL sync and local passports."""
+
+from datetime import datetime
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from ..persistence import locks
+
+
+def save_batch(
+    conn: psycopg.Connection[dict[str, Any]],
+    records: list[tuple[str, datetime, dict[str, Any]]],
+    *,
+    snapshot_rows: int | None = None,
+    rules: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]],
+) -> None:
+    if not records and snapshot_rows is None:
+        return
+    with conn.transaction(), conn.cursor() as cursor:
+        cursor.executemany(
+            """
+            INSERT INTO circl_vulnerabilities (cve, source_updated_at, detail)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (cve) DO UPDATE
+            SET source_updated_at = EXCLUDED.source_updated_at, detail = EXCLUDED.detail
+            WHERE circl_vulnerabilities.source_updated_at < EXCLUDED.source_updated_at
+               OR (circl_vulnerabilities.source_updated_at = EXCLUDED.source_updated_at
+                   AND circl_vulnerabilities.detail IS DISTINCT FROM EXCLUDED.detail)
+            """,
+            [(cve, updated, Jsonb(detail)) for cve, updated, detail in records],
+        )
+        eligible = cursor.execute(
+            """
+            SELECT record.cve
+            FROM unnest(%s::text[], %s::timestamptz[]) AS record(cve, updated)
+            JOIN circl_vulnerabilities AS catalog
+              ON catalog.cve = record.cve AND catalog.source_updated_at = record.updated
+            """,
+            ([record[0] for record in records], [record[1] for record in records]),
+        ).fetchall()
+        rules = {row["cve"]: rules[row["cve"]] for row in eligible}
+        changed = cursor.execute(
+            """
+            SELECT cve, vendor, release, package_name, rules
+            FROM circl_package_rules WHERE cve = ANY(%s)
+            """,
+            (list(rules),),
+        ).fetchall()
+        previous: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = {}
+        for row in changed:
+            previous.setdefault(row["cve"], {})[row["vendor"], row["release"], row["package_name"]] = row["rules"]
+        replacements = {cve: value for cve, value in rules.items() if previous.get(cve, {}) != value}
+        if replacements:
+            locks._lock_vulnerability_passport_writes(conn)
+            cursor.execute("DELETE FROM circl_package_rules WHERE cve = ANY(%s)", (list(replacements),))
+            cursor.executemany(
+                """
+                INSERT INTO circl_package_rules (cve, vendor, release, package_name, rules)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                [(cve, *key, Jsonb(value)) for cve, groups in replacements.items() for key, value in groups.items()],
+            )
+            package_names = sorted({
+                key[2] for cve, replacement in replacements.items()
+                for key in previous.get(cve, {}).keys() | replacement.keys()
+            })
+            cursor.execute(
+                """
+                DELETE FROM wazuh_asset_assessments AS assessment
+                USING asset_cards AS card
+                WHERE card.asset_id = assessment.asset_id
+                  AND lower(trim(card.os_name)) IN ('ubuntu', 'debian', 'almalinux', 'centos')
+                  AND EXISTS (
+                      SELECT 1
+                      FROM asset_card_collections AS collection
+                      JOIN asset_card_collection_items AS item ON item.asset_id = collection.asset_id
+                        AND item.collection_path = collection.path
+                      WHERE collection.asset_id = card.asset_id AND collection.name = 'packages'
+                        AND item.data_json::jsonb->>'name' = ANY(%s)
+                  )
+                """,
+                (package_names,),
+            )
+        if snapshot_rows is not None:
+            cursor.execute(
+                "UPDATE circl_sync_state SET snapshot_rows = GREATEST(snapshot_rows, %s) WHERE source = 'cvelistv5'",
+                (snapshot_rows,),
+            )
+
+
+def state(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM circl_sync_state WHERE source = 'cvelistv5'").fetchone()
+    if row is None:
+        raise RuntimeError("CIRCL sync state is missing")
+    return row
+
+
+def complete_snapshot(conn: psycopg.Connection[dict[str, Any]], started: datetime) -> None:
+    conn.execute(
+        "UPDATE circl_sync_state SET snapshot_at = %s WHERE source = 'cvelistv5'",
+        (started,),
+    )
+
+
+def complete_update(conn: psycopg.Connection[dict[str, Any]], started: datetime) -> None:
+    conn.execute(
+        "UPDATE circl_sync_state SET synced_at = %s WHERE source = 'cvelistv5'",
+        (started,),
+    )
+
+
+def for_passport(conn: psycopg.Connection[dict[str, Any]], passport_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT catalog.detail
+        FROM vulnerability_passport_cves AS links
+        JOIN circl_vulnerabilities AS catalog ON catalog.cve = links.cve_name
+        WHERE links.passport_internal_id = %s
+        ORDER BY catalog.cve
+        """,
+        (passport_id,),
+    ).fetchall()
+    return [row["detail"] for row in rows]
+
+
+def create_finding_passports(conn: psycopg.Connection[dict[str, Any]], ids: list[str], now: str) -> int:
+    return conn.execute(
+        """
+        INSERT INTO vulnerability_passports
+            (internal_id, name, cves_json, severity, score, raw_detail_json, first_seen, last_seen)
+        SELECT 'circl:' || cve, COALESCE(NULLIF(detail->>'title', ''), cve),
+               jsonb_build_array(jsonb_build_object('display_name', cve))::text,
+               lower(metric.value->>'baseSeverity'), metric.value->>'baseScore',
+               jsonb_build_object('source', 'circl', 'description', detail->>'description',
+                                  'solution', detail->'solutions'->>0)::text, %s, %s
+        FROM circl_vulnerabilities
+        LEFT JOIN LATERAL (
+            SELECT value FROM jsonb_array_elements(detail->'cvss')
+            WHERE jsonb_typeof(value->'baseScore') = 'number'
+            ORDER BY (value->>'baseScore')::numeric DESC LIMIT 1
+        ) AS metric ON TRUE
+        WHERE cve = ANY(%s)
+        ORDER BY cve
+        ON CONFLICT (internal_id) DO UPDATE SET
+            name = EXCLUDED.name, severity = EXCLUDED.severity, score = EXCLUDED.score,
+            raw_detail_json = EXCLUDED.raw_detail_json, last_seen = EXCLUDED.last_seen
+        WHERE (vulnerability_passports.name, vulnerability_passports.severity, vulnerability_passports.score,
+               vulnerability_passports.raw_detail_json)
+              IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.severity, EXCLUDED.score, EXCLUDED.raw_detail_json)
+        """,
+        (now, now, ids),
+    ).rowcount

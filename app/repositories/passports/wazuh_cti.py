@@ -76,6 +76,7 @@ def snapshot_targets(*, include_observed: bool = False) -> dict[str, bool]:
             FROM vulnerability_passport_cves AS observed
             WHERE %s AND observed.cve_name ~ '^CVE-[0-9]{4}-[0-9]{4,}$'
               AND observed.passport_internal_id NOT LIKE 'wazuh-cti:%%'
+              AND observed.passport_internal_id NOT LIKE 'circl:%%'
               AND NOT EXISTS (
                   SELECT 1 FROM vulnerability_passports
                   WHERE internal_id = 'wazuh-cti:' || observed.cve_name
@@ -185,6 +186,7 @@ def create_passports(discovered_cves: list[str] | None = None) -> int:
                 SELECT DISTINCT cve_name FROM vulnerability_passport_cves
                 WHERE cve_name ~ '^CVE-[0-9]{4}-[0-9]{4,}$'
                   AND passport_internal_id NOT LIKE 'wazuh-cti:%%'
+                  AND passport_internal_id NOT LIKE 'circl:%%'
                 UNION
                 SELECT cve FROM unnest(%s::text[]) AS snapshot(cve)
                 WHERE cve ~ '^CVE-[0-9]{4}-[0-9]{4,}$'

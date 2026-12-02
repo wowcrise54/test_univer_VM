@@ -89,6 +89,22 @@ def read_rules(conn: psycopg.Connection[dict[str, Any]], vendor: str, release: s
     ).fetchall()
 
 
+def read_circl_rules(
+    conn: psycopg.Connection[dict[str, Any]], vendor: str, release: str, packages: list[str],
+) -> list[dict[str, Any]]:
+    return conn.execute(
+        """
+        SELECT 'circl:' || rule.cve AS passport_id, rule.package_name,
+               item->>'default_status' AS default_status, item->'versions' AS versions
+        FROM circl_package_rules AS rule
+        CROSS JOIN LATERAL jsonb_array_elements(rule.rules) AS item
+        WHERE rule.vendor = %s AND rule.release = %s AND rule.package_name = ANY(%s)
+        ORDER BY rule.package_name, rule.cve
+        """,
+        (vendor, release, packages),
+    ).fetchall()
+
+
 def due_asset_ids(after: str, cutoff: datetime, limit: int) -> list[str]:
     with connection.connect() as conn:
         rows = conn.execute(

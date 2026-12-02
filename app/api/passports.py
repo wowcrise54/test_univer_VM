@@ -15,6 +15,8 @@ from fastapi.responses import StreamingResponse
 from .. import db
 from ..mpvm.common import http_error
 from ..mpvm_client import VULNER_PASSPORT_PDQL, MpVmApiError
+from ..persistence import connection, schema
+from ..repositories import circl
 from ..repositories import passport_refresh
 from ..repositories.passports.wazuh_cti import iter_refresh_failures
 from ..services import wazuh_cti
@@ -182,16 +184,27 @@ def vulnerability_passport_asset_links(passport_id: str) -> dict[str, Any]:
     }
 
 
+@passports_router.get("/api/vulnerability-passports/circl/status")
+def circl_sync_status() -> dict[str, Any]:
+    schema.init_db()
+    with connection.connect() as conn:
+        return circl.state(conn)
+
+
 @passports_router.get("/api/vulnerability-passports/{passport_id}")
 def vulnerability_passport(passport_id: str) -> dict[str, Any]:
     local = host.CONTAINER.services.passports.get(passport_id)
     if local and local.get("raw_detail"):
         return {"id": passport_id, "raw": local["raw_detail"], "source": "db", "passport": local}
+    if passport_id.startswith("circl:"):
+        raise HTTPException(status_code=404, detail="Паспорт CIRCL не найден.")
     if wazuh_cti.PASSPORT_ID.fullmatch(passport_id):
         if not local:
             raise HTTPException(status_code=404, detail="Паспорт Wazuh CTI не найден.")
         wazuh_passport = wazuh_cti.refresh_passport(passport_id)
         return {"id": passport_id, "raw": wazuh_passport["raw_detail"], "source": "wazuh-cti", "passport": wazuh_passport}
+    if local and local.get("circl"):
+        return {"id": passport_id, "raw": local["raw_record"], "source": "db", "passport": local}
 
     client, token = host.require_mpvm()
     try:
@@ -204,8 +217,11 @@ def vulnerability_passport(passport_id: str) -> dict[str, Any]:
 
 @passports_router.put("/api/vulnerability-passports/{passport_id}")
 def update_vulnerability_passport(passport_id: str) -> dict[str, Any]:
-    if not db.get_vulnerability_passport(passport_id):
+    local = db.get_vulnerability_passport(passport_id)
+    if not local:
         raise HTTPException(status_code=404, detail="Vulnerability passport not found in local DB.")
+    if passport_id.startswith("circl:"):
+        return {"id": passport_id, "raw": local["raw_detail"], "source": "db", "passport": local, "updated": False}
     if wazuh_cti.PASSPORT_ID.fullmatch(passport_id):
         wazuh_passport = wazuh_cti.refresh_passport(passport_id)
         return {
