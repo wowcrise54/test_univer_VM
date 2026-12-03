@@ -16,8 +16,7 @@ from .. import db
 from ..mpvm.common import http_error
 from ..mpvm_client import VULNER_PASSPORT_PDQL, MpVmApiError
 from ..persistence import connection, schema
-from ..repositories import circl
-from ..repositories import passport_refresh
+from ..repositories import circl, passport_refresh
 from ..repositories.passports.wazuh_cti import iter_refresh_failures
 from ..services import wazuh_cti
 from ..services.main_host import host
