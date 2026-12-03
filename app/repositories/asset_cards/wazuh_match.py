@@ -97,6 +97,7 @@ def read_circl_rules(
         SELECT 'circl:' || rule.cve AS passport_id, rule.package_name,
                item->>'default_status' AS default_status, item->'versions' AS versions
         FROM circl_package_rules AS rule
+        JOIN vulnerability_passports AS passport ON passport.internal_id = 'circl:' || rule.cve
         CROSS JOIN LATERAL jsonb_array_elements(rule.rules) AS item
         WHERE rule.vendor = %s AND rule.release = %s AND rule.package_name = ANY(%s)
         ORDER BY rule.package_name, rule.cve

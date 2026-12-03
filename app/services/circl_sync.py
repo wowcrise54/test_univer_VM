@@ -17,7 +17,7 @@ from psycopg.rows import dict_row
 
 from ..persistence.connection import DATABASE_URL
 from ..repositories import circl
-from .wazuh_asset_match import extract_rules
+from .wazuh_asset_match import PLATFORMS, extract_rules
 
 BASE_URL = "https://vulnerability.circl.lu"
 CVE_ID = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")
@@ -25,7 +25,14 @@ LOGGER = logging.getLogger(__name__)
 PAGE_SIZE = 100
 UPDATE_INTERVAL = 300
 OVERLAP = timedelta(days=2)
-Record = tuple[str, datetime, dict[str, Any], list[dict[str, Any]]]
+Record = tuple[str, datetime, dict[str, Any]]
+PLATFORM_VENDORS = {"ubuntu": "canonical", "debian": "debian", "almalinux": "almalinux",
+                    "red hat": "redhat", "redhat": "redhat", "canonical": "canonical"}
+PLATFORM_ALIASES = {
+    "cpe:/o:redhat:enterprise_linux:7": {"red hat enterprise linux 7", "rhel 7"},
+    **{release: {f"ubuntu {version} lts"} for (family, version), (_, release) in PLATFORMS.items()
+       if family == "ubuntu"},
+}
 
 
 def objects(value: Any) -> list[dict[str, Any]]:
@@ -75,19 +82,43 @@ def normalize(record: Any) -> Record:
         }),
         "solutions": [item.get("value") for item in objects(cna.get("solutions")) if isinstance(item.get("value"), str)],
     }
-    return cve, updated, detail, providers
+    return cve, updated, detail
+
+
+def package_providers(detail: dict[str, Any]) -> list[dict[str, Any]]:
+    providers = []
+    for affected in objects(detail.get("affected")):
+        vendor_name = affected.get("vendor")
+        if not isinstance(vendor_name, str):
+            continue
+        vendor = PLATFORM_VENDORS.get(vendor_name.strip().lower())
+        platforms = affected.get("platforms")
+        if vendor is None or not isinstance(platforms, list):
+            continue
+        declared = {value.strip().lower() for value in platforms if isinstance(value, str)}
+        releases = [
+            release for (family, version), (source, release) in PLATFORMS.items()
+            if source == vendor
+            and declared.intersection({release, f"{family} {version}"} | PLATFORM_ALIASES.get(release, set()))
+        ]
+        package = affected.get("packageName") or affected.get("product")
+        providers.append({
+            "providerMetadata": {"shortName": vendor},
+            "affected": [{**affected, "vendor": vendor, "product": package, "platforms": releases}],
+        })
+    return providers
 
 
 def save_records(conn: Any, batch: list[Record], *, snapshot_rows: int | None = None) -> None:
     records: dict[str, tuple[str, datetime, dict[str, Any]]] = {}
     rules: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = {}
-    for cve, updated, detail, providers in batch:
+    for cve, updated, detail in batch:
         if cve in records and records[cve][1] > updated:
             continue
         records[cve] = (cve, updated, detail)
         groups = rules[cve] = {}
         if detail["state"] == "PUBLISHED":
-            for vendor, release, package, default, versions in extract_rules(providers):
+            for vendor, release, package, default, versions in extract_rules(package_providers(detail)):
                 entry = {"default_status": default, "versions": versions}
                 choices = groups.setdefault((vendor, release, package), [])
                 if entry not in choices:
@@ -181,7 +212,11 @@ def synchronize(session: requests.Session, stop: Event) -> None:
         state = circl.state(conn)
         after = state["passport_cursor"]
         while after is not None and not stop.is_set():
-            after = circl.backfill_passports(conn, after)
+            with conn.transaction():
+                batch = circl.catalog_page(conn, after)
+                save_records(conn, batch)
+                after = batch[-1][0] if batch else None
+                circl.save_passport_cursor(conn, after)
         if stop.is_set():
             return
         now = datetime.now(UTC)

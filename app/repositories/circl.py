@@ -126,18 +126,18 @@ def for_passport(conn: psycopg.Connection[dict[str, Any]], passport_id: str) -> 
     return [row["detail"] for row in rows]
 
 
-def backfill_passports(conn: psycopg.Connection[dict[str, Any]], after: str) -> str | None:
-    with conn.transaction():
-        ids = [
-            row["cve"] for row in conn.execute(
-                "SELECT cve FROM circl_vulnerabilities WHERE cve > %s ORDER BY cve LIMIT 500",
-                (after,),
-            ).fetchall()
-        ]
-        save_passports(conn, ids)
-        next_cursor = ids[-1] if ids else None
-        conn.execute("UPDATE circl_sync_state SET passport_cursor = %s WHERE source = 'cvelistv5'", (next_cursor,))
-        return next_cursor
+def catalog_page(conn: psycopg.Connection[dict[str, Any]], after: str) -> list[tuple[str, datetime, dict[str, Any]]]:
+    return [
+        (row["cve"], row["source_updated_at"], row["detail"])
+        for row in conn.execute(
+            "SELECT cve, source_updated_at, detail FROM circl_vulnerabilities WHERE cve > %s ORDER BY cve LIMIT 500",
+            (after,),
+        ).fetchall()
+    ]
+
+
+def save_passport_cursor(conn: psycopg.Connection[dict[str, Any]], after: str | None) -> None:
+    conn.execute("UPDATE circl_sync_state SET passport_cursor = %s WHERE source = 'cvelistv5'", (after,))
 
 
 def save_passports(conn: psycopg.Connection[dict[str, Any]], ids: list[str]) -> None:
