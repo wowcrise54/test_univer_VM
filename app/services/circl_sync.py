@@ -128,12 +128,13 @@ def import_updates(
     page = 1
     since = (checkpoint - OVERLAP).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     while not stop.is_set():
+        params: dict[str, str | int] = {
+            "source": "cvelistv5", "date_sort": "updated", "sort_order": "asc",
+            "since": since, "page": page, "per_page": PAGE_SIZE,
+        }
         with session.get(
             f"{BASE_URL}/api/vulnerability/",
-            params={
-                "source": "cvelistv5", "date_sort": "updated", "sort_order": "asc",
-                "since": since, "page": page, "per_page": PAGE_SIZE,
-            },
+            params=params,
             timeout=(10, 60),
             allow_redirects=False,
         ) as response:
