@@ -166,10 +166,10 @@ def _assess_asset(
     if inventory is None:
         return None
     platform = platform_for(inventory["os_name"], inventory["os_version"])
-    packages: dict[str, set[str]] = defaultdict(set)
-    for name, version in inventory["packages"] or []:
+    packages: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for name, version, architecture in inventory["packages"] or []:
         if name and version:
-            packages[name].add(version)
+            packages[name][version].add((architecture or "").strip().lower())
     read_rules = wazuh_match.read_circl_rules if source == "circl" else wazuh_match.read_rules
     ready = source != "circl" or bool(inventory["complete"])
     rules = read_rules(conn, *platform, sorted(packages)) if platform and packages and ready else []
@@ -184,19 +184,25 @@ def _assess_asset(
         if stop is not None and stop.is_set():
             return None
         for version in sorted(packages[package]):
-            outcomes = {
-                applies_to_version(version, row["default_status"], row["versions"], rpm=rpm)
-                for row in applicable
-            }
-            if outcomes == {True}:
+            outcomes = []
+            for architecture in packages[package][version]:
+                per_arch = {
+                    None if row.get("architectures") and not architecture else
+                    applies_to_version(version, row["default_status"], row["versions"], rpm=rpm)
+                    for row in applicable
+                    if not row.get("architectures") or not architecture or architecture in row["architectures"]
+                }
+                if per_arch:
+                    outcomes.append(per_arch)
+            if {True} in outcomes:
                 matches.append({
                     "passport_id": passport_id, "cve": passport_id.split(":", 1)[1],
                     "package": package, "version": version,
                     "rules": [row["versions"] for row in applicable],
                 })
-            if outcomes in ({True}, {False}):
+            if any(outcome in ({True}, {False}) for outcome in outcomes):
                 evaluated.add((package, version))
-            else:
+            if any(outcome not in ({True}, {False}) for outcome in outcomes):
                 unknown += 1
     return {
         "source": source, "platform": platform, "inventory_at": inventory["last_seen"],

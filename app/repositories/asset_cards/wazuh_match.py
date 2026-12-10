@@ -41,7 +41,9 @@ def read_inventory(conn: psycopg.Connection[dict[str, Any]], asset_id: str) -> d
                    AND COUNT(*) = collection.reported_count
                    AND COUNT(*) = collection.fetched_count AS complete,
                    jsonb_agg(jsonb_build_array(item.data_json::jsonb->>'name',
-                                             item.data_json::jsonb->>'version')) AS packages
+                                             item.data_json::jsonb->>'version',
+                                             COALESCE(NULLIF(item.data_json::jsonb->>'architecture', ''),
+                                                      item.data_json::jsonb->>'arch'))) AS packages
             FROM asset_card_collections AS collection
             JOIN asset_card_collection_items AS item
               ON item.asset_id = collection.asset_id AND item.collection_path = collection.path
@@ -95,7 +97,8 @@ def read_circl_rules(
     return conn.execute(
         """
         SELECT 'circl:' || rule.cve AS passport_id, rule.package_name,
-               item->>'default_status' AS default_status, item->'versions' AS versions
+               item->>'default_status' AS default_status, item->'versions' AS versions,
+               item->'architectures' AS architectures
         FROM circl_package_rules AS rule
         JOIN vulnerability_passports AS passport ON passport.internal_id = 'circl:' || rule.cve
         CROSS JOIN LATERAL jsonb_array_elements(rule.rules) AS item
