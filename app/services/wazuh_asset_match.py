@@ -122,7 +122,7 @@ def _compare_rpm(version: str, operator: str, bound: str) -> bool | None:
 def applies_to_version(version: str, default: str, rules: list[dict[str, Any]], *, rpm: bool = False) -> bool | None:
     version_pattern = RPM_VERSION if rpm else VERSION
     compare = _compare_rpm if rpm else _compare
-    version_types = ("rpm",) if rpm else (None, "deb", "custom")
+    version_types = ("rpm",) if rpm else (None, "deb", "dpkg", "custom")
     if not version_pattern.fullmatch(version):
         return None
     matches = set()

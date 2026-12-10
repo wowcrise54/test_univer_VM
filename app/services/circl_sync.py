@@ -210,13 +210,13 @@ def synchronize(session: requests.Session, stop: Event) -> None:
         if not lock or not lock["acquired"]:
             return
         state = circl.state(conn)
-        after = state["passport_cursor"]
+        after = state["rule_cursor"]
         while after is not None and not stop.is_set():
             with conn.transaction():
                 batch = circl.catalog_page(conn, after)
                 save_records(conn, batch)
                 after = batch[-1][0] if batch else None
-                circl.save_passport_cursor(conn, after)
+                circl.save_rule_cursor(conn, after)
         if stop.is_set():
             return
         now = datetime.now(UTC)

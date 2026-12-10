@@ -136,8 +136,8 @@ def catalog_page(conn: psycopg.Connection[dict[str, Any]], after: str) -> list[t
     ]
 
 
-def save_passport_cursor(conn: psycopg.Connection[dict[str, Any]], after: str | None) -> None:
-    conn.execute("UPDATE circl_sync_state SET passport_cursor = %s WHERE source = 'cvelistv5'", (after,))
+def save_rule_cursor(conn: psycopg.Connection[dict[str, Any]], after: str | None) -> None:
+    conn.execute("UPDATE circl_sync_state SET rule_cursor = %s WHERE source = 'cvelistv5'", (after,))
 
 
 def save_passports(conn: psycopg.Connection[dict[str, Any]], ids: list[str]) -> None:
