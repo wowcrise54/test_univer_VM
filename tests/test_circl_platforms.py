@@ -1,7 +1,7 @@
 import pytest
 import requests
 
-from app.services.circl_sync import package_providers
+from app.services.circl_sync import normalize, package_providers
 from app.services.wazuh_asset_match import extract_rules, platform_for
 
 
@@ -23,6 +23,29 @@ def test_explicit_circl_rules_match_inventory_platform(os_name, version, vendor,
     [rule] = extract_rules(providers)
     assert rule[:2] == platform_for(os_name, version)
     assert rule[2:] == ("example", "affected", [])
+
+
+def test_normalize_preserves_circl_passport_sections():
+    advisory = "https://example.com/advisory"
+    record = {
+        "cveMetadata": {"cveId": "CVE-2026-1234", "state": "PUBLISHED"},
+        "containers": {
+            "cna": {
+                "references": [{"url": advisory}, {"url": "javascript:alert(1)"}],
+                "workarounds": [{"value": "Disable the affected feature"}],
+                "metrics": [{"cvssV3_1": {
+                    "version": "3.1", "baseScore": 0, "vectorString": "CVSS:3.1/AV:L",
+                }}],
+            },
+            "adp": [{"references": [{"url": advisory}, {"url": "https://example.org/update"}]}],
+        },
+    }
+
+    _, _, detail = normalize(record)
+
+    assert detail["references"] == [advisory, "https://example.org/update"]
+    assert detail["workarounds"] == ["Disable the affected feature"]
+    assert detail["cvss"][0]["vectorString"] == "CVSS:3.1/AV:L"
 
 
 @pytest.mark.parametrize("platform", [

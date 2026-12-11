@@ -161,7 +161,8 @@ def save_passports(conn: psycopg.Connection[dict[str, Any]], ids: list[str]) -> 
                    'howToFix', (SELECT string_agg(solution, E'\\n' ORDER BY position)
                                 FROM jsonb_array_elements_text(detail->'solutions') WITH ORDINALITY AS fixes(solution, position)),
                    'status', detail->>'state',
-                   'cwe', detail->'cwe', 'affected', detail->'affected',
+                   'cwe', detail->'cwe', 'affected', detail->'affected', 'cvss', detail->'cvss',
+                   'references', detail->'references', 'workarounds', detail->'workarounds',
                    'url', 'https://vulnerability.circl.lu/vuln/' || cve,
                    'updatedAt', detail->>'updated_at')::text, %s, %s, %s
         FROM circl_vulnerabilities

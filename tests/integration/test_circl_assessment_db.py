@@ -59,6 +59,35 @@ def test_debian_tracker_rules_assess_saved_bookworm_inventory(test_db, monkeypat
     assert [(match["cve"], match["version"]) for match in result["matches"]] == [(cve, "2.0-1+deb12u1")]
 
 
+def test_circl_import_updates_existing_passport_without_new_source_timestamp(test_db):
+    cve = "CVE-2026-1234"
+    record = {
+        "cveMetadata": {"cveId": cve, "state": "PUBLISHED", "dateUpdated": "2026-01-02T00:00:00Z"},
+        "containers": {"cna": {
+            "references": [{"url": "https://example.com/advisory"}],
+            "workarounds": [{"value": "Disable the affected feature"}],
+            "metrics": [{"cvssV3_1": {
+                "version": "3.1", "baseScore": 4.0, "vectorString": "CVSS:3.1/AV:L",
+            }}],
+        }},
+    }
+    _, updated, detail = circl_sync.normalize(record)
+    legacy = {key: value for key, value in detail.items() if key not in {"references", "workarounds", "cvss"}}
+    legacy["cvss"] = [{"version": "3.1", "baseScore": 4.0}]
+    passport_id = f"circl:{cve}"
+
+    with db.connect() as conn:
+        assert circl_sync.save_records(conn, [(cve, updated, legacy)], Event())
+    assert db.get_vulnerability_passport(passport_id)["raw_detail"]["references"] is None
+
+    with db.connect() as conn:
+        assert circl_sync.save_records(conn, [(cve, updated, detail)], Event())
+    raw = db.get_vulnerability_passport(passport_id)["raw_detail"]
+    assert raw["references"] == ["https://example.com/advisory"]
+    assert raw["workarounds"] == ["Disable the affected feature"]
+    assert raw["cvss"][0]["vectorString"] == "CVSS:3.1/AV:L"
+
+
 def test_reindex_saved_accountsservice_rule_and_assess_dpkg_versions(test_db, monkeypatch):
     cve = "CVE-2026-61897"
     detail = {

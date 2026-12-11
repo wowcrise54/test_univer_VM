@@ -93,7 +93,7 @@ def normalize(record: Any) -> Record:
             for provider in providers for item in objects(provider.get("affected"))
         ],
         "cvss": [
-            {key: metric[key] for key in ("version", "baseScore", "baseSeverity") if key in metric}
+            {key: metric[key] for key in ("version", "baseScore", "baseSeverity", "vectorString") if key in metric}
             for provider in providers for metrics in objects(provider.get("metrics"))
             for name, metric in metrics.items()
             if name in {"cvssV2_0", "cvssV3_0", "cvssV3_1", "cvssV4_0"} and isinstance(metric, dict)
@@ -104,6 +104,14 @@ def normalize(record: Any) -> Record:
             if isinstance(item.get("cweId"), str)
         }),
         "solutions": [item.get("value") for item in objects(cna.get("solutions")) if isinstance(item.get("value"), str)],
+        "workarounds": list(dict.fromkeys(
+            item["value"] for provider in providers for item in objects(provider.get("workarounds"))
+            if isinstance(item.get("value"), str) and item["value"].strip()
+        )),
+        "references": list(dict.fromkeys(
+            item["url"] for provider in providers for item in objects(provider.get("references"))
+            if isinstance(item.get("url"), str) and item["url"].lower().startswith(("https://", "http://"))
+        )),
     }
     return cve, updated, detail
 
