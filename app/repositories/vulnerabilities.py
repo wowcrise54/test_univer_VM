@@ -9,7 +9,7 @@ from typing import Any, Literal
 from ..persistence import connection, schema
 from ..persistence.codecs import decimal_to_number, json_loads
 
-VulnerabilitySource = Literal["os", "software", "docker", "wazuh"]
+VulnerabilitySource = Literal["os", "software", "docker", "wazuh", "circl"]
 VULNERABILITY_SEVERITIES = ("critical", "high", "medium", "low", "unknown")
 VULNERABILITY_TRENDS_SCOPE = "all_asset_cards"
 VULNERABILITY_TRENDS_RETENTION_DAYS = 90
@@ -77,7 +77,7 @@ WITH findings AS (
     ) IS NOT NULL
     UNION ALL
     SELECT selector, asset_id, cve_name, {_normalized_severity("severity")}, {_severity_rank("severity")}
-    FROM wazuh_analytics_findings
+    FROM local_cti_analytics_findings
 ),
 coverage AS (
     SELECT
@@ -301,7 +301,7 @@ def _fix_text_query(selectors: list[Any]) -> tuple[str, list[Any]]:
     wazuh_passport_ids = [
         selector.removeprefix("id:")
         for selector in unique_selectors
-        if isinstance(selector, str) and selector.startswith("id:wazuh-cti:")
+        if isinstance(selector, str) and selector.startswith(("id:wazuh-cti:", "id:circl:"))
     ]
     wazuh_lookup = (
         "            UNION ALL\n"
@@ -428,7 +428,10 @@ def _filtered_findings_cte(
         normalized = normalized if normalized in {"critical", "high", "medium", "low"} else "unknown"
         filters.append(f"{_normalized_severity('finding.severity')} = %s")
         params.append(normalized)
-    if source and source != "wazuh":
+    if source in ("wazuh", "circl"):
+        wazuh_filters.append("finding.source_type = %s")
+        wazuh_params.append(source)
+    elif source:
         native_filters.append("vulnerability_group.source_type = %s")
         native_params.append(source)
     if has_fix:
@@ -493,7 +496,7 @@ def _filtered_findings_cte(
     """ if include_details else ""
     branches = []
     query_params: list[Any] = []
-    if source != "wazuh":
+    if source not in ("wazuh", "circl"):
         where = " AND ".join([*native_filters, *filters])
         branches.append(f"""
             SELECT
@@ -507,20 +510,20 @@ def _filtered_findings_cte(
             WHERE {where}
         """)
         query_params.extend([*native_params, *params])
-    if source in (None, "wazuh"):
+    if source in (None, "wazuh", "circl"):
         where = " AND ".join([*wazuh_filters, *filters]) or "TRUE"
         wazuh_details = f""",
                 NULL::bigint, finding.passport_id, finding.passport_id, NULL::text,
                 finding.cve_name, finding.name,
                 {_normalized_severity("finding.severity")}, {_severity_rank("finding.severity")},
-                finding.cvss_score, finding.updated_at, finding.group_id, 'wazuh',
+                finding.cvss_score, finding.updated_at, finding.group_id, finding.source_type,
                 NULL::text, finding.object_name, FALSE, NULL::text, NULL::text,
                 card.asset_id, card.display_name, card.hostname, card.fqdn, card.ip_address,
                 card.os_name, card.os_version, card.asset_type, card.last_seen
         """ if include_details else ""
         branches.append(f"""
             SELECT finding.selector {wazuh_details}
-            FROM wazuh_analytics_findings AS finding
+            FROM local_cti_analytics_findings AS finding
             JOIN asset_cards AS card ON card.asset_id = finding.asset_id
             WHERE {where}
         """)
@@ -1058,7 +1061,7 @@ class VulnerabilityAnalyticsRepository:
                                 NULLIF(TRIM(finding.vulnerability_instance_id), '')
                               ) IS NOT NULL
                         ) OR card.asset_id IN (
-                            SELECT asset_id FROM wazuh_analytics_findings
+                            SELECT asset_id FROM local_cti_analytics_findings
                         )) AS cards_with_findings,
                         (
                             SELECT COUNT(*)

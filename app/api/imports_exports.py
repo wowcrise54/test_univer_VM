@@ -120,7 +120,7 @@ def import_sample() -> dict[str, Any]:
 
 @imports_router.post("/api/reports/vulnerabilities/{report_type}/csv")
 def export_vulnerability_report(
-    report_type: Literal["os", "software", "docker", "wazuh"],
+    report_type: Literal["os", "software", "docker", "wazuh", "circl"],
     payload: VulnerabilityReportRequest,
 ) -> StreamingResponse:
     rows = (

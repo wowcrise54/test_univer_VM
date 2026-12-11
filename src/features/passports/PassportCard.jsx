@@ -80,8 +80,50 @@ export function PassportCard({ row, detail, loading }) {
         aria-labelledby="passport-summary-tab"
       >
         <PassportSummaryTab model={model} row={row} loading={loading} />
+        {raw.source !== "circl" && row?.circl?.map((record) => (
+          <PassportSection key={record.cve} title={`CIRCL cvelistv5 · ${record.cve}`}>
+            <KeyValue label="Статус" value={record.state} />
+            <KeyValue label="Опубликовано" value={record.published_at} />
+            <KeyValue label="Обновлено" value={record.updated_at} />
+            <KeyValue label="CVSS" value={record.cvss.map((score) => `${score.version}: ${score.baseScore}`).join(", ")} />
+            <KeyValue label="CWE" value={record.cwe.join(", ")} />
+            <p>{record.description}</p>
+            {record.affected.length ? (
+              <details>
+                <summary>Затронутые продукты и версии</summary>
+                <AffectedProducts products={record.affected} />
+              </details>
+            ) : null}
+            {record.solutions.map((solution, index) => <p key={index}>{solution}</p>)}
+          </PassportSection>
+        ))}
       </div>
     </div>
+  );
+}
+
+function AffectedProducts({ products }) {
+  return (
+    <ul>
+      {products.map((item, index) => (
+        <li key={index}>
+          {[item.vendor, item.product, item.packageName].filter(Boolean).join(" · ")}
+          {item.platforms?.length ? ` (${item.platforms.join(", ")})` : null}
+          <ul>
+            {item.versions?.map((version, versionIndex) => (
+              <li key={versionIndex}>
+                {[
+                  version.version,
+                  version.lessThan ? `< ${version.lessThan}` : null,
+                  version.lessThanOrEqual ? `≤ ${version.lessThanOrEqual}` : null,
+                  version.status,
+                ].filter(Boolean).join(" ")}
+              </li>
+            ))}
+          </ul>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -90,6 +132,8 @@ function PassportSummaryTab({ model, row, loading }) {
     <div className="asset-summary-grid">
       <div className="asset-summary-main">
         <PassportSection title="Основная информация">
+          <KeyValue label="Источник" value={model.source === "circl" ? "CIRCL" : null} />
+          <KeyValue label="Статус" value={model.source === "circl" ? model.status : null} />
           <KeyValue label="Критичность" value={severityLabel(model.severity)} />
           <KeyValue label="Оценка" value={model.score} />
           <KeyValue label="Внешний ID" value={row?.external_id} />
@@ -99,6 +143,7 @@ function PassportSummaryTab({ model, row, loading }) {
             label="Дата публикации"
             value={formatPassportDateTime(model.issueTime)}
           />
+          <KeyValue label="Дата обновления" value={formatPassportDateTime(model.updatedAt)} />
         </PassportSection>
         <PassportSection title="Описание">
           <p>
@@ -106,12 +151,22 @@ function PassportSummaryTab({ model, row, loading }) {
               "Описания нет."}
           </p>
         </PassportSection>
+        {model.affected?.length ? (
+          <PassportSection title="Затронутые продукты и версии">
+            <AffectedProducts products={model.affected} />
+          </PassportSection>
+        ) : null}
         <PassportSection title="Как исправить">
           <p>
             {model.remediation ||
               "Рекомендации нет."}
           </p>
         </PassportSection>
+        {model.workarounds?.length ? (
+          <PassportSection title="Временные меры">
+            {model.workarounds.map((workaround) => <p key={workaround}>{workaround}</p>)}
+          </PassportSection>
+        ) : null}
       </div>
       <div className="asset-summary-side">
         <div className="asset-summary-card">
@@ -166,12 +221,23 @@ function PassportSummaryTab({ model, row, loading }) {
             <span className="muted-text">Идентификаторы не найдены.</span>
           )}
         </PassportSection>
+        {model.cvss?.length ? (
+          <PassportSection title="CVSS">
+            {model.cvss.map(({ version, baseScore, vectorString }, index) => (
+              <div key={index}>
+                <strong>{[version ? `CVSS ${version}` : "CVSS", baseScore].filter((value) => value != null).join(" · ")}</strong>
+                {vectorString ? <code>{vectorString}</code> : null}
+              </div>
+            ))}
+          </PassportSection>
+        ) : null}
       </div>
     </div>
   );
 }
 
 function buildPassportModel(row, raw) {
+  const circl = raw.source === "circl" ? row?.circl?.[0] : null;
   const title = firstFilled(
     readPath(raw, "name"),
     readPath(raw, "displayName"),
@@ -220,6 +286,8 @@ function buildPassportModel(row, raw) {
 
   return {
     title,
+    source: raw.source,
+    status: raw.status,
     score,
     severity,
     cves,
@@ -228,6 +296,10 @@ function buildPassportModel(row, raw) {
     description,
     remediation,
     issueTime,
+    updatedAt: raw.source === "circl" ? raw.updatedAt : null,
+    affected: raw.source === "circl" ? raw.affected ?? circl?.affected : null,
+    cvss: raw.source === "circl" ? raw.cvss ?? circl?.cvss : null,
+    workarounds: raw.source === "circl" ? raw.workarounds : null,
     packageLine,
   };
 }

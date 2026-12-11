@@ -122,7 +122,7 @@ def _compare_rpm(version: str, operator: str, bound: str) -> bool | None:
 def applies_to_version(version: str, default: str, rules: list[dict[str, Any]], *, rpm: bool = False) -> bool | None:
     version_pattern = RPM_VERSION if rpm else VERSION
     compare = _compare_rpm if rpm else _compare
-    version_types = ("rpm",) if rpm else (None, "deb", "custom")
+    version_types = ("rpm",) if rpm else (None, "deb", "dpkg", "custom")
     if not version_pattern.fullmatch(version):
         return None
     matches = set()
@@ -159,16 +159,20 @@ def assess_asset(asset_id: str, *, additional_only: bool = False) -> dict[str, A
 
 def _assess_asset(
     conn: psycopg.Connection[dict[str, Any]], asset_id: str, stop: Event | None = None,
+    *, source: str = "wazuh-cti", inventory: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    inventory = wazuh_match.read_inventory(conn, asset_id)
+    if inventory is None:
+        inventory = wazuh_match.read_inventory(conn, asset_id)
     if inventory is None:
         return None
     platform = platform_for(inventory["os_name"], inventory["os_version"])
-    packages: dict[str, set[str]] = defaultdict(set)
-    for name, version in inventory["packages"] or []:
+    packages: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for name, version, architecture in inventory["packages"] or []:
         if name and version:
-            packages[name].add(version)
-    rules = wazuh_match.read_rules(conn, *platform, sorted(packages)) if platform and packages else []
+            packages[name][version].add((architecture or "").strip().lower())
+    read_rules = wazuh_match.read_circl_rules if source == "circl" else wazuh_match.read_rules
+    ready = source != "circl" or bool(inventory["complete"])
+    rules = read_rules(conn, *platform, sorted(packages)) if platform and packages and ready else []
     rpm = platform is not None and platform[0] in RPM_VENDORS
     by_package = defaultdict(list)
     for rule in rules:
@@ -180,22 +184,28 @@ def _assess_asset(
         if stop is not None and stop.is_set():
             return None
         for version in sorted(packages[package]):
-            outcomes = {
-                applies_to_version(version, row["default_status"], row["versions"], rpm=rpm)
-                for row in applicable
-            }
-            if outcomes == {True}:
+            outcomes = []
+            for architecture in packages[package][version]:
+                per_arch = {
+                    None if row.get("architectures") and not architecture else
+                    applies_to_version(version, row["default_status"], row["versions"], rpm=rpm)
+                    for row in applicable
+                    if not row.get("architectures") or not architecture or architecture in row["architectures"]
+                }
+                if per_arch:
+                    outcomes.append(per_arch)
+            if {True} in outcomes:
                 matches.append({
                     "passport_id": passport_id, "cve": passport_id.split(":", 1)[1],
                     "package": package, "version": version,
                     "rules": [row["versions"] for row in applicable],
                 })
-            if outcomes in ({True}, {False}):
+            if any(outcome in ({True}, {False}) for outcome in outcomes):
                 evaluated.add((package, version))
-            else:
+            if any(outcome not in ({True}, {False}) for outcome in outcomes):
                 unknown += 1
     return {
-        "source": "wazuh-cti", "platform": platform, "inventory_at": inventory["last_seen"],
+        "source": source, "platform": platform, "inventory_at": inventory["last_seen"],
         "inventory_complete": bool(inventory["complete"]), "packages": sum(map(len, packages.values())),
         "evaluated_packages": len(evaluated), "unknown_assessments": unknown, "matches": matches,
     }
@@ -211,12 +221,22 @@ def reconcile_asset(asset_id: str, cutoff: datetime, stop: Event) -> None:
     with connection.connect() as conn:
         if not wazuh_match.claim_due_asset(conn, asset_id, cutoff):
             return
-        result = _assess_asset(conn, asset_id, stop)
-        if result is not None and not stop.is_set():
+        inventory = wazuh_match.read_inventory(conn, asset_id)
+        if inventory is None:
+            return
+        result = _assess_asset(conn, asset_id, stop, inventory=inventory)
+        if result is None or stop.is_set():
+            return
+        circl = _assess_asset(conn, asset_id, stop, source="circl", inventory=inventory)
+        if circl is not None and not stop.is_set():
+            result["circl"] = {key: value for key, value in circl.items() if key != "matches"}
+            result["matches"].extend(circl["matches"])
             wazuh_match.save_assessment(conn, asset_id, result)
 
 
-def load_asset_assessment(asset_id: str, *, additional_only: bool = False) -> dict[str, Any] | None:
+def load_asset_assessment(
+    asset_id: str, *, additional_only: bool = False, source: str = "wazuh-cti",
+) -> dict[str, Any] | None:
     schema.init_db()
     with connection.connect() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -224,14 +244,17 @@ def load_asset_assessment(asset_id: str, *, additional_only: bool = False) -> di
         if saved is None:
             return None
         result = saved["result"]
-        if result is None:
+        if result is None or (source == "circl" and "circl" not in result):
             platform = platform_for(saved["os_name"], saved["os_version"])
             return {
-                "source": "wazuh-cti", "platform": platform, "inventory_at": saved["last_seen"],
+                "source": source, "platform": platform, "inventory_at": saved["last_seen"],
                 "inventory_complete": False, "packages": 0, "evaluated_packages": 0,
                 "unknown_assessments": 0, "matches": [], "pending": platform is not None,
                 "checked_at": None,
             }
+        matches = [match for match in result["matches"] if match["passport_id"].startswith(f"{source}:")]
+        summary = result.pop("circl", {})
+        result = {**(summary if source == "circl" else result), "matches": matches}
         if additional_only:
             _exclude_existing(conn, asset_id, result)
         passport_ids = sorted({match["passport_id"] for match in result["matches"]})

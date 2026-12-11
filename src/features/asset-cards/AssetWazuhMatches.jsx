@@ -12,7 +12,8 @@ import {
 const PAGE_SIZE = 50;
 const RESULT_POLL_MS = 30_000;
 
-export function AssetWazuhMatches({ assetId, onOpenPassport }) {
+export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti" }) {
+  const label = source === "circl" ? "CIRCL" : "Wazuh CTI";
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
@@ -27,7 +28,7 @@ export function AssetWazuhMatches({ assetId, onOpenPassport }) {
     async function load() {
       try {
         const data = await api(
-          `/api/asset-cards/${encodeURIComponent(assetId)}/vulnerabilities/wazuh-cti?additional_only=true`,
+          `/api/asset-cards/${encodeURIComponent(assetId)}/vulnerabilities/${source}?additional_only=true`,
         );
         if (active) {
           setResult(data);
@@ -48,7 +49,7 @@ export function AssetWazuhMatches({ assetId, onOpenPassport }) {
       active = false;
       clearTimeout(timer);
     };
-  }, [assetId]);
+  }, [assetId, source]);
 
   const uniqueCves = new Set();
   const byPackage = new Map();
@@ -91,15 +92,15 @@ export function AssetWazuhMatches({ assetId, onOpenPassport }) {
   return (
     <section
       className="asset-vulnerability-table-shell asset-vulnerability-wazuh"
-      aria-label="Локальная проверка Wazuh CTI"
+      aria-label={`Локальная проверка ${label}`}
       tabIndex={0}
     >
       {busy ? (
-        <p role="status">Загружаем результаты сверки Wazuh CTI…</p>
+        <p role="status">Загружаем результаты сверки {label}…</p>
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
       {result?.pending ? (
-        <p role="status">Карточка ожидает фоновой сверки по Wazuh CTI.</p>
+        <p role="status">Карточка ожидает фоновой сверки по {label}.</p>
       ) : null}
       {result && !result.pending ? (
         <>
