@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from threading import Event
 from unittest.mock import patch
 
@@ -11,6 +12,51 @@ from app.services import circl_sync
 from app.services.wazuh_asset_scheduler import reconcile_due_assets
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def stub_debian_tracker(monkeypatch):
+    monkeypatch.setattr(circl_sync, "load_debian_rules", lambda session: {})
+
+
+def test_debian_tracker_rules_assess_saved_bookworm_inventory(test_db, monkeypatch):
+    cve = "CVE-2099-55555"
+    tracker = {"example": {cve: {"releases": {
+        "bookworm": {"status": "resolved", "fixed_version": "2.0-1+deb12u2"},
+        "trixie": {"status": "resolved", "fixed_version": "0"},
+        "sid": {"status": "open"},
+    }}}}
+    asset = "debian-tracker-test"
+    db.upsert_asset_card({
+        "asset_id": asset,
+        "root": {"objectId": asset, "data": {"osName": "Debian", "osVersion": "12.15"}},
+        "collections": [{
+            "name": "packages", "path": "packages", "parent_object_id": asset,
+            "count": 2, "fetched_count": 2, "truncated": False,
+            "items": [{"type": "OperatingSystem.UNIX.Linux.Debian.DebianPackage",
+                       "data": {"name": "example", "version": version}}
+                      for version in ("2.0-1+deb12u1", "2.0-1+deb12u2")],
+        }],
+    })
+    with db.connect() as conn:
+        conn.execute("INSERT INTO circl_sync_state (source, snapshot_at) VALUES ('cvelistv5', now())")
+        conn.execute(
+            "INSERT INTO circl_vulnerabilities (cve, source_updated_at, detail) VALUES (%s, %s, %s)",
+            (cve, datetime.now(UTC), Jsonb({"state": "PUBLISHED"})),
+        )
+    monkeypatch.setattr(circl_sync, "load_debian_rules", lambda session: circl_sync.debian_tracker_rules(tracker))
+    monkeypatch.setattr(circl_sync, "import_updates", lambda *args: None)
+    with requests.Session() as session:
+        circl_sync.synchronize(session, Event())
+        monkeypatch.setattr(circl_sync.circl, "catalog_page", lambda *args: pytest.fail("unexpected full reindex"))
+        circl_sync.synchronize(session, Event())
+    with db.connect() as conn:
+        releases = conn.execute("SELECT release FROM circl_package_rules WHERE cve = %s", (cve,)).fetchall()
+        assert [row["release"] for row in releases] == ["bookworm"]
+    reconcile_due_assets(Event())
+    result = local_asset_circl_matches(asset)
+    assert result["evaluated_packages"] == 2
+    assert [(match["cve"], match["version"]) for match in result["matches"]] == [(cve, "2.0-1+deb12u1")]
 
 
 def test_reindex_saved_accountsservice_rule_and_assess_dpkg_versions(test_db, monkeypatch):
@@ -33,8 +79,8 @@ def test_reindex_saved_accountsservice_rule_and_assess_dpkg_versions(test_db, mo
     with db.connect() as conn:
         conn.execute(
             """
-            INSERT INTO circl_sync_state (source, snapshot_at, passport_cursor)
-            VALUES ('cvelistv5', now(), NULL)
+            INSERT INTO circl_sync_state (source, snapshot_at, platform_rule_cursor)
+            VALUES ('cvelistv5', now(), '')
             """,
         )
         conn.execute(
@@ -102,7 +148,7 @@ def test_reindex_vendor_package_scopes(
     }
     with db.connect() as conn:
         conn.execute(
-            "INSERT INTO circl_sync_state (source, snapshot_at, rule_cursor) VALUES ('cvelistv5', now(), NULL)",
+            "INSERT INTO circl_sync_state (source, snapshot_at, platform_rule_cursor) VALUES ('cvelistv5', now(), '')",
         )
         conn.execute(
             "INSERT INTO circl_vulnerabilities (cve, source_updated_at, detail) VALUES (%s, now(), %s)",

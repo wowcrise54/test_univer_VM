@@ -1,6 +1,28 @@
 import pytest
+import requests
 
 from app.services.circl_sync import package_providers
+from app.services.wazuh_asset_match import extract_rules, platform_for
+
+
+@pytest.mark.parametrize(("os_name", "version", "vendor", "platform"), [
+    ("Ubuntu", "20.04.6", "Canonical", "Ubuntu 20.04 LTS"),
+    ("Ubuntu", "22.04.5", "Canonical", "Ubuntu 22.04 LTS"),
+    ("Ubuntu", "24.04.5", "Canonical", "Ubuntu 24.04 LTS"),
+    ("Ubuntu", "26.04.1", "Canonical", "Ubuntu 26.04 LTS"),
+    ("Debian", "12.15", "Debian", "Debian 12"),
+    ("Debian", "13.8", "Debian", "Debian 13"),
+    ("AlmaLinux", "9.9", "AlmaLinux", "AlmaLinux 9"),
+    ("CentOS", "7.9", "Red Hat", "Red Hat Enterprise Linux 7"),
+])
+def test_explicit_circl_rules_match_inventory_platform(os_name, version, vendor, platform):
+    providers = package_providers({"affected": [{
+        "vendor": vendor, "packageName": "example", "platforms": [platform],
+        "defaultStatus": "affected",
+    }]})
+    [rule] = extract_rules(providers)
+    assert rule[:2] == platform_for(os_name, version)
+    assert rule[2:] == ("example", "affected", [])
 
 
 @pytest.mark.parametrize("platform", [
@@ -28,6 +50,20 @@ def test_canonical_apport_linux_matches_only_its_vendor_fix_version():
         for provider in providers for item in provider["affected"]
     } == {"focal": [focal], "noble": [noble]}
     assert package_providers(detail, {("another-package", noble["lessThan"]): {"noble"}}) == []
+
+
+def test_canonical_linux_lookup_failure_skips_inference():
+    def fail(_cve):
+        raise requests.ConnectionError("down")
+
+    providers = package_providers({"affected": [{
+        "vendor": "Canonical", "packageName": "apport", "platforms": ["Linux"],
+        "versions": [{
+            "version": "2.28.1", "lessThan": "2.28.1-0ubuntu3.6",
+            "versionType": "dpkg", "status": "affected",
+        }],
+    }]}, lookup=fail, cve="CVE-2025-5054")
+    assert providers == []
 
 
 def test_debian_i386_is_an_architecture_and_version_identifies_bookworm():

@@ -8,7 +8,6 @@ import signal
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from functools import partial
 from threading import Event
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,7 +18,7 @@ from psycopg.rows import dict_row
 
 from ..persistence.connection import DATABASE_URL
 from ..repositories import circl
-from .wazuh_asset_match import PLATFORMS, extract_rules
+from .wazuh_asset_match import PACKAGE, PLATFORMS, VERSION, extract_rules
 
 BASE_URL = "https://vulnerability.circl.lu"
 CVE_ID = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")
@@ -46,6 +45,17 @@ DEBIAN_RELEASE = re.compile(r"[+~]deb([0-9]+)u[0-9]+(?:[+~][a-z0-9.]+)?$")
 PACKAGE_ARCHITECTURES = {"i386", "amd64", "arm64", "armhf", "ppc64el", "s390x", "riscv64", "mips64el", "mipsel"}
 FixedReleases = dict[tuple[str, str], set[str]]
 ReleaseLookup = Callable[[str], FixedReleases]
+
+
+def cached_release_lookup(session: requests.Session) -> ReleaseLookup:
+    cache: dict[str, FixedReleases] = {}
+
+    def lookup(cve: str) -> FixedReleases:
+        if cve not in cache:
+            cache[cve] = canonical_fixed_releases(session, cve)
+        return cache[cve]
+
+    return lookup
 
 
 def objects(value: Any) -> list[dict[str, Any]]:
@@ -187,7 +197,12 @@ def package_providers(
                 item.get("versionType") in ("deb", "dpkg") and isinstance(item.get("lessThan"), str)
                 for item in objects(affected.get("versions"))
             ):
-                fixed_releases = lookup(cve)
+                try:
+                    fixed_releases = lookup(cve)
+                except requests.RequestException:
+                    LOGGER.warning("Canonical release lookup failed for %s; skipping release inference", cve)
+                    fixed_releases = {}
+
             for (_, version), (source, release) in PLATFORMS.items():
                 if source != vendor:
                     continue
@@ -203,9 +218,49 @@ def package_providers(
     return providers
 
 
+DebianRules = dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]]
+
+
+def debian_tracker_rules(document: Any) -> DebianRules:
+    if not isinstance(document, dict) or not document:
+        raise ValueError("Unexpected Debian Security Tracker response")
+    releases = {release for vendor, release in PLATFORMS.values() if vendor == "debian"}
+    result: DebianRules = {}
+    for package, entries in document.items():
+        if not isinstance(package, str) or not PACKAGE.fullmatch(package) or not isinstance(entries, dict):
+            continue
+        for cve, advisory in entries.items():
+            if not CVE_ID.fullmatch(cve) or not isinstance(advisory, dict):
+                continue
+            statuses = advisory.get("releases")
+            if not isinstance(statuses, dict):
+                continue
+            for release in releases:
+                status = statuses.get(release)
+                if not isinstance(status, dict) or status.get("status") != "resolved":
+                    continue
+                fixed = status.get("fixed_version")
+                if not isinstance(fixed, str) or fixed == "0" or not VERSION.fullmatch(fixed):
+                    continue
+                result.setdefault(cve, {})["debian", release, package] = [{
+                    "default_status": "unaffected",
+                    "versions": [{"status": "affected", "version": "0", "lessThan": fixed, "versionType": "dpkg"}],
+                    "origin": "Debian Security Tracker",
+                }]
+    return result
+
+
+def load_debian_rules(session: requests.Session) -> DebianRules:
+    with session.get("https://security-tracker.debian.org/tracker/data/json",
+                     timeout=(10, 60), allow_redirects=False) as response:
+        require_success(response)
+        return debian_tracker_rules(response.json())
+
+
 def save_records(
     conn: Any, batch: list[Record], stop: Event, *,
     snapshot_rows: int | None = None, lookup: ReleaseLookup | None = None,
+    debian_rules: DebianRules | None = None,
 ) -> bool:
     records: dict[str, tuple[str, datetime, dict[str, Any]]] = {}
     rules: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = {}
@@ -225,16 +280,21 @@ def save_records(
                     choices = groups.setdefault((vendor, release, package), [])
                     if entry not in choices:
                         choices.append(entry)
+            if debian_rules:
+                for key, entries in debian_rules.get(cve, {}).items():
+                    groups.setdefault(key, entries)
     if stop.is_set():
         return False
     circl.save_batch(conn, list(records.values()), rules=rules, snapshot_rows=snapshot_rows)
     return True
 
 
-def import_snapshot(conn: Any, session: requests.Session, stop: Event, started: datetime) -> datetime | None:
+def import_snapshot(
+    conn: Any, session: requests.Session, stop: Event, started: datetime, debian_rules: DebianRules,
+) -> datetime | None:
     count = 0
     batch = []
-    lookup = partial(canonical_fixed_releases, session)
+    lookup = cached_release_lookup(session)
     with session.get(
         f"{BASE_URL}/dumps/cvelistv5.ndjson", stream=True, timeout=(10, 60), allow_redirects=False,
     ) as response:
@@ -248,12 +308,12 @@ def import_snapshot(conn: Any, session: requests.Session, stop: Event, started: 
                 batch.append(normalize(json.loads(line)))
                 count += 1
             if len(batch) == 500:
-                if not save_records(conn, batch, stop, snapshot_rows=count, lookup=lookup):
+                if not save_records(conn, batch, stop, snapshot_rows=count, lookup=lookup, debian_rules=debian_rules):
                     return None
                 batch.clear()
         if not count:
             raise ValueError("Empty CIRCL snapshot")
-        if save_records(conn, batch, stop, snapshot_rows=count, lookup=lookup) and not stop.is_set():
+        if save_records(conn, batch, stop, snapshot_rows=count, lookup=lookup, debian_rules=debian_rules) and not stop.is_set():
             circl.complete_snapshot(conn, started)
             return started
     return None
@@ -261,9 +321,10 @@ def import_snapshot(conn: Any, session: requests.Session, stop: Event, started: 
 
 def import_updates(
     conn: Any, session: requests.Session, stop: Event, checkpoint: datetime, started: datetime,
+    debian_rules: DebianRules,
 ) -> None:
     page = 1
-    lookup = partial(canonical_fixed_releases, session)
+    lookup = cached_release_lookup(session)
     since = (checkpoint - OVERLAP).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     while not stop.is_set():
         params: dict[str, str | int] = {
@@ -280,7 +341,9 @@ def import_updates(
             records = response.json()
         if not isinstance(records, list) or len(records) > PAGE_SIZE:
             raise ValueError("Unexpected CIRCL page")
-        if not save_records(conn, [normalize(record) for record in records], stop, lookup=lookup):
+        if not save_records(
+            conn, [normalize(record) for record in records], stop, lookup=lookup, debian_rules=debian_rules,
+        ):
             return
         if len(records) < PAGE_SIZE:
             circl.complete_update(conn, started)
@@ -317,11 +380,12 @@ def synchronize(session: requests.Session, stop: Event) -> None:
             return
         state = circl.state(conn)
         after = state["platform_rule_cursor"]
-        lookup = partial(canonical_fixed_releases, session)
+        debian_rules = load_debian_rules(session)
+        lookup = cached_release_lookup(session)
         while after is not None and not stop.is_set():
             with conn.transaction():
                 batch = circl.catalog_page(conn, after)
-                if not save_records(conn, batch, stop, lookup=lookup):
+                if not save_records(conn, batch, stop, lookup=lookup, debian_rules=debian_rules):
                     return
                 after = batch[-1][0] if batch else None
                 circl.save_rule_cursor(conn, after)
@@ -330,11 +394,11 @@ def synchronize(session: requests.Session, stop: Event) -> None:
         now = datetime.now(UTC)
         snapshot_at = state["snapshot_at"]
         if snapshot_at is None:
-            snapshot_at = import_snapshot(conn, session, stop, now)
+            snapshot_at = import_snapshot(conn, session, stop, now, debian_rules)
         if snapshot_at is not None and not stop.is_set():
             started = datetime.now(UTC)
             checkpoint = state["synced_at"] or snapshot_at
-            import_updates(conn, session, stop, checkpoint, started)
+            import_updates(conn, session, stop, checkpoint, started, debian_rules)
 
 
 def main() -> None:
@@ -367,7 +431,10 @@ def main() -> None:
                 synchronize(session, stop)
             except (requests.RequestException, psycopg.Error, ValueError, TypeError, KeyError, AttributeError) as exc:
                 # Exception messages can carry the proxy address and credentials.
-                LOGGER.warning("CIRCL sync failed (%s); retrying", type(exc).__name__)
+                if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                    LOGGER.warning("CIRCL sync failed (HTTP %s); retrying", exc.response.status_code)
+                else:
+                    LOGGER.warning("CIRCL sync failed (%s); retrying", type(exc).__name__)
                 stop.wait(retry_delay(exc, backoff))
                 backoff = min(3600, backoff * 2)
             else:
