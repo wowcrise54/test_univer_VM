@@ -16,7 +16,7 @@ from .. import db
 from ..mpvm.common import http_error
 from ..mpvm_client import VULNER_PASSPORT_PDQL, MpVmApiError
 from ..persistence import connection, schema
-from ..repositories import circl, passport_refresh
+from ..repositories import circl, circl_osv, passport_refresh
 from ..repositories.passports.wazuh_cti import iter_refresh_failures
 from ..services import wazuh_cti
 from ..services.main_host import host
@@ -187,7 +187,9 @@ def vulnerability_passport_asset_links(passport_id: str) -> dict[str, Any]:
 def circl_sync_status() -> dict[str, Any]:
     schema.init_db()
     with connection.connect() as conn:
-        return circl.state(conn)
+        sources = circl_osv.statuses(conn)
+        return {**circl.state(conn), "osv": [s for s in sources if s["source"].startswith("osv_")],
+                "advisories": sources}
 
 
 @passports_router.get("/api/vulnerability-passports/{passport_id}")
@@ -201,6 +203,7 @@ def vulnerability_passport(passport_id: str) -> dict[str, Any]:
         if not local:
             raise HTTPException(status_code=404, detail="Паспорт Wazuh CTI не найден.")
         wazuh_passport = wazuh_cti.refresh_passport(passport_id)
+        wazuh_passport = db.get_vulnerability_passport(passport_id) or wazuh_passport
         return {"id": passport_id, "raw": wazuh_passport["raw_detail"], "source": "wazuh-cti", "passport": wazuh_passport}
     if local and local.get("circl"):
         return {"id": passport_id, "raw": local["raw_record"], "source": "db", "passport": local}
@@ -211,6 +214,8 @@ def vulnerability_passport(passport_id: str) -> dict[str, Any]:
     except (MpVmApiError, requests.RequestException) as exc:
         raise http_error(exc) from exc
     saved = db.upsert_vulnerability_passport_detail(passport_id, raw_response)
+    if local and (local.get("osv_advisories") or local.get("vendor_advisories")):
+        saved = db.get_vulnerability_passport(passport_id) or saved
     return {"id": passport_id, "raw": raw_response, "source": "mpvm", "passport": saved}
 
 
@@ -223,6 +228,7 @@ def update_vulnerability_passport(passport_id: str) -> dict[str, Any]:
         return {"id": passport_id, "raw": local["raw_detail"], "source": "db", "passport": local, "updated": False}
     if wazuh_cti.PASSPORT_ID.fullmatch(passport_id):
         wazuh_passport = wazuh_cti.refresh_passport(passport_id)
+        wazuh_passport = db.get_vulnerability_passport(passport_id) or wazuh_passport
         return {
             "id": passport_id, "raw": wazuh_passport["raw_detail"], "source": "wazuh-cti",
             "passport": wazuh_passport, "updated": True,
@@ -235,6 +241,8 @@ def update_vulnerability_passport(passport_id: str) -> dict[str, Any]:
         raise http_error(exc) from exc
 
     saved = db.upsert_vulnerability_passport_detail(passport_id, raw_response)
+    if local.get("osv_advisories") or local.get("vendor_advisories") or local.get("circl"):
+        saved = db.get_vulnerability_passport(passport_id) or saved
     return {
         "id": passport_id,
         "raw": raw_response,

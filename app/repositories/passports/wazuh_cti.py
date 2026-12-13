@@ -44,13 +44,11 @@ def refresh_candidates(ttl_hours: int) -> tuple[list[str], int]:
         rows = conn.execute(
             """
             SELECT internal_id,
-                   detail_updated_at >= %s AND raw_detail_json IS NOT NULL AND (
-                       raw_detail_json::jsonb ->> 'rules_indexed' = 'true'
-                       OR EXISTS (
-                           SELECT 1 FROM wazuh_cti_package_rules
+                   detail_updated_at >= %s AND raw_detail_json IS NOT NULL AND
+                       raw_detail_json::jsonb ->> 'rules_count' = (
+                           SELECT count(*)::text FROM wazuh_cti_package_rules
                            WHERE passport_id = vulnerability_passports.internal_id
-                       )
-                   ) AS fresh
+                       ) AS fresh
             FROM vulnerability_passports
             WHERE internal_id ~ '^wazuh-cti:CVE-[0-9]{4}-[0-9]{4,}$'
             ORDER BY detail_updated_at NULLS FIRST, internal_id
@@ -67,8 +65,9 @@ def snapshot_targets(*, include_observed: bool = False) -> dict[str, bool]:
         rows = conn.execute(
             """
             SELECT internal_id,
-                   EXISTS (SELECT 1 FROM wazuh_cti_package_rules
-                           WHERE passport_id = vulnerability_passports.internal_id) AS has_rules
+                   (EXISTS (SELECT 1 FROM wazuh_cti_package_rules
+                            WHERE passport_id = vulnerability_passports.internal_id)
+                    OR COALESCE(raw_detail_json::jsonb ->> 'rules_indexed' = 'true', FALSE)) AS has_rules
             FROM vulnerability_passports
             WHERE internal_id ~ '^wazuh-cti:CVE-[0-9]{4}-[0-9]{4,}$'
             UNION ALL
@@ -97,6 +96,14 @@ def snapshot_applied(offset: int, scope: str) -> bool:
               AND request_json::jsonb ->> 'source' IN ('wazuh-cti', 'wazuh-cti-upload')
               AND result_json::jsonb #>> '{snapshot,offset}' = %s
               AND result_json::jsonb #>> '{snapshot,scope}' = %s
+              AND NOT EXISTS (
+                  SELECT 1 FROM vulnerability_passports p
+                  WHERE p.internal_id LIKE 'wazuh-cti:%%'
+                    AND p.raw_detail_json::jsonb ->> 'rules_count' IS NOT NULL
+                    AND (p.raw_detail_json::jsonb ->> 'rules_count') IS DISTINCT FROM (
+                        SELECT count(*)::text FROM wazuh_cti_package_rules r WHERE r.passport_id = p.internal_id
+                    )
+              )
             LIMIT 1
             """,
             (str(offset), scope),
@@ -124,8 +131,8 @@ def save_snapshot_batch(
 ) -> int:
     now = codecs.now_utc()
     payload = [
-        {"id": passport_id, "detail": detail, "score": codecs.clean_value(detail["score"])}
-        for passport_id, detail, _ in entries
+        {"id": passport_id, "detail": detail, "score": codecs.clean_value(detail["score"]), "expected": len(rules)}
+        for passport_id, detail, rules in entries
     ]
     with connection.connect() as conn:
         locks._lock_vulnerability_passport_writes(conn)
@@ -137,9 +144,11 @@ def save_snapshot_batch(
                 score = incoming.score,
                 issue_time = incoming.detail ->> 'publishedAt',
                 detail_updated_at = %s, last_seen = %s
-            FROM jsonb_to_recordset(%s) AS incoming(id TEXT, detail JSONB, score TEXT)
+            FROM jsonb_to_recordset(%s) AS incoming(id TEXT, detail JSONB, score TEXT, expected INT)
             WHERE passport.internal_id = incoming.id
-              AND passport.raw_detail_json::jsonb IS DISTINCT FROM incoming.detail
+              AND (passport.raw_detail_json::jsonb IS DISTINCT FROM incoming.detail
+                   OR incoming.expected <> (SELECT count(*) FROM wazuh_cti_package_rules
+                                             WHERE passport_id = incoming.id))
             RETURNING passport.internal_id
             """,
             (now, now, Jsonb(payload)),

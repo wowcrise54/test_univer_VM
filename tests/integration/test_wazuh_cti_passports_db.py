@@ -95,6 +95,15 @@ def test_bulk_snapshot_updates_local_passports_once_and_reports_invalid_records(
     assert run_job()["status"] == "completed"
     assert len(downloads) == 2
 
+    with db.connect() as conn:
+        conn.execute("DELETE FROM wazuh_cti_package_rules WHERE passport_id = %s", ("wazuh-cti:" + cve,))
+    repaired = run_job()
+    assert repaired["status"] == "completed"
+    assert repaired["result"]["wazuh_cti"]["updated"] == 1
+    with db.connect() as conn:
+        assert conn.execute("SELECT 1 FROM wazuh_cti_package_rules WHERE passport_id = %s",
+                            ("wazuh-cti:" + cve,)).fetchone()
+
     snapshot[0] = 3
 
     def unavailable(*args):
@@ -325,6 +334,13 @@ def test_wazuh_passport_is_unique_and_caches_cti(test_db, monkeypatch):
     parsed = wazuh_cti.summarize_record(cve, document)
     assert parsed is not None
     snapshot_detail, rules = parsed
+    from app.repositories.passports.wazuh_cti import refresh_candidates
+    assert passport_id in refresh_candidates(24)[0]
+    assert save_snapshot_batch([(passport_id, snapshot_detail, rules)]) == 1
+    assert local_asset_wazuh_cti_matches("linux-test")["pending"]
+    reconcile_due_assets(Event())
+    assert local_asset_wazuh_cti_matches("linux-test")["matches"] == result["matches"]
+    assert passport_id not in refresh_candidates(24)[0]
     assert save_snapshot_batch([(passport_id, snapshot_detail, rules)]) == 0
     before_reset = local_asset_wazuh_cti_matches("linux-test")
     assert before_reset["checked_at"]

@@ -53,7 +53,15 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
 
   const uniqueCves = new Set();
   const byPackage = new Map();
+  let matchesWithoutVersions = 0;
   for (const match of result?.matches || []) {
+    if (
+      Array.isArray(match.rules) &&
+      match.rules.length > 0 &&
+      match.rules.every((versions) => Array.isArray(versions) && !versions.length)
+    ) {
+      matchesWithoutVersions += 1;
+    }
     uniqueCves.add(match.cve);
     const key = JSON.stringify([match.package, match.version]);
     if (!byPackage.has(key)) {
@@ -89,6 +97,8 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
     });
   }
 
+  const noCoverage = !result?.platform || !result.evaluated_packages;
+  const missingRules = result?.rules_available === false;
   return (
     <section
       className="asset-vulnerability-table-shell asset-vulnerability-wazuh"
@@ -105,9 +115,17 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
       {result && !result.pending ? (
         <>
           <p role="status">
-            {result.platform
-              ? `Проверено по локальным правилам: ${result.evaluated_packages} из ${result.packages} пакетов. Дополнительных CVE: ${uniqueCves.size}.`
-              : "Для выпуска этой ОС локальное сопоставление недоступно."}
+            {!result.platform
+              ? "Для выпуска этой ОС локальное сопоставление недоступно."
+              : noCoverage
+                ? `Не удалось оценить ни один пакет из ${result.packages}.`
+                : `Проверено по локальным правилам: ${result.evaluated_packages} из ${result.packages} пакетов. Дополнительных CVE: ${uniqueCves.size}.`}
+            {missingRules
+              ? ` Индекс правил ${label} пуст. Требуется синхронизация.`
+              : ""}
+            {noCoverage && !missingRules && result.unknown_assessments > 0
+              ? " Правила найдены, но по ним нельзя однозначно определить статус установленных версий."
+              : ""}
             {result.platform && !result.inventory_complete
               ? " Инвентарь пакетов неполный."
               : ""}
@@ -121,6 +139,17 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
               ? ` Последняя сверка: ${formatDateTime(result.checked_at)}.`
               : ""}
           </p>
+          {matchesWithoutVersions > 0 ? (
+            <p role="note">
+              Совпадений без ограничения по версии пакета:{" "}
+              {formatCount(matchesWithoutVersions)} из{" "}
+              {formatCount(result.matches.length)}. Для них источник указал
+              статус пакета без диапазона версий.
+              {result.platform?.[0] === "redhat"
+                ? " Для CentOS 7 используются правила Red Hat Enterprise Linux 7. Проверьте применимость к установленной сборке."
+                : ""}
+            </p>
+          ) : null}
           <table className="asset-vulnerability-table">
             <AssetVulnerabilityTableHeader sort={sort} onSort={toggleSort} />
             <tbody>
@@ -169,7 +198,9 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
               ) : (
                 <tr>
                   <td colSpan={3} className="empty-cell">
-                    Дополнительных уязвимостей Wazuh не найдено.
+                    {noCoverage || missingRules
+                      ? "Недостаточно данных для оценки уязвимостей."
+                      : `Среди проверенных пакетов дополнительных уязвимостей ${label} не найдено.`}
                   </td>
                 </tr>
               )}

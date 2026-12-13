@@ -41,6 +41,16 @@ def test_focal_and_trixie_rules_are_imported():
         }]) == [(vendor, release, "example", "affected", [])]
 
 
+def test_almalinux_8_rules_are_separate_from_9():
+    release = "cpe:/o:almalinux:almalinux:8"
+    assert platform_for("AlmaLinux", "8.10") == ("almalinux", release)
+    assert platform_for("AlmaLinux", "9.9") != ("almalinux", release)
+    assert extract_rules([{
+        "providerMetadata": {"shortName": "almalinux"},
+        "affected": [{"vendor": "almalinux", "product": "httpd", "platforms": [release]}],
+    }]) == [("almalinux", release, "httpd", "unknown", [])]
+
+
 def test_almalinux_rules_compare_rpm_epoch_and_release():
     platform = "cpe:/o:almalinux:almalinux:9"
     rules = extract_rules([{

@@ -1,5 +1,6 @@
 """Continuously synchronize public CVE metadata through the CIRCL proxy."""
 
+import argparse
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from psycopg.rows import dict_row
 
 from ..persistence.connection import DATABASE_URL
 from ..repositories import circl
+from . import circl_osv
 from .wazuh_asset_match import PACKAGE, PLATFORMS, VERSION, extract_rules
 
 BASE_URL = "https://vulnerability.circl.lu"
@@ -269,6 +271,7 @@ def save_records(
     conn: Any, batch: list[Record], stop: Event, *,
     snapshot_rows: int | None = None, lookup: ReleaseLookup | None = None,
     debian_rules: DebianRules | None = None,
+    restore: bool = False,
 ) -> bool:
     records: dict[str, tuple[str, datetime, dict[str, Any]]] = {}
     rules: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = {}
@@ -293,8 +296,43 @@ def save_records(
                     groups.setdefault(key, entries)
     if stop.is_set():
         return False
-    circl.save_batch(conn, list(records.values()), rules=rules, snapshot_rows=snapshot_rows)
+    circl.save_batch(conn, list(records.values()), rules=rules, snapshot_rows=snapshot_rows, restore=restore)
     return True
+
+
+def restore_catalog(stop: Event, *, debian_rules: DebianRules | None = None,
+                    lookup: ReleaseLookup | None = None) -> int:
+    """Rebuild missing catalog entries without marking an external sync complete."""
+    after = "circl:"
+    restored = 0
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True, connect_timeout=5) as conn:
+        lock = conn.execute("SELECT pg_try_advisory_lock(hashtextextended('circl:cvelistv5', 0)) AS acquired").fetchone()
+        if not lock or not lock["acquired"]:
+            raise RuntimeError("CIRCL sync is active")
+        while not stop.is_set() and (rows := circl.missing_catalog_page(conn, after)):
+            batch = []
+            for row in rows:
+                p = row["passport"]
+                if p is None:
+                    continue
+                cve = row["internal_id"].removeprefix("circl:")
+                if (not isinstance(p, dict) or p.get("source") != "circl"
+                        or p.get("status") not in ("PUBLISHED", "REJECTED")
+                        or not isinstance(p.get("affected"), list) or not p.get("updatedAt")):
+                    LOGGER.warning("Incomplete CIRCL passport %s", cve)
+                    continue
+                updated = datetime.fromisoformat(p["updatedAt"])
+                detail = {key: p.get(key) for key in ("description", "affected", "cvss", "cwe", "references", "workarounds")}
+                detail.update(cve=cve, source="CIRCL cvelistv5", state=p["status"], title=p.get("name"),
+                              published_at=p.get("issueTime"), updated_at=p["updatedAt"],
+                              solutions=(p.get("howToFix") or "").splitlines())
+                batch.append((cve, updated if updated.tzinfo else updated.replace(tzinfo=UTC), detail))
+            if not save_records(conn, batch, stop, debian_rules=debian_rules, lookup=lookup, restore=True):
+                break
+            restored += len(batch)
+            after = rows[-1]["internal_id"]
+            LOGGER.info("Restored %d CIRCL records through %s", restored, after)
+    return restored
 
 
 def import_snapshot(
@@ -409,7 +447,24 @@ def synchronize(session: requests.Session, stop: Event) -> None:
             import_updates(conn, session, stop, checkpoint, started, debian_rules)
 
 
+def watch_advisories(session: requests.Session, stop: Event) -> None:
+    while not stop.is_set():
+        success = circl_osv.synchronize(session, stop)
+        if stop.is_set():
+            return
+        LOGGER.info("Advisory cycle finished: %s", "ok" if success else "partial")
+        stop.wait(UPDATE_INTERVAL)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--osv-only", action="store_true", help="Update CIRCL OSV advisories once and exit")
+    modes.add_argument("--advisories-only", action="store_true", help="Update all CIRCL advisory sources once and exit")
+    modes.add_argument("--watch-advisories", action="store_true", help="Periodically refresh only vendor advisories")
+    modes.add_argument("--restore-passports", action="store_true",
+                        help="Restore missing CIRCL catalog entries from local passports and exit")
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     proxy_enabled = os.getenv("CIRCL_PROXY_ENABLED", "true").strip().lower()
     if proxy_enabled not in {"true", "false"}:
@@ -433,8 +488,24 @@ def main() -> None:
             session.proxies["https"] = proxy
         session.verify = os.getenv("CIRCL_CA_BUNDLE") or True
         session.headers["User-Agent"] = os.getenv("CIRCL_USER_AGENT", "MP-VM-Client/CIRCL")
+        if args.watch_advisories:
+            watch_advisories(session, stop)
+            return
+        if args.osv_only or args.advisories_only:
+            sources = circl_osv.OSV_SOURCES if args.osv_only else circl_osv.SOURCES
+            if not circl_osv.synchronize(session, stop, sources):
+                raise SystemExit(1)
+            return
+        if args.restore_passports:
+            restored = restore_catalog(stop, debian_rules=load_debian_rules(session),
+                                       lookup=cached_release_lookup(session))
+            LOGGER.info("Restored %d CIRCL catalog entries", restored)
+            return
         backoff = 60
         while not stop.is_set():
+            circl_osv.synchronize(session, stop)
+            if stop.is_set():
+                break
             try:
                 synchronize(session, stop)
             except (requests.RequestException, psycopg.Error, ValueError, TypeError, KeyError, AttributeError) as exc:

@@ -80,21 +80,21 @@ export function PassportCard({ row, detail, loading }) {
         aria-labelledby="passport-summary-tab"
       >
         <PassportSummaryTab model={model} row={row} loading={loading} />
-        {raw.source !== "circl" && row?.circl?.map((record) => (
+        {!model.usesCatalog && row?.circl?.map((record) => (
           <PassportSection key={record.cve} title={`CIRCL cvelistv5 · ${record.cve}`}>
             <KeyValue label="Статус" value={record.state} />
             <KeyValue label="Опубликовано" value={record.published_at} />
             <KeyValue label="Обновлено" value={record.updated_at} />
-            <KeyValue label="CVSS" value={record.cvss.map((score) => `${score.version}: ${score.baseScore}`).join(", ")} />
-            <KeyValue label="CWE" value={record.cwe.join(", ")} />
+            <KeyValue label="CVSS" value={record.cvss?.map((score) => `${score.version}: ${score.baseScore}`).join(", ")} />
+            <KeyValue label="CWE" value={record.cwe?.join(", ")} />
             <p>{record.description}</p>
-            {record.affected.length ? (
+            {record.affected?.length ? (
               <details>
                 <summary>Затронутые продукты и версии</summary>
                 <AffectedProducts products={record.affected} />
               </details>
             ) : null}
-            {record.solutions.map((solution, index) => <p key={index}>{solution}</p>)}
+            {record.solutions?.map((solution, index) => <p key={index}>{solution}</p>)}
           </PassportSection>
         ))}
       </div>
@@ -127,13 +127,53 @@ function AffectedProducts({ products }) {
   );
 }
 
+const ADVISORY_LABELS = {
+  osv_ubuntu: "Ubuntu",
+  osv_almalinux: "AlmaLinux",
+  osv_rocky: "Rocky Linux",
+  debian_tracker: "Debian Security Tracker",
+  csaf_microsoft: "Microsoft",
+  csaf_redhat: "Red Hat",
+  csaf_suse: "SUSE",
+};
+
+function AdvisorySection({ notices }) {
+  if (!notices?.length) return null;
+  return (
+    <PassportSection title={`Бюллетени производителей · ${formatCount(notices.length)}`}>
+      <p className="muted-text">
+        Данные из CIRCL. Связь по CVE сама по себе не подтверждает наличие
+        уязвимости на активе.
+      </p>
+      {notices.map(({ source, advisory_id: id, detail, modified, cves }) => (
+        <details key={`${source}/${id}`}>
+          <summary>{ADVISORY_LABELS[source] || source} · {id}</summary>
+          <KeyValue label="Издатель" value={detail.publisher} />
+          <KeyValue label="Статус документа CSAF" value={detail.status} />
+          {detail.title !== id ? <p>{detail.title}</p> : null}
+          <KeyValue label="CVE" value={cves.join(", ")} />
+          <KeyValue label="Дата публикации" value={formatPassportDateTime(detail.published)} />
+          <KeyValue label="Дата обновления" value={formatPassportDateTime(modified)} />
+          {detail.releases.map(({ name, packages }) => (
+            <KeyValue key={name} label={name} value={`Пакетов в бюллетене: ${formatCount(packages)}`} />
+          ))}
+          <a href={`https://vulnerability.circl.lu/vuln/${encodeURIComponent(id)}`} target="_blank" rel="noreferrer">
+            Открыть запись CIRCL
+          </a>
+        </details>
+      ))}
+    </PassportSection>
+  );
+}
+
 function PassportSummaryTab({ model, row, loading }) {
   return (
     <div className="asset-summary-grid">
       <div className="asset-summary-main">
         <PassportSection title="Основная информация">
-          <KeyValue label="Источник" value={model.source === "circl" ? "CIRCL" : null} />
-          <KeyValue label="Статус" value={model.source === "circl" ? model.status : null} />
+          <KeyValue label="Название" value={model.title} />
+          <KeyValue label="Источник" value={model.source} />
+          <KeyValue label="Статус" value={model.status} />
           <KeyValue label="Критичность" value={severityLabel(model.severity)} />
           <KeyValue label="Оценка" value={model.score} />
           <KeyValue label="Внешний ID" value={row?.external_id} />
@@ -162,6 +202,10 @@ function PassportSummaryTab({ model, row, loading }) {
               "Рекомендации нет."}
           </p>
         </PassportSection>
+        <AdvisorySection
+          notices={[...(row?.osv_advisories || []), ...(row?.vendor_advisories || [])]
+            .sort((a, b) => Date.parse(b.modified) - Date.parse(a.modified))}
+        />
         {model.workarounds?.length ? (
           <PassportSection title="Временные меры">
             {model.workarounds.map((workaround) => <p key={workaround}>{workaround}</p>)}
@@ -237,12 +281,17 @@ function PassportSummaryTab({ model, row, loading }) {
 }
 
 function buildPassportModel(row, raw) {
-  const circl = raw.source === "circl" ? row?.circl?.[0] : null;
-  const title = firstFilled(
+  const isCircl = raw.source === "circl" || row?.internal_id?.startsWith("circl:");
+  const isWazuh = raw.source === "wazuh-cti" || row?.internal_id?.startsWith("wazuh-cti:");
+  const circl = isCircl || isWazuh
+    ? row?.circl?.find((item) => item.cve === row.internal_id?.split(":")[1])
+    : null;
+  const title = firstText(
     readPath(raw, "name"),
     readPath(raw, "displayName"),
     readPath(raw, "title"),
     readPath(raw, "vulnerability.name"),
+    circl?.title,
     row?.name,
   );
   const score = firstFilled(
@@ -258,12 +307,14 @@ function buildPassportModel(row, raw) {
   );
   const cves = mergeCves(row?.cves || [], collectCves(raw));
   const links = collectLinks(raw, cves);
+  if (circl) collectUrls(circl.references, links);
   const identifiers = collectIdentifiers(raw, cves, row);
   const description = firstText(
     readPath(raw, "description"),
     readPath(raw, "vulnerabilityDescription"),
     readPath(raw, "details.description"),
     readPath(raw, "localizedDescription"),
+    circl?.description,
   );
   const remediation = firstText(
     readPath(raw, "howToFix"),
@@ -271,10 +322,12 @@ function buildPassportModel(row, raw) {
     readPath(raw, "recommendation"),
     readPath(raw, "remediation"),
     readPath(raw, "fixDescription"),
+    circl?.solutions,
   );
   const issueTime = firstFilled(
     readPath(raw, "issueTime"),
     readPath(raw, "publishedAt"),
+    circl?.published_at,
     row?.issue_time,
   );
   const packageLine = [
@@ -286,20 +339,21 @@ function buildPassportModel(row, raw) {
 
   return {
     title,
-    source: raw.source,
-    status: raw.status,
+    source: isCircl ? "CIRCL" : isWazuh ? (circl ? "Wazuh CTI · CIRCL" : "Wazuh CTI") : "MP VM",
+    usesCatalog: isCircl || Boolean(circl),
+    status: isCircl || isWazuh ? raw.status || circl?.state : null,
     score,
     severity,
     cves,
-    links,
+    links: Array.from(links),
     identifiers,
     description,
     remediation,
     issueTime,
-    updatedAt: raw.source === "circl" ? raw.updatedAt : null,
-    affected: raw.source === "circl" ? raw.affected ?? circl?.affected : null,
-    cvss: raw.source === "circl" ? raw.cvss ?? circl?.cvss : null,
-    workarounds: raw.source === "circl" ? raw.workarounds : null,
+    updatedAt: raw.updatedAt || circl?.updated_at || row?.detail_updated_at,
+    affected: isCircl || isWazuh ? raw.affected ?? circl?.affected : null,
+    cvss: isCircl || isWazuh ? raw.cvss ?? circl?.cvss : null,
+    workarounds: isCircl || isWazuh ? raw.workarounds ?? circl?.workarounds : null,
     packageLine,
   };
 }
@@ -314,7 +368,7 @@ export function PassportSection({ title, children }) {
 }
 
 export function KeyValue({ label, value }) {
-  if (!value) return null;
+  if (!value && value !== 0) return null;
   return (
     <div className="kv-row">
       <span>{label}</span>
@@ -385,15 +439,19 @@ function normalizeCveItem(item) {
 }
 
 function mergeCves(...groups) {
-  const seen = new Set();
+  const seen = new Map();
   const result = [];
   for (const group of groups) {
     for (const item of group || []) {
       const normalized = normalizeCveItem(item);
       if (!normalized) continue;
-      const key = `${normalized.display_name || ""}|${normalized.url || ""}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const key = String(normalized.display_name || "").toUpperCase() || normalized.url;
+      if (seen.has(key)) {
+        const first = seen.get(key);
+        first.url ||= normalized.url;
+        continue;
+      }
+      seen.set(key, normalized);
       result.push(normalized);
     }
   }
@@ -427,7 +485,7 @@ function collectLinks(raw, cves) {
     if (cve.url) urls.add(cve.url);
   }
   collectUrls(raw, urls);
-  return Array.from(urls);
+  return urls;
 }
 
 function collectUrls(value, urls, depth = 0) {

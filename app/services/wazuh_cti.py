@@ -97,4 +97,5 @@ def summarize_record(
         "publishedAt": metadata.get("datePublished"),
         "references": list(references),
         "rules_indexed": True,
+        "rules_count": len(rules),
     }, rules

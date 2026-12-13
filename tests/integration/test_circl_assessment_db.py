@@ -19,6 +19,22 @@ def stub_debian_tracker(monkeypatch):
     monkeypatch.setattr(circl_sync, "load_debian_rules", lambda session: {})
 
 
+def test_restore_catalog_from_passport_is_idempotent(test_db):
+    cve = "CVE-2099-11111"
+    stamp = datetime.now(UTC)
+    detail = dict(state="PUBLISHED", updated_at=stamp.isoformat(), affected=[], cvss=[], solutions=[])
+    with db.connect() as conn:
+        circl_sync.save_records(conn, [(cve, stamp, detail)], Event())
+        conn.execute("DELETE FROM circl_vulnerabilities WHERE cve = %s", (cve,))
+        before = conn.execute("SELECT raw_detail_json, last_seen FROM vulnerability_passports").fetchall()
+    rules = {cve: {("debian", "bookworm", "example"): [{"default_status": "unknown", "versions": []}]}}
+    assert circl_sync.restore_catalog(Event(), debian_rules=rules) == 1
+    assert circl_sync.restore_catalog(Event()) == 0
+    with db.connect() as conn:
+        assert conn.execute("SELECT raw_detail_json, last_seen FROM vulnerability_passports").fetchall() == before
+        assert conn.execute("SELECT cve FROM circl_package_rules").fetchall() == [{"cve": cve}]
+
+
 def test_debian_tracker_rules_assess_saved_bookworm_inventory(test_db, monkeypatch):
     cve = "CVE-2099-55555"
     tracker = {"example": {cve: {"releases": {
