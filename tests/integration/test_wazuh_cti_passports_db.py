@@ -265,6 +265,14 @@ def test_wazuh_passport_is_unique_and_caches_cti(test_db, monkeypatch):
     assert finding["sources"] == ["wazuh"]
     assert finding["passports"][0]["internal_id"] == passport_id
     assert analytics.list()["total"] == 1
+    assert analytics.list()["rows"] == listing["rows"]
+    assert analytics.list(severity="critical")["rows"] == analytics.list(q=cve, severity="critical")["rows"]
+    assert analytics.list(include_total=False)["rows"] == listing["rows"]
+    assert analytics.list(offset=1)["total"] == 1
+    summary = analytics.summary()
+    reference = analytics.summary(q=cve)
+    for key in ("totals", "by_severity", "top_vulnerabilities", "top_hosts"):
+        assert summary[key] == reference[key]
     assert analytics.list(source="software")["total"] == 0
     assert analytics.list(q=cve, has_fix="no", sort_by="how_to_fix")["total"] == 1
     assert analytics.summary(q=cve, source="wazuh")["totals"]["affected_hosts"] == 1
