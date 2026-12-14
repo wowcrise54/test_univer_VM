@@ -355,7 +355,7 @@ _DASHBOARD_TOTALS = """
 # adding passport text, so DISTINCT never sorts the entire expanded inventory.
 _DASHBOARD_CTI = """
     WITH matches AS MATERIALIZED (
-        SELECT a.asset_id, a.checked_at, m.*
+        SELECT a.asset_id, m.*
         FROM wazuh_asset_assessments a
         JOIN asset_cards c ON c.asset_id = a.asset_id AND c.last_seen = a.inventory_at
         CROSS JOIN LATERAL (
@@ -365,22 +365,17 @@ _DASHBOARD_CTI = """
             WHERE NULLIF(trim(item->>'cve'), '') IS NOT NULL
         ) m
     ), passports AS MATERIALIZED (
-        SELECT p.internal_id, p.name, p.severity, p.score
+        SELECT p.internal_id, p.severity, p.score
         FROM (SELECT DISTINCT passport_id FROM matches) ids
         JOIN vulnerability_passports p ON p.internal_id = ids.passport_id
         {passport_filter}
     )
     SELECT m.asset_id, 'id:' || m.passport_id AS selector, m.passport_id,
-           m.cve AS cve_name, COALESCE(NULLIF(m.name, ''), m.cve) AS name,
-           m.severity, CASE WHEN m.score ~ '^[0-9]+([.][0-9]+)?$' THEN m.score::numeric END AS cvss_score,
-           concat_ws(' ', m.package, m.version) AS object_name,
-           jsonb_build_array(m.asset_id, m.package, m.version)::text AS group_id,
-           m.checked_at::text AS updated_at,
-           CASE WHEN starts_with(m.passport_id, 'circl:') THEN 'circl' ELSE 'wazuh' END AS source_type
+           m.cve AS cve_name, m.package, m.version, m.severity, m.score
     FROM (
         -- Keep the passport join before the anti-join. PostgreSQL estimates
         -- just one surviving match and otherwise rescans passports per row.
-        SELECT matches.*, p.name, p.severity, p.score
+        SELECT matches.*, p.severity, p.score
         FROM matches JOIN passports p ON p.internal_id = matches.passport_id
         OFFSET 0
     ) m
@@ -388,6 +383,45 @@ _DASHBOARD_CTI = """
         SELECT 1 FROM asset_card_vulnerabilities existing
         WHERE existing.asset_id = m.asset_id AND upper(trim(existing.cve_name)) = m.cve
     )
+"""
+
+_CTI_PAGE_DETAILS = """
+    SELECT m.*, COALESCE(NULLIF(p.name, ''), m.cve_name) AS name,
+           CASE WHEN m.score ~ '^[0-9]+([.][0-9]+)?$' THEN m.score::numeric END AS cvss_score,
+           concat_ws(' ', m.package, m.version) AS object_name,
+           jsonb_build_array(m.asset_id, m.package, m.version)::text AS group_id,
+           NULL::text AS updated_at,
+           CASE WHEN starts_with(m.passport_id, 'circl:') THEN 'circl' ELSE 'wazuh' END AS source_type
+    FROM dashboard_cti m JOIN selected s ON s.selector = m.selector
+    JOIN vulnerability_passports p ON p.internal_id = m.passport_id
+"""
+
+_SUMMARY_TOP_SELECT = """
+SELECT
+    selector,
+    MAX(NULLIF(vulnerability_id, '')) AS vulnerability_id,
+    MAX(NULLIF(cve, '')) AS cve,
+    MAX(NULLIF(name, '')) AS name,
+    CASE MIN(severity_rank)
+        WHEN 1 THEN 'critical' WHEN 2 THEN 'high' WHEN 3 THEN 'medium'
+        WHEN 4 THEN 'low' ELSE 'unknown' END AS severity,
+    MIN(severity_rank) AS severity_rank,
+    MAX(cvss_score) AS cvss_score,
+    COUNT(DISTINCT asset_id) AS affected_hosts,
+    COUNT(*) AS findings,
+    COUNT(DISTINCT group_id) AS affected_objects,
+    ARRAY_AGG(DISTINCT object_name ORDER BY object_name)
+        FILTER (WHERE NULLIF(object_name, '') IS NOT NULL)
+        AS components,
+    ARRAY_AGG(DISTINCT source_type ORDER BY source_type) AS sources,
+    ARRAY_AGG(DISTINCT container_name ORDER BY container_name)
+        FILTER (WHERE NULLIF(container_name, '') IS NOT NULL)
+        AS docker_containers,
+    ARRAY_AGG(DISTINCT image_name ORDER BY image_name)
+        FILTER (WHERE NULLIF(image_name, '') IS NOT NULL)
+        AS docker_images,
+    '[]'::jsonb AS passports,
+    MAX(last_seen) AS last_seen
 """
 
 
@@ -405,7 +439,6 @@ def _filtered_findings_cte(
     selector: str | None = None,
     include_details: bool = True,
     dashboard_page: bool = False,
-    dashboard_summary: bool = False,
 ) -> tuple[str, list[Any]]:
     native_filters = [
         "COALESCE(NULLIF(TRIM(finding.vulnerability_id), ''), "
@@ -553,10 +586,7 @@ def _filtered_findings_cte(
     if source in (None, "wazuh", "circl"):
         cti_source = "local_cti_analytics_findings"
         if dashboard_page:
-            cti_source = "dashboard_cti"
-            wazuh_filters.append("finding.selector IN (SELECT selector FROM selected)")
-        elif dashboard_summary:
-            cti_source = "(" + _DASHBOARD_CTI.format(passport_filter="") + ")"
+            cti_source = "(" + _CTI_PAGE_DETAILS + ")"
         where = " AND ".join([*wazuh_filters, *filters]) or "TRUE"
         wazuh_details = f""",
                 NULL::bigint, finding.passport_id, finding.passport_id, NULL::text,
@@ -582,6 +612,94 @@ def _filtered_findings_cte(
         if include_details else "selector"
     )
     return f"WITH filtered_findings ({columns}) AS ({' UNION ALL '.join(branches)})", query_params
+
+
+def _combined_summary_sql() -> str:
+    """Merge disjoint native and CTI selectors in one statement snapshot.
+
+    A shared selector can also share hosts. Signal that case to the caller
+    instead of adding potentially overlapping counts.
+    """
+    details, _ = _filtered_findings_cte(dashboard_page=True)
+    host_counts = ", ".join(
+        f"COUNT(*) FILTER (WHERE rank = {i}) AS findings_{label}"
+        for i, label in enumerate(VULNERABILITY_SEVERITIES, 1)
+    )
+    merged_counts = ", ".join(
+        f"SUM(findings_{label}) AS findings_{label}" for label in VULNERABILITY_SEVERITIES
+    )
+    severity_rows = " UNION ALL ".join(
+        f"""SELECT '{label}' AS severity, {i} AS severity_rank,
+                   SUM(findings_{label}) AS findings,
+                   COUNT(*) FILTER (WHERE findings_{label} > 0) AS affected_hosts,
+                   (SELECT COUNT(*) FROM selectors WHERE {i} = ANY(severity_ranks)) AS unique_vulnerabilities
+            FROM hosts HAVING SUM(findings_{label}) > 0"""
+        for i, label in enumerate(VULNERABILITY_SEVERITIES, 1)
+    )
+    return f"""
+        WITH dashboard_cti AS MATERIALIZED (
+            {_DASHBOARD_CTI.format(passport_filter="")}
+        ), compact AS MATERIALIZED (
+            SELECT selector, asset_id, cve_name, {_severity_rank("severity")} AS rank,
+                   CASE WHEN score ~ '^[0-9]+([.][0-9]+)?$' THEN score::numeric END AS cvss_score,
+                   CASE WHEN starts_with(passport_id, 'circl:') THEN 'circl' ELSE 'wazuh' END AS source_type
+            FROM dashboard_cti
+        ), cti_selectors AS (
+            SELECT selector, MIN(rank) AS severity_rank, ARRAY[MIN(rank)]::smallint[] AS severity_ranks,
+                   COUNT(DISTINCT asset_id) AS affected_hosts, COUNT(*) AS findings
+            FROM compact GROUP BY selector
+        ), selectors AS (
+            SELECT selector, severity_rank, severity_ranks, affected_hosts, findings FROM vulnerability_rollup
+            UNION ALL SELECT * FROM cti_selectors
+        ), selected AS (
+            SELECT selector FROM selectors ORDER BY affected_hosts DESC, findings DESC, selector LIMIT 8
+        ), host_parts AS (
+            SELECT asset_id, findings, unique_vulnerabilities, high_risk_vulnerabilities,
+                   severity_rank, cvss_score, sources, findings_critical, findings_high,
+                   findings_medium, findings_low, findings_unknown
+            FROM vulnerability_host_rollup
+            UNION ALL
+            SELECT asset_id, COUNT(*), COUNT(DISTINCT selector),
+                   COUNT(DISTINCT selector) FILTER (WHERE rank <= 2), MIN(rank), MAX(cvss_score),
+                   ARRAY_AGG(DISTINCT source_type), {host_counts}
+            FROM compact GROUP BY asset_id
+        ), hosts AS (
+            SELECT asset_id, SUM(findings) AS finding_count, SUM(unique_vulnerabilities) AS unique_vulnerabilities,
+                   SUM(high_risk_vulnerabilities) AS high_risk_vulnerabilities, MIN(severity_rank) AS severity_rank,
+                   MAX(cvss_score) AS cvss_score, {merged_counts}
+            FROM host_parts GROUP BY asset_id
+        ), top_hosts AS (
+            SELECT h.*, c.display_name, c.hostname, c.fqdn, c.ip_address, c.os_name, c.os_version,
+                   c.asset_type, c.last_seen,
+                   CASE h.severity_rank WHEN 1 THEN 'critical' WHEN 2 THEN 'high'
+                       WHEN 3 THEN 'medium' WHEN 4 THEN 'low' ELSE 'unknown' END AS severity,
+                   ARRAY(SELECT DISTINCT src FROM host_parts hp, unnest(hp.sources) src
+                         WHERE hp.asset_id = h.asset_id ORDER BY src) AS sources
+            FROM hosts h JOIN asset_cards c USING (asset_id)
+            ORDER BY finding_count DESC, high_risk_vulnerabilities DESC, unique_vulnerabilities DESC, h.asset_id
+            LIMIT 8
+        ), top_vulns AS (
+            {details}
+            {_SUMMARY_TOP_SELECT}
+            FROM filtered_findings GROUP BY selector
+            ORDER BY affected_hosts DESC, findings DESC, selector
+        ), cves AS (
+            SELECT unnest(cves) FROM vulnerability_rollup
+            UNION SELECT cve_name FROM compact
+        ), severities AS ({severity_rows})
+        SELECT COUNT(*) AS affected_hosts, SUM(finding_count) AS findings,
+               COUNT(*) FILTER (WHERE severity_rank <= 2) AS high_risk_hosts,
+               (SELECT COUNT(*) FROM selectors) AS unique_vulnerabilities,
+               (SELECT COUNT(*) FROM selectors WHERE severity_rank = 5) AS unrated_vulnerabilities,
+               (SELECT COUNT(*) FROM cves) AS unique_cves,
+               (SELECT jsonb_agg(s ORDER BY severity_rank) FROM severities s) AS by_severity,
+               (SELECT jsonb_agg(h ORDER BY finding_count DESC, high_risk_vulnerabilities DESC,
+                        unique_vulnerabilities DESC, asset_id) FROM top_hosts h) AS top_hosts,
+               (SELECT jsonb_agg(v ORDER BY affected_hosts DESC, findings DESC, selector)
+                FROM top_vulns v) AS top_vulnerabilities
+        FROM hosts
+        HAVING NOT EXISTS (SELECT 1 FROM cti_selectors JOIN vulnerability_rollup USING (selector))
+    """
 
 
 def _decode_vulnerability(row: dict[str, Any]) -> dict[str, Any]:
@@ -1068,7 +1186,6 @@ class VulnerabilityAnalyticsRepository:
         )
         use_rollup = ROLLUP_ENABLED and dashboard_summary
         cte, params = _filtered_findings_cte(
-            dashboard_summary=dashboard_summary,
             q=q,
             host_q=host_q,
             os=os,
@@ -1126,7 +1243,15 @@ class VulnerabilityAnalyticsRepository:
                 ).fetchone()
                 or {}
             )
-            if use_rollup and not _has_current_wazuh_matches(conn):
+            has_cti = use_rollup and _has_current_wazuh_matches(conn)
+            combined = conn.execute(_combined_summary_sql()).fetchone() if has_cti else None
+            if combined is not None:
+                totals_row = dict(combined)
+                severity_rows = totals_row.pop("by_severity") or []
+                top_vulnerability_rows = totals_row.pop("top_vulnerabilities") or []
+                top_host_rows = totals_row.pop("top_hosts") or []
+                fix_map = self._top_fix_map(conn, top_vulnerability_rows)
+            elif use_rollup and not has_cti:
                 (
                     totals_row,
                     severity_rows,
@@ -1204,31 +1329,7 @@ class VulnerabilityAnalyticsRepository:
                         aggregated.passports,
                         aggregated.last_seen
                     FROM (
-                        SELECT
-                            selector,
-                            MAX(NULLIF(vulnerability_id, '')) AS vulnerability_id,
-                            MAX(NULLIF(cve, '')) AS cve,
-                            MAX(NULLIF(name, '')) AS name,
-                            CASE MIN(severity_rank)
-                                WHEN 1 THEN 'critical' WHEN 2 THEN 'high' WHEN 3 THEN 'medium'
-                                WHEN 4 THEN 'low' ELSE 'unknown' END AS severity,
-                            MIN(severity_rank) AS severity_rank,
-                            MAX(cvss_score) AS cvss_score,
-                            COUNT(DISTINCT asset_id) AS affected_hosts,
-                            COUNT(*) AS findings,
-                            COUNT(DISTINCT group_id) AS affected_objects,
-                            ARRAY_AGG(DISTINCT object_name ORDER BY object_name)
-                                FILTER (WHERE NULLIF(object_name, '') IS NOT NULL)
-                                AS components,
-                            ARRAY_AGG(DISTINCT source_type ORDER BY source_type) AS sources,
-                            ARRAY_AGG(DISTINCT container_name ORDER BY container_name)
-                                FILTER (WHERE NULLIF(container_name, '') IS NOT NULL)
-                                AS docker_containers,
-                            ARRAY_AGG(DISTINCT image_name ORDER BY image_name)
-                                FILTER (WHERE NULLIF(image_name, '') IS NOT NULL)
-                                AS docker_images,
-                            '[]'::jsonb AS passports,
-                            MAX(last_seen) AS last_seen
+                        {_SUMMARY_TOP_SELECT}
                         FROM filtered_findings
                         {top_filter}
                         GROUP BY selector

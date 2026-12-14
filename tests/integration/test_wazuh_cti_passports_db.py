@@ -26,6 +26,35 @@ from app.services.wazuh_asset_scheduler import reconcile_due_assets
 pytestmark = pytest.mark.integration
 
 
+def _check_mixed_dashboard(analytics, passport_id):
+    """Compare the fast summary and full scan with a shared host and then a shared selector."""
+    with db.connect() as conn:
+        group_id = conn.execute(
+            """INSERT INTO asset_card_vulnerability_groups
+               (asset_id, source_type, collection_type, collection_id, group_order, updated_at)
+               VALUES ('linux-test', 'software', 'software', 'mixed', 99, 'test') RETURNING id"""
+        ).fetchone()["id"]
+    try:
+        for vid in ("native-only", passport_id):
+            with db.connect() as conn:
+                conn.execute("DELETE FROM asset_card_vulnerabilities WHERE group_id = %s", (group_id,))
+                conn.execute(
+                    """INSERT INTO asset_card_vulnerabilities
+                       (asset_id, group_id, vulnerability_id, severity, updated_at)
+                       VALUES ('linux-test', %s, %s, 'medium', 'test')""",
+                    (group_id, vid),
+                )
+            with patch("app.repositories.vulnerabilities.ROLLUP_ENABLED", False):
+                expected = analytics.summary()
+            actual = analytics.summary()
+            assert actual == expected
+            assert actual["totals"]["findings"] == 2
+            assert actual["totals"]["unique_vulnerabilities"] == (1 if vid == passport_id else 2)
+    finally:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM asset_card_vulnerability_groups WHERE id = %s", (group_id,))
+
+
 def test_bulk_snapshot_updates_local_passports_once_and_reports_invalid_records(test_db, monkeypatch, tmp_path):
     cves = ["CVE-2025-1000", "CVE-2025-1001", "CVE-2025-1002"]
     db.upsert_vulnerability_passports([{"internal_id": "mpvm-a", "cves": cves}])
@@ -273,6 +302,7 @@ def test_wazuh_passport_is_unique_and_caches_cti(test_db, monkeypatch):
     reference = analytics.summary(q=cve)
     for key in ("totals", "by_severity", "top_vulnerabilities", "top_hosts"):
         assert summary[key] == reference[key]
+    _check_mixed_dashboard(analytics, passport_id)
     assert analytics.list(source="software")["total"] == 0
     assert analytics.list(q=cve, has_fix="no", sort_by="how_to_fix")["total"] == 1
     assert analytics.summary(q=cve, source="wazuh")["totals"]["affected_hosts"] == 1
@@ -328,6 +358,9 @@ def test_wazuh_passport_is_unique_and_caches_cti(test_db, monkeypatch):
     assert assess_asset("linux-test")["matches"] == result["matches"]
     assert local_asset_wazuh_cti_matches("linux-test", additional_only=True)["matches"] == []
     assert analytics.list(q=cve, source="wazuh")["total"] == 0
+    with patch("app.repositories.vulnerabilities.ROLLUP_ENABLED", False):
+        native_only = analytics.summary()
+    assert analytics.summary() == native_only
     assert list(db.iter_vulnerability_report_rows("wazuh", ["linux-test"])) == []
 
     with db.connect() as conn:
