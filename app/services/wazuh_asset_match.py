@@ -13,7 +13,10 @@ from typing import Any
 import psycopg
 
 from ..persistence import connection, schema
+from ..repositories import circl_osv as osv_repo
 from ..repositories.asset_cards import wazuh_match
+from . import package_metadata
+from .circl_osv import OSV_SOURCES
 
 PLATFORMS = {
     ("ubuntu", "20.04"): ("canonical", "focal"),
@@ -231,7 +234,20 @@ def reconcile_asset(asset_id: str, cutoff: datetime, stop: Event) -> None:
         circl = _assess_asset(conn, asset_id, stop, source="circl", inventory=inventory)
         if circl is not None and not stop.is_set():
             result["circl"] = {key: value for key, value in circl.items() if key != "matches"}
+            linked = sorted({match["passport_id"] for match in circl["matches"]})
+            result["circl"]["osv_metadata"] = osv_repo.metadata_counts(conn, linked, OSV_SOURCES)
             result["matches"].extend(circl["matches"])
+            if result["platform"] and result["platform"][0] in {"canonical", "debian"}:
+                pairs = {(name, version) for name, version, _ in inventory["packages"] or [] if name and version}
+                counts = package_metadata.summarize(
+                    {"name": name, "version": version, "family": "deb"} for name, version in pairs
+                )
+                # The inventory query does not request origin or source fields.
+                for key in ("declared_origin", "declared_source"):
+                    counts.pop(key, None)
+                result["package_metadata"] = counts
+            if stop.is_set():
+                return
             wazuh_match.save_assessment(conn, asset_id, result)
 
 
@@ -255,6 +271,8 @@ def load_asset_assessment(
             }
         matches = [match for match in result["matches"] if match["passport_id"].startswith(f"{source}:")]
         summary = result.pop("circl", {})
+        if "package_metadata" in result:
+            summary["package_metadata"] = result["package_metadata"]
         result = {**(summary if source == "circl" else result), "matches": matches}
         if additional_only:
             _exclude_existing(conn, asset_id, result)

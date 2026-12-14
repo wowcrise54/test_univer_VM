@@ -69,8 +69,16 @@ def test_debian_tracker_rules_assess_saved_bookworm_inventory(test_db, monkeypat
     with db.connect() as conn:
         releases = conn.execute("SELECT release FROM circl_package_rules WHERE cve = %s", (cve,)).fetchall()
         assert [row["release"] for row in releases] == ["bookworm"]
+        for identifier, detail in [("legacy", {}), ("new", {"affected": [{"package": {"name": "example"}}]})]:
+            conn.execute(
+                "INSERT INTO circl_osv_advisories (source, advisory_id, modified, cves, detail) "
+                "VALUES ('osv_ubuntu', %s, now(), %s, %s)", (identifier, [cve], Jsonb(detail)),
+            )
     reconcile_due_assets(Event())
     result = local_asset_circl_matches(asset)
+    assert result["package_metadata"]["parsed"] == 2
+    assert result["package_metadata"]["debian"] == 2
+    assert result["osv_metadata"] == {"bulletins": 2, "with_affected": 1}
     assert result["evaluated_packages"] == 2
     assert [(match["cve"], match["version"]) for match in result["matches"]] == [(cve, "2.0-1+deb12u1")]
 

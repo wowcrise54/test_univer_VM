@@ -56,6 +56,22 @@ def publish(conn: Connection, source: str, snapshot: datetime, checkpoint: datet
     """, (source, snapshot, checkpoint, source))
 
 
+def metadata_counts(conn: Connection, passport_ids: list[str], sources: tuple[str, ...]) -> dict[str, int]:
+    """Count bulletins already linked to the supplied passports, including legacy summaries."""
+    if not passport_ids:
+        return {"bulletins": 0, "with_affected": 0}
+    return conn.execute("""
+        SELECT count(*) AS bulletins,
+               count(*) FILTER (WHERE jsonb_typeof(detail->'affected') = 'array'
+                                AND detail->'affected' <> '[]'::jsonb) AS with_affected
+        FROM circl_osv_advisories
+        WHERE source = ANY(%s) AND cves && ARRAY(
+            SELECT DISTINCT cve_name FROM vulnerability_passport_cves
+            WHERE passport_internal_id = ANY(%s)
+        )
+    """, (list(sources), passport_ids)).fetchone()
+
+
 def for_passport(conn: Connection, passport_id: str) -> list[dict[str, Any]]:
     return conn.execute("""
         WITH linked AS (
