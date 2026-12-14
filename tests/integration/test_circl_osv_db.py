@@ -47,7 +47,9 @@ def bulletin():
     return {
         "id": "USN-99999-1", "summary": "Example notice", "modified": "2026-01-03T00:00:00Z",
         "upstream": ["UBUNTU-CVE-2099-1111", "CVE-2099-1111"], "related": ["CVE-2099-2222"],
-        "affected": [{"package": {"name": "example", "ecosystem": release}}
+        "affected": [{"package": {"name": "example", "ecosystem": release},
+                      "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2-1"}]}],
+                      "versions": ["1-1"], "ecosystem_specific": {"source": "example-src"}}
                      for release in ("Ubuntu:24.04:LTS", "Ubuntu:Pro:24.04:LTS", "Ubuntu:24.04:LTS")],
     }
 
@@ -74,6 +76,7 @@ def test_osv_enriches_existing_passports_without_duplicating_or_replacing(test_d
         assert row["name"] == "Original"
         notice, = row["osv_advisories"]
         assert notice["cves"] == ["CVE-2099-1111"]
+        assert notice["detail"]["affected"] == bulletin()["affected"]
         assert notice["detail"]["releases"] == [
             {"name": "Ubuntu:24.04:LTS", "packages": 1}, {"name": "Ubuntu:Pro:24.04:LTS", "packages": 1},
         ]

@@ -117,6 +117,9 @@ def normalize(source: str, record: dict[str, Any]) -> tuple:
         "withdrawn": record.get("withdrawn"),
         "releases": [{"name": key, "packages": len(names)} for key, names in sorted(releases.items())],
     }
+    if source in OSV_SOURCES:
+        # Preserve event order, explicit versions and ecosystem-specific metadata.
+        detail["affected"] = record.get("affected") or []
     if source in CSAF_SOURCES:
         detail.update(publisher=record["publisher"], status=record["status"])
     return source, identifier, modified, sorted(cves) if not detail["withdrawn"] else [], detail
