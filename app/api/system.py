@@ -13,6 +13,7 @@ from ..mpvm_client import (
     TRENDING_VULNERABILITY_PDQL,
     VULNER_PASSPORT_PDQL,
 )
+from ..services.job_runtime import worker_status
 from ..services.mpvm_session import mpvm_session_connected
 from .routers import system_router
 
@@ -52,7 +53,7 @@ def system_status() -> dict[str, Any]:
     circuit = db.database_circuit_status()
     connected = mpvm_session_connected()
     mpvm_state = "ok" if connected else "degraded"
-    workers_state = "ok" if readiness["ready"] else "down"
+    workers = worker_status(readiness["ready"])
     components = {
         "application": {"state": "ok", "message": "Приложение работает.", "retryable": False},
         "database": {
@@ -69,9 +70,8 @@ def system_status() -> dict[str, Any]:
             "api_url": deps.SESSION.api_url,
         },
         "background_workers": {
-            "state": workers_state,
-            "message": "Фоновые исполнители готовы." if workers_state == "ok" else "Фоновые операции ожидают восстановления PostgreSQL.",
-            "retryable": workers_state != "ok",
+            **workers,
+            "retryable": workers["state"] != "ok",
             "limits": {
                 "scan_postprocess": deps.SCAN_POSTPROCESS_WORKERS,
                 "scan_asset_process": deps.SCAN_ASSET_PROCESS_WORKERS,
@@ -81,7 +81,7 @@ def system_status() -> dict[str, Any]:
             },
         },
     }
-    overall = "ok" if readiness["ready"] and connected else "degraded"
+    overall = "ok" if readiness["ready"] and connected and workers["state"] == "ok" else "degraded"
     return {"state": overall, "checked_at": checked_at, "components": components}
 
 

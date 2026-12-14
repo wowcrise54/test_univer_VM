@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import psycopg
@@ -25,7 +26,10 @@ def start_asset_search_backfill(*, strict: bool = False) -> None:
         log_exception("app", "asset_search.enqueue.failed")
 
 
-def run_asset_search_backfill(*, operation_id: str | None = None, stop: threading.Event | None = None) -> None:
+def run_asset_search_backfill(
+    *, operation_id: str | None = None, stop: threading.Event | None = None,
+    on_batch: Callable[[], None] | None = None,
+) -> None:
     operation_id = operation_id or str(uuid.uuid4())
     try:
         coverage = db.asset_card_search_index_coverage()
@@ -61,6 +65,8 @@ def run_asset_search_backfill(*, operation_id: str | None = None, stop: threadin
                 batch = db.backfill_asset_card_software_inventory_batch(limit=20)
             if not batch["processed"]:
                 break
+            if on_batch:
+                on_batch()
             coverage = db.asset_card_search_index_coverage()
             indexed = min(
                 coverage["indexed_cards"],

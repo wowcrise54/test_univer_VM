@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from .. import db
@@ -19,6 +18,8 @@ from ..diagnostics import (
 from ..mpvm.asset_metadata import ASSET_CARD_STAGE_PROGRESS
 from ..mpvm.docker_vulnerabilities import validate_docker_vulnerability_pdql
 from ..mpvm_client import DOCKER_VULNERABILITY_PDQL, AuthConfig
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
+from ..mpvm_lanes import background_call
 from ..services.asset_card_builder import AssetCardBuildCancelled, AssetCardRequestExecutor
 
 ports: Provider[ServicesAssetCardBuildJobsPorts] = unbound
@@ -32,6 +33,7 @@ def unregister_asset_card_build_job(job_id: str) -> None:
     ports().CONTAINER.operation_runner.cancellations.remove("asset-card", job_id)
 
 
+@background_call
 def run_asset_card_build_job(
     *,
     job_id: str,
@@ -66,6 +68,7 @@ def run_asset_card_build_job(
             deps.ASSET_CARD_BUILD_SEMAPHORE.release()
 
 
+@background_call
 def run_asset_card_build_jobs(
     *,
     jobs: list[dict[str, Any]],

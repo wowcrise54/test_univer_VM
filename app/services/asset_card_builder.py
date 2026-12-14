@@ -5,7 +5,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime
 from typing import Any
@@ -42,6 +42,7 @@ from ..mpvm.common import (
 )
 from ..mpvm.docker_vulnerabilities import build_docker_vulnerability_source
 from ..mpvm_client import DOCKER_VULNERABILITY_PDQL, AuthConfig, MpVmApiError, MpVmClient
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 
 # Process-wide resources owned by the application container. They are bound by
 # configure() when app.main builds the container; the placeholders keep the

@@ -1,13 +1,19 @@
 """Local-only queue consumers. Never serialize MP VM sessions or credentials."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
+from os import getenv
 from threading import Event, Thread
 from time import monotonic
+from uuid import UUID, uuid4
+
+from psycopg import Connection
 
 from .. import auth
-from ..diagnostics import log_exception
+from ..diagnostics import log_event, log_exception
+from ..job_settings import TIMING
 from ..persistence.connection import connect
-from ..repositories import jobs
+from ..repositories import jobs, runtime_nodes
 from ..repositories.asset_cards import wazuh_match
 from ..repositories.remediation import RemediationRepository
 from .asset_search_backfill import run_asset_search_backfill
@@ -15,15 +21,40 @@ from .wazuh_asset_match import reconcile_asset
 from .wazuh_asset_scheduler import BATCH_SIZE, POLL_SECONDS, RECHECK_INTERVAL
 
 
-def schedule() -> None:
-    jobs.maintain()
+def _periodic(conn: Connection[jobs.Row]) -> None:
     now = datetime.now(UTC)
+    jobs.enqueue(conn, "audit_retention", now.date().isoformat(), {}, priority=3)
+    jobs.enqueue(conn, "sweep", now.strftime("%Y%m%d%H%M"), {}, priority=2)
+
+
+def schedule() -> None:
     with connect() as conn:
-        jobs.enqueue(conn, "audit_retention", now.date().isoformat(), {}, priority=3)
-        jobs.enqueue(conn, "sweep", now.strftime("%Y%m%d%H%M"), {}, priority=2)
+        jobs.maintain(conn)
+        _periodic(conn)
 
 
-def sweep(job: jobs.Row, stop: Event) -> None:
+def scheduler_step(node: UUID, *, recover: bool = True) -> int:
+    with connect() as conn:
+        if not runtime_nodes.acquire(conn, node):
+            return 0
+        due = runtime_nodes.tick_due(conn, POLL_SECONDS)
+        if recover or due:
+            jobs.maintain(conn, cleanup=due)
+        if due:
+            _periodic(conn)
+        return jobs.dispatch(conn)
+
+
+class JobControl(Event):
+    def __init__(self) -> None:
+        super().__init__()
+        self.last_progress = monotonic()
+
+    def advance(self) -> None:
+        self.last_progress = monotonic()
+
+
+def sweep(job: jobs.Row, stop: JobControl) -> None:
     cutoff = datetime.now(UTC) - RECHECK_INTERVAL
     after = ""
     while not stop.is_set():
@@ -31,6 +62,7 @@ def sweep(job: jobs.Row, stop: Event) -> None:
         if not ids:
             return
         jobs.schedule_assessments(job["dedup_key"], ids)
+        stop.advance()
         after = ids[-1]
 
 
@@ -43,11 +75,11 @@ def cleanup(job: jobs.Row, stop: Event) -> None:
         auth.cleanup_audit_events(365)
 
 
-def backfill(job: jobs.Row, stop: Event) -> None:
-    run_asset_search_backfill(operation_id=job["dedup_key"], stop=stop)
+def backfill(job: jobs.Row, stop: JobControl) -> None:
+    run_asset_search_backfill(operation_id=job["dedup_key"], stop=stop, on_batch=stop.advance)
 
 
-def remediation(job: jobs.Row, stop: Event) -> None:
+def remediation(job: jobs.Row, stop: JobControl) -> None:
     repository = RemediationRepository()
     ids = repository.asset_ids()
     failed = False
@@ -59,6 +91,7 @@ def remediation(job: jobs.Row, stop: Event) -> None:
             return
         try:
             repository.reconcile_asset(asset_id, stale_days=job["payload"]["stale_days"])
+            stop.advance()
         except Exception:
             failed = True
             log_exception("remediation", "case.reconcile.failed", asset_id=asset_id)
@@ -66,7 +99,7 @@ def remediation(job: jobs.Row, stop: Event) -> None:
         raise RuntimeError("Incomplete remediation reconciliation")
 
 
-HANDLERS = {
+HANDLERS: dict[str, Callable[[jobs.Row, JobControl], None]] = {
     "sweep": sweep,
     "assessment": assess,
     "audit_retention": cleanup,
@@ -75,20 +108,59 @@ HANDLERS = {
 }
 
 
-def work_once(shutdown: Event) -> bool:
-    job = jobs.claim(list(HANDLERS))
+def worker_status(ready: bool) -> jobs.Row:
+    if not ready:
+        return {"state": "down", "message": "Фоновые операции ожидают восстановления PostgreSQL."}
+    try:
+        counts = runtime_nodes.status()
+    except Exception:
+        log_exception("runtime", "node.status.failed")
+        return {"state": "degraded", "message": "Не удалось проверить фоновые процессы."}
+    if not counts["workers"]:
+        return {**counts, "state": "down", "message": "Задания ожидают восстановления обработчиков."}
+    if not counts["leader"]:
+        return {**counts, "state": "degraded", "message": "Нет активного планировщика."}
+    if counts["schedulers"] < 2:
+        return {**counts, "state": "degraded", "message": "Резервный планировщик недоступен."}
+    return {**counts, "state": "ok", "message": "Фоновые исполнители готовы."}
+
+
+def work_once(
+    shutdown: Event, node: UUID | None = None, kinds: list[str] | None = None,
+    *, terminate_worker: Callable[[], None] | None = None,
+) -> bool:
+    job = jobs.claim(list(HANDLERS) if kinds is None else kinds, universal=kinds is None)
     if job is None:
         return False
-    stop = Event()
+    stop = JobControl()
     finished = Event()
+    stalled = Event()
+    try:
+        timeout = max(1, int(getenv(f"MPVM_STALL_{job['kind'].upper()}_SECONDS", "1800")))
+    except ValueError:
+        log_event("runtime", "job.invalid_stall_timeout", kind=job["kind"])
+        timeout = 1800
+    heartbeat_failed = Event()
 
     def heartbeat() -> None:
-        while not finished.wait(2):
+        next_signal = 0.0
+        while not finished.wait(min(2, TIMING.heartbeat)):
             try:
+                if monotonic() - stop.last_progress >= timeout:
+                    stalled.set()
+                    stop.set()
+                    log_event("runtime", "job.stalled", job_id=job["id"])
+                    if terminate_worker and not finished.wait(min(5, TIMING.lease / 2)):
+                        terminate_worker()
+                    return
+                if node is not None and monotonic() >= next_signal:
+                    runtime_nodes.heartbeat(node, "worker", kinds)
+                    next_signal = monotonic() + TIMING.heartbeat
                 if shutdown.is_set() or not jobs.renew(job):
                     stop.set()
                     return
             except Exception:
+                heartbeat_failed.set()
                 stop.set()
                 log_exception("runtime", "job.heartbeat.failed", job_id=job["id"])
                 return
@@ -107,23 +179,43 @@ def work_once(shutdown: Event) -> bool:
     finally:
         finished.set()
         thread.join()
-    jobs.settle(job, error, interrupted=stop.is_set())
+    if stalled.is_set():
+        error = "progress_timeout"
+    elif heartbeat_failed.is_set():
+        error = "heartbeat_failed"
+    if not jobs.settle(job, error, interrupted=stop.is_set() and shutdown.is_set() and not error):
+        log_event("runtime", "job.ownership_lost", job_id=job["id"])
     return True
 
 
-def run(role: str, stop: Event) -> None:
-    next_tick = next_dispatch = 0.0
-    while not stop.is_set():
+def run(
+    role: str, stop: Event, node: UUID | None = None, kinds: list[str] | None = None,
+    *, terminate_worker: Callable[[], None] | None = None,
+) -> None:
+    node = node or uuid4()
+    next_signal = next_recovery = 0.0
+    try:
+        while not stop.is_set():
+            try:
+                if role == "scheduler":
+                    recover = monotonic() >= next_recovery
+                    count = scheduler_step(node, recover=recover)
+                    if recover:
+                        next_recovery = monotonic() + max(1, TIMING.heartbeat // 2)
+                    busy = count == 100
+                else:
+                    busy = work_once(stop, node, kinds, terminate_worker=terminate_worker)
+                if monotonic() >= next_signal:
+                    runtime_nodes.heartbeat(node, role, kinds)
+                    next_signal = monotonic() + TIMING.heartbeat
+                if busy:
+                    continue
+                stop.wait(min(2, TIMING.heartbeat))
+            except Exception:
+                log_exception("runtime", "queue.poll.failed", role=role)
+                stop.wait(5)
+    finally:
         try:
-            if role != "worker":
-                if monotonic() >= next_tick:
-                    schedule()
-                    next_tick = monotonic() + POLL_SECONDS
-                if monotonic() >= next_dispatch:
-                    next_dispatch = monotonic() + (0 if jobs.dispatch() == 100 else 2)
-            if role != "scheduler" and work_once(stop):
-                continue
-            stop.wait(2)
+            runtime_nodes.resign(node)
         except Exception:
-            log_exception("runtime", "queue.poll.failed", role=role)
-            stop.wait(5)
+            log_exception("runtime", "node.resign.failed", role=role)

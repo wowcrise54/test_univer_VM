@@ -20,6 +20,15 @@ import pytest
 from app import db
 
 
+@pytest.fixture(scope="session", autouse=True)
+def drain_diagnostics_before_capture_closes():
+    """Stop the asynchronous log writer while pytest's stderr is still open."""
+    from app.diagnostics import shutdown_diagnostics
+
+    yield
+    shutdown_diagnostics()
+
+
 def _host_from_url(url: str) -> tuple[str, int]:
     rest = url.split("://", 1)[1]
     host_part = rest.rsplit("@", 1)[-1]

@@ -6,6 +6,8 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
+from ..mpvm_lanes import WorkloadExecutor, run_in_lane
+
 
 class CancellationRegistry:
     """Thread-safe registry for cancellation tokens owned by active jobs."""
@@ -65,9 +67,9 @@ class OperationRunner:
             executor = self._executors.get(queue)
             if executor is None:
                 workers = max(1, self._worker_limits.get(queue, 1))
-                executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=queue)
+                executor = WorkloadExecutor(max_workers=workers, thread_name_prefix=queue)
                 self._executors[queue] = executor
-            future = executor.submit(function, *args, **kwargs)
+            future = executor.submit(run_in_lane, queue, function, *args, **kwargs)
             self._futures.add(future)
         future.add_done_callback(self._forget)
         return future
@@ -97,7 +99,7 @@ class EmbeddedJobs:
         self._runner = runner
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._futures: list[Future[Any]] = []
+        self._futures: dict[str, Future[Any]] = {}
 
     def start(self) -> None:
         if os.getenv("MPVM_EXTERNAL_WORKERS") == "1":
@@ -105,13 +107,15 @@ class EmbeddedJobs:
         from ..services.job_runtime import run
 
         with self._lock:
-            if not self._stop.is_set() and any(not task.done() for task in self._futures):
-                return
-            self._stop = threading.Event()
-            self._futures = [
-                self._runner.submit(f"runtime-{role}", run, role, self._stop)
-                for role in ("scheduler", "worker")
-            ]
+            if self._stop.is_set():
+                self._stop = threading.Event()
+                self._futures.clear()
+            for role in ("scheduler", "worker"):
+                task = self._futures.get(role)
+                if task is None or task.done():
+                    self._futures[role] = self._runner.submit(
+                        f"runtime-{role}", run, role, self._stop
+                    )
 
     def stop(self) -> None:
         with self._lock:

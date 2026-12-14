@@ -1,4 +1,12 @@
 services:
+  scheduler:
+    extends:
+      file: compose.workers.yml
+      service: scheduler
+  worker:
+    extends:
+      file: compose.workers.yml
+      service: worker
   mpvm-client:
     build: .
     ports:
@@ -7,6 +15,10 @@ services:
       - path: .env
         required: false
     environment:
+      MPVM_EXTERNAL_WORKERS: "1"
+      MPVM_GLOBAL_REQUEST_LIMIT: "${MPVM_GLOBAL_REQUEST_LIMIT:-20}"
+      MPVM_ADMISSION_TIMEOUT_SECONDS: "${MPVM_ADMISSION_TIMEOUT_SECONDS:-60}"
+      MPVM_SLOW_REQUEST_SECONDS: "${MPVM_SLOW_REQUEST_SECONDS:-15}"
       MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
       MPVM_BACKGROUND_REQUEST_LIMIT: "${MPVM_BACKGROUND_REQUEST_LIMIT:-20}"
       MPVM_ASSET_CARD_REQUEST_WORKERS: "${MPVM_ASSET_CARD_REQUEST_WORKERS:-20}"

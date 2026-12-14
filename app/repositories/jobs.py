@@ -1,11 +1,13 @@
 """PostgreSQL queue. Claim, renewal and settlement use short independent transactions."""
 
+from contextlib import nullcontext
 from typing import Any
 from uuid import uuid4
 
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
+from ..job_settings import TIMING
 from ..persistence.connection import connect
 
 Row = dict[str, Any]
@@ -57,8 +59,8 @@ def schedule_assessments(key: str, ids: list[str]) -> None:
         """, ("sweep:" + key + ":", ids))
 
 
-def dispatch() -> int:
-    with connect() as conn:
+def dispatch(connection: Connection[Row] | None = None) -> int:
+    with (nullcontext(connection) if connection is not None else connect()) as conn:
         events = conn.execute("""
             SELECT id,asset_id FROM runtime_outbox WHERE dispatched_at IS NULL
             AND topic='AssetInventoryUpdated' ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED
@@ -72,8 +74,8 @@ def dispatch() -> int:
         return len(events)
 
 
-def maintain() -> None:
-    with connect() as conn:
+def maintain(connection: Connection[Row] | None = None, *, cleanup: bool = True) -> None:
+    with (nullcontext(connection) if connection is not None else connect()) as conn:
         conn.execute(
             """
             UPDATE runtime_jobs SET state=CASE WHEN attempts >= %s THEN 'failed' ELSE 'queued' END,
@@ -88,27 +90,33 @@ def maintain() -> None:
             FROM runtime_jobs parent WHERE j.depends_on=parent.id AND j.state='queued'
             AND parent.state IN ('failed','cancelled')
         """)
+        if not cleanup:
+            return
+        conn.execute("DELETE FROM runtime_nodes WHERE seen_at < now()-interval '1 day'")
         conn.execute("DELETE FROM runtime_outbox WHERE dispatched_at < now()-interval '7 days'")
         conn.execute("""DELETE FROM runtime_jobs j WHERE finished_at < now()-interval '30 days'
             AND NOT EXISTS (SELECT FROM runtime_jobs child WHERE child.depends_on=j.id)""")
 
 
-def claim(kinds: list[str]) -> Row | None:
+def claim(kinds: list[str], *, universal: bool = False) -> Row | None:
     with connect() as conn:
         return conn.execute(
             """
             WITH candidate AS (
                 SELECT j.id FROM runtime_jobs j
                 WHERE j.kind=ANY(%s) AND j.state='queued' AND j.available_at<=now()
+                AND (NOT %s OR j.available_at<=now()-%s*interval '1 second' OR NOT EXISTS (
+                    SELECT FROM runtime_nodes n WHERE n.role='worker' AND j.kind=ANY(n.kinds)
+                    AND n.seen_at>now()-%s*interval '1 second'))
                 AND (j.depends_on IS NULL OR EXISTS (
                     SELECT FROM runtime_jobs p WHERE p.id=j.depends_on AND p.state='done'))
                 ORDER BY priority DESC, available_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
             )
             UPDATE runtime_jobs j SET state='running',owner=%s,attempts=attempts+1,
-                lease_until=now()+interval '60 seconds',progress=0
+                lease_until=now()+%s*interval '1 second',progress=0
             FROM candidate WHERE j.id=candidate.id RETURNING j.*
         """,
-            (kinds, uuid4()),
+            (kinds, universal, TIMING.warning, TIMING.warning, uuid4(), TIMING.lease),
         ).fetchone()
 
 
@@ -117,10 +125,10 @@ def renew(job: Row, progress: int | None = None) -> bool:
         return bool(
             conn.execute(
                 """
-            UPDATE runtime_jobs SET lease_until=now()+interval '60 seconds',progress=coalesce(%s,progress)
+            UPDATE runtime_jobs SET lease_until=now()+%s*interval '1 second',progress=coalesce(%s,progress)
             WHERE id=%s AND owner=%s AND state='running' AND lease_until>now()
         """,
-                (progress, job["id"], job["owner"]),
+                (TIMING.lease, progress, job["id"], job["owner"]),
             ).rowcount
         )
 

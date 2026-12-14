@@ -5,7 +5,7 @@ import copy
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
@@ -25,6 +25,7 @@ from ..core.ports import Provider, ServicesAssetCardRefreshPorts, unbound
 from ..mpvm.common import as_dict, http_error
 from ..mpvm.scanner_task_rows import remote_scanner_task_templates
 from ..mpvm_client import MpVmApiError
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 
 ports: Provider[ServicesAssetCardRefreshPorts] = unbound
 

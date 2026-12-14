@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import psycopg
@@ -34,6 +34,7 @@ from ..mpvm_client import (
     is_host_discovery_profile,
     status_strings,
 )
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..persistence import codecs
 from .stale_scan_assets import cleanup_stale_scan_assets
 

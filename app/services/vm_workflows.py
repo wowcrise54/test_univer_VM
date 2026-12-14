@@ -3,9 +3,10 @@ from __future__ import annotations
 import builtins
 import threading
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from typing import TYPE_CHECKING, Any
 
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..repositories.vm_workflows import ACTIVE, TERMINAL, VmWorkflowRepository
 from .snapshot_cache import SnapshotCache
 

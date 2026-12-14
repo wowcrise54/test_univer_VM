@@ -435,12 +435,16 @@ class MpVmClient:
             timeout=self.auth.timeout,
             stream=True,
         )
-        self._raise_for_status(response, "export CSV")
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("wb") as output_file:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    output_file.write(chunk)
+        try:
+            self._raise_for_status(response, "export CSV")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with output_path.open("wb") as output_file:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        output_file.write(chunk)
+        finally:
+            if response.raw is not None:
+                response.close()
 
     def list_credentials(self, access_token: str) -> list[dict[str, Any]]:
         return ensure_list(self.get_json(access_token, CREDENTIALS_PATH), "credentials")

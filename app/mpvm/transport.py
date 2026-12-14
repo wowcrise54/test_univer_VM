@@ -3,7 +3,10 @@ from __future__ import annotations
 import logging
 import threading
 import warnings
+from contextlib import ExitStack
+from typing import Any
 
+from requests import Response
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import InsecureRequestWarning
 from urllib3.util import Retry
@@ -52,8 +55,30 @@ def build_retry_adapter() -> HTTPAdapter:
     return HTTPAdapter(max_retries=retry)
 
 
+class LimitedSession(DiagnosticSession):
+    def _send_request(self, method: str, url: str, **kwargs: Any) -> Response:
+        from ..services.mpvm_capacity import permit
+
+        with ExitStack() as stack:
+            results = stack.enter_context(permit(url))
+            response = super()._send_request(method, url, **kwargs)
+            results.append(response)
+            if kwargs.get("stream"):
+                held = stack.pop_all()
+                close = response.close
+
+                def release_stream() -> None:
+                    try:
+                        close()
+                    finally:
+                        held.close()
+
+                response.close = release_stream  # type: ignore[method-assign]
+            return response
+
+
 def build_session(*, verify_tls: bool) -> DiagnosticSession:
-    session = DiagnosticSession()
+    session = LimitedSession()
     session.verify = verify_tls
     if not verify_tls:
         _note_tls_verification_disabled()
