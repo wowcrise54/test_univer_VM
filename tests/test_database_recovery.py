@@ -129,7 +129,7 @@ def test_startup_stages_retry_database_errors_instead_of_checkpointing(stage, mo
             "software_inventory_total_cards": 0, "software_inventory_indexed_cards": 0,
         }])
         monkeypatch.setattr(main.db, "asset_card_search_index_coverage", operation)
-        monkeypatch.setattr(main, "ASSET_SEARCH_BACKFILL_RUNNING", False)
+        monkeypatch.setattr("app.services.asset_search_backfill.submit_singleton", Mock(side_effect=AssertionError))
     else:
         operation = Mock(side_effect=[failure, []])
         monkeypatch.setattr(main, "SESSION", SimpleNamespace(client=object(), access_token="test"))

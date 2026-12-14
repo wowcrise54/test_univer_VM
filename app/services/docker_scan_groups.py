@@ -8,15 +8,18 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from .. import db
+from ..core.ports import Provider, ServicesDockerScanGroupsPorts, unbound
 from ..mpvm.common import parse_mpvm_datetime
 from ..mpvm.docker_vulnerabilities import docker_dynamic_group_from_options, docker_scan_group_name
 from ..mpvm_client import AuthConfig, is_finished
 from ..persistence import codecs
-from .main_host import host
 from .scan_postprocess import SCAN_LOG, scan_log
 
 if TYPE_CHECKING:
     from ..mpvm_client import MpVmClient
+
+ports: Provider[ServicesDockerScanGroupsPorts] = unbound
+
 
 DOCKER_GROUP_CLEANUP_FUTURES: dict[str, Future[Any]] = {}
 
@@ -33,7 +36,8 @@ def prepare_docker_dynamic_group_for_scan(
     persist_lifecycle: bool = False,
 ) -> dict[str, Any] | None:
     """Create one run-scoped Docker group and make it ready before the remote scan starts."""
-    if host.DOCKER_DYNAMIC_GROUP_ITERATIONS <= 0:
+    deps = ports()
+    if deps.DOCKER_DYNAMIC_GROUP_ITERATIONS <= 0:
         return None
 
     group_name = docker_scan_group_name(run_id)
@@ -87,8 +91,8 @@ def prepare_docker_dynamic_group_for_scan(
         operation_id = client.create_dynamic_asset_group(
             token,
             name=group_name,
-            predicate=host.DOCKER_DYNAMIC_GROUP_PREDICATE,
-            parent_id=host.DOCKER_DYNAMIC_GROUP_PARENT_ID,
+            predicate=deps.DOCKER_DYNAMIC_GROUP_PREDICATE,
+            parent_id=deps.DOCKER_DYNAMIC_GROUP_PARENT_ID,
             description=(
                 f"Managed Docker container discovery group for scanner task {task_id}; "
                 f"scan run {run_id}."
@@ -102,8 +106,8 @@ def prepare_docker_dynamic_group_for_scan(
         group_id = client.wait_for_asset_group_creation(
             token,
             operation_id,
-            timeout_seconds=host.DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS,
-            poll_seconds=host.DOCKER_DYNAMIC_GROUP_POLL_SECONDS,
+            timeout_seconds=deps.DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS,
+            poll_seconds=deps.DOCKER_DYNAMIC_GROUP_POLL_SECONDS,
         )
     except Exception as exc:
         if persist_lifecycle:
@@ -114,8 +118,8 @@ def prepare_docker_dynamic_group_for_scan(
                 cleanup_error=str(exc)[:4000],
             )
         raise
-    if host.DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS > 0:
-        time.sleep(host.DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS)
+    if deps.DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS > 0:
+        time.sleep(deps.DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS)
     created_at = codecs.now_utc()
     if persist_lifecycle:
         db.update_scan_postprocess_docker_group(
@@ -152,6 +156,7 @@ def remove_docker_dynamic_group(
     token: str,
     group: dict[str, Any],
 ) -> dict[str, Any]:
+    deps = ports()
     group_id = str(group.get("id") or "").strip()
     group_name = str(group.get("name") or "").strip()
     hierarchy = client.get_asset_group_hierarchy(token)
@@ -168,8 +173,8 @@ def remove_docker_dynamic_group(
     client.wait_for_asset_group_absent(
         token,
         actual_group_id,
-        timeout_seconds=host.DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS,
-        poll_seconds=host.DOCKER_DYNAMIC_GROUP_POLL_SECONDS,
+        timeout_seconds=deps.DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS,
+        poll_seconds=deps.DOCKER_DYNAMIC_GROUP_POLL_SECONDS,
     )
     return {
         "removed": True,
@@ -192,7 +197,7 @@ def remember_docker_scan_finished_at(run_id: str, finished_at: str, *, confirmed
 
 def docker_group_cleanup_after(scan_finished_at: str | None) -> str:
     finished = parse_mpvm_datetime(scan_finished_at) or datetime.now(UTC)
-    return (finished + timedelta(seconds=host.DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS)).isoformat(timespec="seconds")
+    return (finished + timedelta(seconds=ports().DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS)).isoformat(timespec="seconds")
 
 
 def confirm_docker_scan_terminal_for_cleanup(
@@ -263,7 +268,7 @@ def finish_provisional_scan_start_failure(
         return
     options = run.get("options") if isinstance(run.get("options"), dict) else {}
     failed_at = codecs.now_utc()
-    host.schedule_scan_docker_group_cleanup(
+    ports().schedule_scan_docker_group_cleanup(
         run_id=run_id,
         auth=auth,
         token=token,
@@ -287,6 +292,7 @@ def schedule_scan_docker_group_cleanup(
     options: dict[str, Any] | None = None,
     scan_finished_at: str | None = None,
 ) -> bool:
+    deps = ports()
     supplied_group = docker_dynamic_group_from_options(options)
     if supplied_group is None:
         return False
@@ -313,8 +319,8 @@ def schedule_scan_docker_group_cleanup(
         current = DOCKER_GROUP_CLEANUP_FUTURES.get(run_id)
         if current and not current.done():
             return True
-        cancel_event = host.CONTAINER.operation_runner.cancellations.register("docker-group-cleanup", run_id)
-        future = host.CONTAINER.operation_runner.submit(
+        cancel_event = deps.CONTAINER.operation_runner.cancellations.register("docker-group-cleanup", run_id)
+        future = deps.CONTAINER.operation_runner.submit(
             "docker-group-cleanup",
             run_scan_docker_group_cleanup,
             run_id=run_id,
@@ -328,7 +334,7 @@ def schedule_scan_docker_group_cleanup(
         with DOCKER_GROUP_CLEANUP_FUTURES_LOCK:
             if DOCKER_GROUP_CLEANUP_FUTURES.get(run_id) is _future:
                 DOCKER_GROUP_CLEANUP_FUTURES.pop(run_id, None)
-        host.CONTAINER.operation_runner.cancellations.remove("docker-group-cleanup", run_id)
+        deps.CONTAINER.operation_runner.cancellations.remove("docker-group-cleanup", run_id)
 
     future.add_done_callback(forget)
     scan_log(
@@ -339,7 +345,7 @@ def schedule_scan_docker_group_cleanup(
         group_name=group.get("name"),
         scan_finished_at=terminal_at,
         cleanup_after=cleanup_after,
-        retention_seconds=host.DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS,
+        retention_seconds=deps.DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS,
     )
     return True
 
@@ -351,8 +357,9 @@ def run_scan_docker_group_cleanup(
     token: str,
     cancel_event: threading.Event,
 ) -> None:
-    client = host.MpVmClient(auth)
-    retry_seconds = max(30.0, float(host.DOCKER_DYNAMIC_GROUP_POLL_SECONDS))
+    deps = ports()
+    client = deps.MpVmClient(auth)
+    retry_seconds = max(30.0, float(deps.DOCKER_DYNAMIC_GROUP_POLL_SECONDS))
     try:
         while not cancel_event.is_set():
             try:

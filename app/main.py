@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import uuid
+from sys import modules
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import asynccontextmanager
 from contextvars import copy_context
@@ -277,7 +278,6 @@ from .services.vulnerability_passport_jobs import (
     unregister_vulnerability_passport_detail_job,
 )
 from .services.passport_scheduler import PassportSyncScheduler
-from .services.wazuh_asset_scheduler import WazuhAssetScheduler
 from .services.scanner_task_launch import (
     _start_scanner_task_request,
     chunks,
@@ -567,7 +567,6 @@ PASSPORT_SYNC_SCHEDULER = PassportSyncScheduler(
     ready=mpvm_session_connected,
     execute=run_periodic_vulnerability_passport_refresh_job,
 )
-WAZUH_ASSET_SCHEDULER = WazuhAssetScheduler(CONTAINER.operation_runner)
 
 
 def shutdown() -> None:
@@ -575,7 +574,6 @@ def shutdown() -> None:
     if AUTOMATION_SERVICE is not None:
         AUTOMATION_SERVICE.stop_scheduler()
     PASSPORT_SYNC_SCHEDULER.stop()
-    WAZUH_ASSET_SCHEDULER.stop()
     CONTAINER.shutdown()
     db.close_connection_pool()
     log_event("app", "app.shutdown.completed", active_operations=CONTAINER.operation_runner.active_count())
@@ -612,10 +610,6 @@ app.middleware("http")(application_auth_middleware)
 app.middleware("http")(diagnostic_http_middleware)
 
 
-ASSET_SEARCH_BACKFILL_LOCK = threading.Lock()
-ASSET_SEARCH_BACKFILL_RUNNING = False
-
-
 app.exception_handler(HTTPException)(structured_http_error)
 
 
@@ -626,7 +620,6 @@ def startup() -> None:
     global DATABASE_STARTUP_ERROR
     CONTAINER.start()
     log_event("app", "app.startup.started", process_id=os.getpid())
-    from sys import modules
 
     from .services.startup import database_startup_steps
 
@@ -720,4 +713,7 @@ from mcp_server.embed import install_embedded_mcp  # noqa: E402
 
 from .services.mcp_tokens import McpTokenAuthenticator  # noqa: E402
 
+from .wiring import bind_ports  # noqa: E402
+
+bind_ports(modules[__name__])
 install_embedded_mcp(app, authenticator=McpTokenAuthenticator())

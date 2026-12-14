@@ -6,10 +6,12 @@ from ipaddress import ip_address
 from typing import Any
 
 from ..core import get_settings
+from ..core.ports import Provider, ServicesStaleScanAssetsPorts, unbound
 from ..mpvm.common import parse_mpvm_datetime
 from ..mpvm_client import MpVmClient, status_strings
 from ..repositories.assets import delete_stale_local_asset
-from .main_host import host
+
+ports: Provider[ServicesStaleScanAssetsPorts] = unbound
 
 
 def unavailable_scan_ips(jobs: list[dict[str, Any]], unreachable_errors: set[str]) -> set[str]:
@@ -66,7 +68,7 @@ def cleanup_stale_scan_assets(
         started = parse_mpvm_datetime(connection_check.get("started_from"))
         if isinstance(task_id, str) and task_id and started:
             check_cancelled()
-            with host.BACKGROUND_REQUEST_SEMAPHORE:
+            with ports().BACKGROUND_REQUEST_SEMAPHORE:
                 runs = client.get_task_runs(token, task_id, time_from=started.isoformat())
                 if len(runs) == 1:
                     precheck_run = runs[0]

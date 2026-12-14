@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -87,3 +88,31 @@ class OperationRunner:
             self._closed = True
         for executor in executors:
             executor.shutdown(wait=wait, cancel_futures=True)
+
+
+class EmbeddedJobs:
+    """Single-process fallback using the same queue and handlers as external workers."""
+
+    def __init__(self, runner: OperationRunner) -> None:
+        self._runner = runner
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._futures: list[Future[Any]] = []
+
+    def start(self) -> None:
+        if os.getenv("MPVM_EXTERNAL_WORKERS") == "1":
+            return
+        from ..services.job_runtime import run
+
+        with self._lock:
+            if not self._stop.is_set() and any(not task.done() for task in self._futures):
+                return
+            self._stop = threading.Event()
+            self._futures = [
+                self._runner.submit(f"runtime-{role}", run, role, self._stop)
+                for role in ("scheduler", "worker")
+            ]
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop.set()

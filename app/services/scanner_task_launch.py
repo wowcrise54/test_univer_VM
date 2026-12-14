@@ -12,6 +12,7 @@ from fastapi import BackgroundTasks, HTTPException
 
 from .. import db
 from ..api.schemas import DeleteScannerTaskRequest, ScannerTaskRequest, StartScannerTaskRequest
+from ..core.ports import Provider, ServicesScannerTaskLaunchPorts, unbound
 from ..mpvm.common import as_dict, http_error
 from ..mpvm.docker_vulnerabilities import docker_scan_group_name
 from ..mpvm.scanner_task_rows import build_precheck_task_name, remote_scanner_task_exists
@@ -25,19 +26,22 @@ from ..mpvm_client import (
 )
 from ..persistence import codecs
 from ..services.scan_postprocess import SCAN_LOG, scan_log
-from .main_host import host
 
 if TYPE_CHECKING:
     from ..mpvm_client import MpVmClient
+
+
+ports: Provider[ServicesScannerTaskLaunchPorts] = unbound
 
 
 def _start_scanner_task_request(
     task_id: str, options: StartScannerTaskRequest, clean_idempotency_key: str | None,
     *, background_tasks: BackgroundTasks | None = None,
 ) -> dict[str, Any]:
+    deps = ports()
     replay = db.get_operation_by_idempotency_key(clean_idempotency_key)
     if replay and replay.get("kind") == "scan_postprocess":
-        workflow = host.CONTAINER.repositories.vm_workflows.by_operation(replay["operation_id"])
+        workflow = deps.CONTAINER.repositories.vm_workflows.by_operation(replay["operation_id"])
         return {
             "status": "started",
             "postprocess_run_id": replay["source_id"],
@@ -47,10 +51,10 @@ def _start_scanner_task_request(
             "workflow_id": workflow.get("workflow_id") if workflow else None,
             "idempotent_replay": True,
         }
-    client, token = host.require_mpvm()
+    client, token = deps.require_mpvm()
     postprocess_run_id = str(uuid.uuid4())
     run_options = options.model_dump()
-    if host.DOCKER_DYNAMIC_GROUP_ITERATIONS > 0:
+    if deps.DOCKER_DYNAMIC_GROUP_ITERATIONS > 0:
         run_options["docker_dynamic_group"] = {
             "name": docker_scan_group_name(postprocess_run_id),
             "state": "planned",
@@ -70,12 +74,12 @@ def _start_scanner_task_request(
         return postprocess_holder["run"]
 
     try:
-        configuration_update = host.sync_scanner_task_configuration_before_start(
+        configuration_update = deps.sync_scanner_task_configuration_before_start(
             client=client,
             token=token,
             task_id=task_id,
         )
-        result = host.start_scanner_task_impl(
+        result = deps.start_scanner_task_impl(
             client=client,
             token=token,
             task_id=task_id,
@@ -87,7 +91,7 @@ def _start_scanner_task_request(
     except Exception as exc:
         if "run" in postprocess_holder:
             try:
-                host.finish_provisional_scan_start_failure(
+                deps.finish_provisional_scan_start_failure(
                     run_id=postprocess_run_id,
                     auth=client.auth,
                     token=token,
@@ -115,9 +119,9 @@ def _start_scanner_task_request(
     if created_before_start:
         postprocess = db.get_scan_postprocess_run(postprocess_run_id) or postprocess
     if background_tasks is None:
-        host.schedule_scan_postprocess(postprocess_run_id, client.auth, token)
+        deps.schedule_scan_postprocess(postprocess_run_id, client.auth, token)
     else:
-        background_tasks.add_task(host.schedule_scan_postprocess, postprocess_run_id, client.auth, token)
+        background_tasks.add_task(deps.schedule_scan_postprocess, postprocess_run_id, client.auth, token)
     return {
         **result,
         "postprocess_run_id": postprocess_run_id,
@@ -267,7 +271,7 @@ def scanner_task_payload(payload: ScannerTaskRequest) -> dict[str, Any]:
             "trigger_parameters": raw.get("triggerParameters"),
             "denied_scan_settings": raw.get("deniedScanSettings"),
         })
-        return host.scanner_task_payload(validated)
+        return ports().scanner_task_payload(validated)
     include_targets = [item.strip() for item in payload.include_targets if item.strip()]
     if not include_targets:
         raise HTTPException(status_code=422, detail="include_targets is required")
@@ -336,7 +340,7 @@ def start_scanner_task_impl(
     if before_remote_start:
         before_remote_start(started_from)
     docker_group = (
-        host.prepare_docker_dynamic_group_for_scan(
+        ports().prepare_docker_dynamic_group_for_scan(
             client=client,
             token=token,
             run_id=docker_group_run_id,
@@ -611,26 +615,27 @@ def cleanup_precheck_tasks(
 
 
 def delete_scanner_task_impl(task_id: str, payload: DeleteScannerTaskRequest) -> dict[str, Any]:
+    deps = ports()
     if payload.mode == "local_only":
         db.delete_child_scan_tasks(task_id)
         db.delete_scan_task(task_id)
-        host.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
+        deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
         return {"id": task_id, "mode": payload.mode, "localOnly": True}
 
-    client, token = host.require_mpvm()
+    client, token = deps.require_mpvm()
     try:
         if payload.mode == "auto":
             if not remote_scanner_task_exists(client, token, task_id):
                 cleanup_precheck_tasks(client=client, token=token, audit_task_id=task_id, forget_locally=True)
                 db.delete_child_scan_tasks(task_id)
                 db.delete_scan_task(task_id)
-                host.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
+                deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
                 return {"id": task_id, "mode": payload.mode, "localOnly": True, "remoteFound": False}
             response = client.delete_scanner_task(token, task_id, mode="delete_v3")
             cleanup_precheck_tasks(client=client, token=token, audit_task_id=task_id, forget_locally=True)
             db.delete_child_scan_tasks(task_id)
             db.delete_scan_task(task_id)
-            host.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
+            deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
             return {**response, "mode": payload.mode, "remoteFound": True}
 
         response = client.delete_scanner_task(
@@ -642,7 +647,7 @@ def delete_scanner_task_impl(task_id: str, payload: DeleteScannerTaskRequest) ->
         cleanup_precheck_tasks(client=client, token=token, audit_task_id=task_id, forget_locally=True)
         db.delete_child_scan_tasks(task_id)
         db.delete_scan_task(task_id)
-        host.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
+        deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
         return response
     except (MpVmApiError, requests.RequestException) as exc:
         raise http_error(exc) from exc

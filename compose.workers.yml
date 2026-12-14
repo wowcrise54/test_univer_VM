@@ -1,0 +1,22 @@
+# docker compose -f docker-compose.yml -f compose.workers.yml up
+services:
+  mpvm-client:
+    environment:
+      MPVM_EXTERNAL_WORKERS: "1"
+
+  scheduler: &background
+    build: .
+    command: ["python", "-m", "app.background", "scheduler"]
+    environment:
+      MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
+    restart: unless-stopped
+    stop_grace_period: 45s
+    depends_on:
+      mpvm-client:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  worker:
+    <<: *background
+    command: ["python", "-m", "app.background", "worker"]

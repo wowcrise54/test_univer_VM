@@ -9,7 +9,7 @@ from ..repositories.readiness import ReadinessRepository
 from ..services import ServiceBundle
 from ..services.recovery import DatabaseRecovery
 from .config import Settings
-from .runtime import OperationRunner
+from .runtime import EmbeddedJobs, OperationRunner
 
 
 @dataclass
@@ -47,6 +47,7 @@ class AppContainer:
                 "asset-card-bulk-refresh": 1,
             }
         )
+        self.background = EmbeddedJobs(self.operation_runner)
         self.services = ServiceBundle(
             self.repositories,
             coverage_stale_days=settings.coverage_stale_days,
@@ -65,4 +66,5 @@ class AppContainer:
 
     def shutdown(self) -> None:
         self.database_recovery.stop()
+        self.background.stop()
         self.operation_runner.shutdown(wait=False)

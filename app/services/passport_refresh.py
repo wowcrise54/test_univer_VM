@@ -9,8 +9,10 @@ from typing import Any, cast
 from fastapi import BackgroundTasks
 
 from .. import db
+from ..core.ports import Provider, ServicesPassportRefreshPorts, unbound
 from ..repositories import passport_refresh
-from .main_host import host
+
+ports: Provider[ServicesPassportRefreshPorts] = unbound
 
 
 class RefreshCancelled(Exception):
@@ -37,7 +39,7 @@ def _finish_pending_details(tasks: BackgroundTasks, status: str) -> None:
         db.finish_vulnerability_passport_detail_job(
             job_id, status=status, message="Parent refresh stopped before detail start.",
         )
-        host.CONTAINER.operation_runner.cancellations.remove("passport-detail", job_id)
+        ports().CONTAINER.operation_runner.cancellations.remove("passport-detail", job_id)
 
 
 def _periodic_status(result: dict[str, Any], cancel_event: threading.Event) -> str:

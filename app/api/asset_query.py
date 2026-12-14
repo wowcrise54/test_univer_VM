@@ -9,15 +9,18 @@ from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
 from .. import db
-from ..services.main_host import host
+from ..core.ports import ApiAssetQueryPorts, Provider, unbound
 from .routers import asset_query_router
 from .schemas import AssetCardFieldQueryRequest, AssetCardPresetQueryRequest
+
+ports: Provider[ApiAssetQueryPorts] = unbound
 
 
 @asset_query_router.get("/api/asset-card-query/fields")
 def asset_card_query_fields(q: str | None = None, limit: int = 100) -> dict[str, Any]:
-    host.start_asset_search_backfill()
-    return host.CONTAINER.services.asset_query.fields(q=q, limit=limit)
+    deps = ports()
+    deps.start_asset_search_backfill()
+    return deps.CONTAINER.services.asset_query.fields(q=q, limit=limit)
 
 
 @asset_query_router.get("/api/asset-card-query/presets")
@@ -34,7 +37,7 @@ def execute_asset_card_query_preset(
     preset_id: str,
     payload: AssetCardPresetQueryRequest,
 ) -> dict[str, Any]:
-    host.start_asset_search_backfill()
+    ports().start_asset_search_backfill()
     try:
         return db.query_asset_card_preset(
             preset_id,
@@ -71,7 +74,7 @@ def execute_asset_card_query_preset_assets(
     preset_id: str,
     payload: AssetCardPresetQueryRequest,
 ) -> dict[str, Any]:
-    host.start_asset_search_backfill()
+    ports().start_asset_search_backfill()
     try:
         return db.query_asset_card_preset_assets(
             preset_id,
@@ -105,9 +108,10 @@ def execute_asset_card_query_preset_assets(
 
 @asset_query_router.post("/api/asset-card-query")
 def asset_card_query(payload: AssetCardFieldQueryRequest) -> dict[str, Any]:
-    host.start_asset_search_backfill()
+    deps = ports()
+    deps.start_asset_search_backfill()
     try:
-        return host.CONTAINER.services.asset_query.query(
+        return deps.CONTAINER.services.asset_query.query(
             payload.query,
             sort_by=payload.sort_by,
             sort_dir=payload.sort_dir,

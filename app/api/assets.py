@@ -4,8 +4,10 @@ from typing import Any, Literal
 
 from fastapi import HTTPException
 
-from ..services.main_host import host
+from ..core.ports import ApiAssetsPorts, Provider, unbound
 from .routers import assets_router
+
+ports: Provider[ApiAssetsPorts] = unbound
 
 
 @assets_router.get("/api/assets")
@@ -18,11 +20,11 @@ def assets(
     sort_dir: Literal["asc", "desc"] | None = None,
 ) -> dict[str, Any]:
     try:
-        return host.CONTAINER.services.assets.list_findings(q=q, severity=severity, limit=limit, offset=offset, sort_by=sort_by, sort_dir=sort_dir)
+        return ports().CONTAINER.services.assets.list_findings(q=q, severity=severity, limit=limit, offset=offset, sort_by=sort_by, sort_dir=sort_dir)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "INVALID_SORT", "message": str(exc)}) from exc
 
 
 @assets_router.get("/api/assets/summary")
 def assets_summary() -> dict[str, Any]:
-    return host.CONTAINER.services.assets.summary()
+    return ports().CONTAINER.services.assets.summary()

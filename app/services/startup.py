@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from ..repositories.jobs import submit_singleton
+
 
 def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
     """Compatibility wiring for existing use cases, in dependency order.
@@ -26,8 +28,8 @@ def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
         ("stale_operations", lambda: runtime.db.interrupt_stale_operations()),
         ("snapshot", lambda: runtime.CONTAINER.services.vulnerabilities.ensure_baseline()),
         # Walks every asset one by one; the API does not need it to start serving.
-        ("remediation", lambda: runtime.CONTAINER.operation_runner.submit(
-            "maintenance", runtime.CONTAINER.services.remediation.reconcile_all,
+        ("remediation", lambda: submit_singleton(
+            "remediation", {"stale_days": runtime.SETTINGS.coverage_stale_days},
         )),
         ("digest", lambda: runtime.CONTAINER.services.remediation.ensure_daily_digest(
             webhook_enabled=bool(runtime.SETTINGS.automation_webhook_url),
@@ -36,10 +38,7 @@ def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
         ("postprocess_resume", lambda: runtime.resume_scan_postprocess_runs(strict=True)),
         ("workflow_resume", lambda: runtime.CONTAINER.services.vm_workflows.resume()),
         ("automation_resume", lambda: runtime.get_automation_service().resume_runs()),
-        ("audit_retention", lambda: runtime.CONTAINER.operation_runner.submit(
-            "maintenance", runtime.app_auth.cleanup_audit_events, 365,
-        )),
         ("scheduler", lambda: runtime.get_automation_service().start_scheduler()),
-        ("wazuh_asset_scheduler", lambda: runtime.WAZUH_ASSET_SCHEDULER.start()),
+        ("background", lambda: runtime.CONTAINER.background.start()),
         ("passport_sync_scheduler", lambda: runtime.PASSPORT_SYNC_SCHEDULER.start()),
     ]

@@ -6,9 +6,11 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from .. import auth as app_auth
+from ..core.ports import ApiAuthPorts, Provider, unbound
 from ..persistence import connection
-from ..services.main_host import host
 from .routers import auth_router
+
+ports: Provider[ApiAuthPorts] = unbound
 
 
 @auth_router.get("/bootstrap-status")
@@ -22,12 +24,13 @@ def auth_bootstrap_status() -> dict[str, Any]:
 
 @auth_router.post("/login")
 def auth_login(payload: app_auth.LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+    deps = ports()
     return app_auth.login(
         payload,
         request,
         response,
-        hours=host.SETTINGS.auth_session_hours,
-        secure=host.SETTINGS.auth_cookie_secure,
+        hours=deps.SETTINGS.auth_session_hours,
+        secure=deps.SETTINGS.auth_cookie_secure,
     )
 
 

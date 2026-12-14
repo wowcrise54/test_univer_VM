@@ -13,13 +13,13 @@ from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import StreamingResponse
 
 from .. import db
+from ..core.ports import ApiPassportsPorts, Provider, unbound
 from ..mpvm.common import http_error
 from ..mpvm_client import VULNER_PASSPORT_PDQL, MpVmApiError
 from ..persistence import connection, schema
 from ..repositories import circl, circl_osv, passport_refresh
 from ..repositories.passports.wazuh_cti import iter_refresh_failures
 from ..services import wazuh_cti
-from ..services.main_host import host
 from ..services.vulnerability_passport_jobs import (
     _execute_vulnerability_passport_query,
     run_vulnerability_passport_refresh_job,
@@ -27,6 +27,8 @@ from ..services.vulnerability_passport_jobs import (
 )
 from .routers import passports_router
 from .schemas import VulnerabilityPassportQueryRequest
+
+ports: Provider[ApiPassportsPorts] = unbound
 
 
 @passports_router.post("/api/vulnerability-passports/query")
@@ -41,8 +43,9 @@ def query_vulnerability_passports(
 def create_vulnerability_passport_refresh_job(
     background_tasks: BackgroundTasks, source: Literal["mpvm", "wazuh-cti"] = "mpvm",
 ) -> dict[str, Any]:
+    deps = ports()
     if source == "mpvm":
-        host.require_mpvm()
+        deps.require_mpvm()
     active_detail = db.get_active_vulnerability_passport_detail_job()
     if active_detail:
         raise HTTPException(status_code=409, detail={"message": "Загрузка деталей паспортов уже выполняется.", "job": active_detail})
@@ -57,7 +60,7 @@ def create_vulnerability_passport_refresh_job(
         operation = passport_refresh.create(operation_id, request)
     except psycopg.errors.UniqueViolation as exc:
         raise HTTPException(status_code=409, detail={"message": "Обновление паспортов уже выполняется.", "job": passport_refresh.latest()}) from exc
-    cancel_event = host.CONTAINER.operation_runner.cancellations.register("passport-refresh", operation_id)
+    cancel_event = deps.CONTAINER.operation_runner.cancellations.register("passport-refresh", operation_id)
     if payload:
         background_tasks.add_task(run_vulnerability_passport_refresh_job, operation_id, payload, cancel_event)
     else:
@@ -83,7 +86,7 @@ def cancel_vulnerability_passport_refresh_job(operation_id: str) -> dict[str, An
     job = passport_refresh.get(operation_id)
     if not job:
         raise HTTPException(status_code=404, detail="Passport refresh job not found.")
-    host.CONTAINER.operation_runner.cancellations.cancel("passport-refresh", operation_id)
+    ports().CONTAINER.operation_runner.cancellations.cancel("passport-refresh", operation_id)
     return passport_refresh.request_cancel(operation_id) or job
 
 
@@ -118,9 +121,10 @@ def export_wazuh_refresh_errors(operation_id: str) -> StreamingResponse:
 
 @passports_router.post("/api/vulnerability-passports/trending/refresh")
 def refresh_trending_vulnerability_passports() -> dict[str, Any]:
-    client, token = host.require_mpvm()
+    deps = ports()
+    client, token = deps.require_mpvm()
     try:
-        return host.sync_trending_vulnerability_passports(
+        return deps.sync_trending_vulnerability_passports(
             client=client,
             token=token,
             utc_offset=os.getenv("MPVM_UTC_OFFSET") or "+05:00",
@@ -142,7 +146,7 @@ def local_vulnerability_passports(
     sort_dir: Literal["asc", "desc"] | None = None,
 ) -> dict[str, Any]:
     try:
-        return host.CONTAINER.services.passports.list(
+        return ports().CONTAINER.services.passports.list(
             q=q, severity=severity, pdql_token=pdql_token, limit=limit, offset=offset,
             sort_by=sort_by, sort_dir=sort_dir,
         )
@@ -171,7 +175,7 @@ def cancel_vulnerability_passport_detail_job(job_id: str) -> dict[str, Any]:
     if current["status"] not in {"queued", "running", "cancelling"}:
         return current
     job = db.request_vulnerability_passport_detail_job_cancel(job_id) or current
-    host.CONTAINER.operation_runner.cancellations.cancel("passport-detail", job_id)
+    ports().CONTAINER.operation_runner.cancellations.cancel("passport-detail", job_id)
     return job
 
 
@@ -194,7 +198,8 @@ def circl_sync_status() -> dict[str, Any]:
 
 @passports_router.get("/api/vulnerability-passports/{passport_id}")
 def vulnerability_passport(passport_id: str) -> dict[str, Any]:
-    local = host.CONTAINER.services.passports.get(passport_id)
+    deps = ports()
+    local = deps.CONTAINER.services.passports.get(passport_id)
     if local and local.get("raw_detail"):
         return {"id": passport_id, "raw": local["raw_detail"], "source": "db", "passport": local}
     if passport_id.startswith("circl:"):
@@ -208,7 +213,7 @@ def vulnerability_passport(passport_id: str) -> dict[str, Any]:
     if local and local.get("circl"):
         return {"id": passport_id, "raw": local["raw_record"], "source": "db", "passport": local}
 
-    client, token = host.require_mpvm()
+    client, token = deps.require_mpvm()
     try:
         raw_response = client.get_vulnerability_passport(token, passport_id)
     except (MpVmApiError, requests.RequestException) as exc:
@@ -234,7 +239,7 @@ def update_vulnerability_passport(passport_id: str) -> dict[str, Any]:
             "passport": wazuh_passport, "updated": True,
         }
 
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     try:
         raw_response = client.get_vulnerability_passport(token, passport_id)
     except (MpVmApiError, requests.RequestException) as exc:

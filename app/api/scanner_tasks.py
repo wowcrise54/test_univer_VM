@@ -7,9 +7,9 @@ import requests
 from fastapi import BackgroundTasks, Header, HTTPException
 
 from .. import db
+from ..core.ports import ApiScannerTasksPorts, Provider, unbound
 from ..mpvm.common import http_error
 from ..mpvm_client import MpVmApiError
-from ..services.main_host import host
 from ..services.scanner_task_launch import (
     _start_scanner_task_request,
     delete_scanner_task_idempotent,
@@ -19,10 +19,12 @@ from ..services.scanner_task_launch import (
 from .routers import tasks_router
 from .schemas import DeleteScannerTaskRequest, ScannerTaskRequest, StartScannerTaskRequest
 
+ports: Provider[ApiScannerTasksPorts] = unbound
+
 
 @tasks_router.get("/api/mpvm/scanner-tasks/remote")
 def remote_scanner_tasks(offset: int = 0, limit: int = 50, main_filter: str | None = None) -> Any:
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     try:
         return client.list_remote_scanner_tasks(token, offset=offset, limit=limit, main_filter=main_filter)
     except (MpVmApiError, requests.RequestException) as exc:
@@ -31,7 +33,7 @@ def remote_scanner_tasks(offset: int = 0, limit: int = 50, main_filter: str | No
 
 @tasks_router.get("/api/scanner-tasks")
 def local_scanner_tasks() -> list[dict[str, Any]]:
-    return host.CONTAINER.services.tasks.list()
+    return ports().CONTAINER.services.tasks.list()
 
 
 @tasks_router.get("/api/scanner-tasks/{task_id}/results")
@@ -40,7 +42,7 @@ def scanner_task_results(task_id: str) -> dict[str, Any]:
     if not local_task:
         raise HTTPException(status_code=404, detail="Local scanner task not found.")
 
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     try:
         runs = client.get_task_runs(token, task_id)
         if not runs:
@@ -85,7 +87,7 @@ def scanner_task_results(task_id: str) -> dict[str, Any]:
 
 @tasks_router.post("/api/scanner-tasks")
 def create_scanner_task(payload: ScannerTaskRequest) -> dict[str, Any]:
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     task_payload = scanner_task_payload(payload)
     try:
         mp_task_id = client.create_scanner_task(token, task_payload)
@@ -101,7 +103,7 @@ def create_scanner_task(payload: ScannerTaskRequest) -> dict[str, Any]:
 
 @tasks_router.put("/api/scanner-tasks/{task_id}")
 def update_scanner_task(task_id: str, payload: ScannerTaskRequest) -> dict[str, Any]:
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     task_payload = scanner_task_payload(payload)
     try:
         response = client.update_scanner_task(token, task_id, task_payload)
@@ -117,7 +119,7 @@ def update_scanner_task(task_id: str, payload: ScannerTaskRequest) -> dict[str, 
 
 @tasks_router.post("/api/scanner-tasks/{task_id}/validate")
 def validate_scanner_task(task_id: str) -> dict[str, Any]:
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     try:
         valid, error = client.validate_scanner_task(token, task_id)
         db.update_scan_task_status(task_id, "valid" if valid else "validation_failed", {"error": error})
@@ -133,6 +135,7 @@ def start_scanner_task(
     payload: StartScannerTaskRequest | None = None,
     idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
 ) -> dict[str, Any]:
+    deps = ports()
     clean_idempotency_key = idempotency_key if isinstance(idempotency_key, str) else None
     result = _start_scanner_task_request(
         task_id, payload or StartScannerTaskRequest(), clean_idempotency_key, background_tasks=background_tasks,
@@ -140,14 +143,14 @@ def start_scanner_task(
     operation_id = result.get("operation_id") or result.get("postprocess_run_id")
     if operation_id:
         try:
-            workflow = host.CONTAINER.services.vm_workflows.track_scan(
+            workflow = deps.CONTAINER.services.vm_workflows.track_scan(
                 task_id=task_id, operation_id=str(operation_id), options=(payload or StartScannerTaskRequest()).model_dump(),
                 actor=None, idempotency_key=clean_idempotency_key,
             )
             result["workflow_id"] = workflow["workflow_id"]
             result["workflow"] = workflow
         except psycopg.Error:
-            host.log_exception("vm-workflow", "legacy_scan.workflow_tracking_failed", operation_id=operation_id)
+            deps.log_exception("vm-workflow", "legacy_scan.workflow_tracking_failed", operation_id=operation_id)
     return result
 
 
@@ -156,7 +159,7 @@ def retry_false_precheck(
     task_id: str,
     payload: StartScannerTaskRequest | None = None,
 ) -> dict[str, Any]:
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     try:
         return run_false_targets_precheck(
             client=client,
@@ -178,7 +181,7 @@ def latest_scanner_task_postprocess_run(task_id: str) -> dict[str, Any]:
 
 @tasks_router.post("/api/scanner-tasks/{task_id}/stop")
 def stop_scanner_task(task_id: str) -> dict[str, Any]:
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     try:
         response = client.stop_scanner_task(token, task_id)
         db.update_scan_task_status(task_id, "stop_requested", response)

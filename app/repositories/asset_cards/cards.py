@@ -10,6 +10,7 @@ from ...diagnostics import log_event
 from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value, first_non_empty, json_loads
 from ...persistence.sql import validated_sort_sql
+from ..jobs import inventory_updated
 from .inventory import replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
 from .search_index import replace_asset_card_search_index
@@ -113,6 +114,7 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
         replace_asset_card_cache(conn, asset_id, card, current)
         replace_asset_card_search_index(conn, asset_id, card, current)
         replace_asset_card_software_inventory(conn, asset_id, card, current)
+        inventory_updated(conn, asset_id)
         save_duration_ms = round((datetime.now(UTC) - write_started).total_seconds() * 1000, 2)
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):

@@ -7,32 +7,26 @@ from datetime import UTC, datetime
 import psycopg
 
 from .. import db
-from .main_host import host
+from ..diagnostics import log_exception
+from ..repositories.jobs import submit_singleton
 
 
 def start_asset_search_backfill(*, strict: bool = False) -> None:
-    with host.ASSET_SEARCH_BACKFILL_LOCK:
-        if host.ASSET_SEARCH_BACKFILL_RUNNING:
-            return
-        try:
-            coverage = db.asset_card_search_index_coverage()
-        except psycopg.Error:
-            if strict:
-                raise
-            return
+    try:
+        coverage = db.asset_card_search_index_coverage()
         if (
-            coverage["indexed_cards"] >= coverage["total_cards"]
-            and coverage["software_inventory_indexed_cards"]
-            >= coverage["software_inventory_total_cards"]
+            coverage["indexed_cards"] < coverage["total_cards"]
+            or coverage["software_inventory_indexed_cards"] < coverage["software_inventory_total_cards"]
         ):
-            return
-        host.ASSET_SEARCH_BACKFILL_RUNNING = True
-    thread = threading.Thread(target=run_asset_search_backfill, daemon=True, name="asset-search-backfill")
-    thread.start()
+            submit_singleton("backfill", {})
+    except psycopg.Error:
+        if strict:
+            raise
+        log_exception("app", "asset_search.enqueue.failed")
 
 
-def run_asset_search_backfill() -> None:
-    operation_id = str(uuid.uuid4())
+def run_asset_search_backfill(*, operation_id: str | None = None, stop: threading.Event | None = None) -> None:
+    operation_id = operation_id or str(uuid.uuid4())
     try:
         coverage = db.asset_card_search_index_coverage()
         total = max(coverage["total_cards"], coverage["software_inventory_total_cards"], 1)
@@ -52,6 +46,8 @@ def run_asset_search_backfill() -> None:
             message="Индексы полей и ПО существующих карточек активов.",
         )
         while True:
+            if stop is not None and stop.is_set():
+                return
             search_done = coverage["indexed_cards"] >= coverage["total_cards"]
             software_done = (
                 coverage["software_inventory_indexed_cards"]
@@ -115,7 +111,7 @@ def run_asset_search_backfill() -> None:
             finished_at=datetime.now(UTC).isoformat(timespec="seconds"),
         )
     except Exception as exc:
-        host.log_exception("app", "asset_search.backfill.failed", operation_id=operation_id)
+        log_exception("app", "asset_search.backfill.failed", operation_id=operation_id)
         try:
             db.register_operation(
                 operation_id,
@@ -131,6 +127,5 @@ def run_asset_search_backfill() -> None:
             )
         except Exception:
             pass
-    finally:
-        with host.ASSET_SEARCH_BACKFILL_LOCK:
-            host.ASSET_SEARCH_BACKFILL_RUNNING = False
+        if stop is not None:
+            raise

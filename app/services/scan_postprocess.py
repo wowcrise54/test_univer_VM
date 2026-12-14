@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from .. import db
 from ..api.schemas import ASSET_CARD_MAX_DEPTH
 from ..core import get_settings
+from ..core.ports import Provider, ServicesScanPostprocessPorts, unbound
 from ..diagnostics import log_event, new_trace_id, redact
 from ..mpvm.common import as_dict
 from ..mpvm.docker_vulnerabilities import docker_dynamic_group_from_options
@@ -34,11 +35,11 @@ from ..mpvm_client import (
     status_strings,
 )
 from ..persistence import codecs
-from .main_host import host
 from .stale_scan_assets import cleanup_stale_scan_assets
 
-# Defaults are bound when the function is defined, so they cannot come from the
-# lazily resolved app.main; they are derived from the same cached settings.
+ports: Provider[ServicesScanPostprocessPorts] = unbound
+
+
 _DEFAULT_DOCKER_GROUP_ITERATIONS = min(10, get_settings().docker_dynamic_group_iterations)
 _DEFAULT_DOCKER_GROUP_SETTLE_SECONDS = min(300, get_settings().docker_dynamic_group_settle_seconds)
 _DEFAULT_DOCKER_GROUP_TIMEOUT_SECONDS = min(900, get_settings().docker_dynamic_group_timeout_seconds)
@@ -72,6 +73,7 @@ SCAN_POSTPROCESS_CANCEL_EVENTS: dict[str, threading.Event] = {}
 
 
 def cancel_scan_postprocess_run(run_id: str) -> dict[str, Any]:
+    deps = ports()
     run = db.request_scan_postprocess_cancel(run_id)
     if not run:
         current = db.get_scan_postprocess_run(run_id)
@@ -86,7 +88,7 @@ def cancel_scan_postprocess_run(run_id: str) -> dict[str, Any]:
     # worker also observes the durable flag, so this remains safe across races
     # and application restarts.
     try:
-        client, token = host.require_mpvm()
+        client, token = deps.require_mpvm()
         client.stop_scanner_task_best_effort(token, str(run["mp_task_id"]))
     except (HTTPException, MpVmApiError, requests.RequestException):
         scan_log(logging.WARNING, "cancel_remote_stop_deferred", postprocess_run_id=run_id)
@@ -95,7 +97,7 @@ def cancel_scan_postprocess_run(run_id: str) -> dict[str, Any]:
         if build_job_id:
             build_job = db.get_asset_card_build_job(build_job_id)
             if build_job and build_job.get("status") in {"queued", "running", "cancelling"}:
-                host.cancel_asset_card_build_job(build_job_id)
+                deps.cancel_asset_card_build_job(build_job_id)
     return db.get_scan_postprocess_run(run_id) or run
 
 
@@ -106,7 +108,7 @@ def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None
             scan_log(logging.DEBUG, "schedule_skipped_already_running", postprocess_run_id=run_id)
             return
         SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event())
-        future = host.CONTAINER.operation_runner.submit(
+        future = ports().CONTAINER.operation_runner.submit(
             "scan-postprocess",
             run_scan_postprocess,
             run_id=run_id,
@@ -126,7 +128,8 @@ def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None
 
 
 def resume_scan_postprocess_runs(*, strict: bool = False) -> None:
-    if not host.SESSION.client or not host.SESSION.access_token:
+    deps = ports()
+    if not deps.SESSION.client or not deps.SESSION.access_token:
         scan_log(logging.DEBUG, "resume_skipped_no_session")
         return
     try:
@@ -141,25 +144,26 @@ def resume_scan_postprocess_runs(*, strict: bool = False) -> None:
     scan_log(logging.INFO, "refresh_task_cleanup_resume", pending_count=len(refresh_cleanup_runs))
     for cleanup_run in refresh_cleanup_runs:
         cleanup_auto_created_refresh_task(
-            client=host.SESSION.client,
-            token=host.SESSION.access_token,
+            client=deps.SESSION.client,
+            token=deps.SESSION.access_token,
             run_id=str(cleanup_run["run_id"]),
             task_id=str(cleanup_run["mp_task_id"]),
         )
     scan_log(logging.INFO, "docker_group_cleanup_resume", pending_count=len(docker_cleanup_runs))
     for cleanup_run in docker_cleanup_runs:
-        host.schedule_scan_docker_group_cleanup(
+        deps.schedule_scan_docker_group_cleanup(
             run_id=str(cleanup_run["run_id"]),
-            auth=host.SESSION.client.auth,
-            token=host.SESSION.access_token,
+            auth=deps.SESSION.client.auth,
+            token=deps.SESSION.access_token,
             options=cleanup_run.get("options"),
         )
     scan_log(logging.INFO, "resume_scan", resumable_count=len(runs))
     for run in runs:
-        host.schedule_scan_postprocess(str(run["run_id"]), host.SESSION.client.auth, host.SESSION.access_token)
+        deps.schedule_scan_postprocess(str(run["run_id"]), deps.SESSION.client.auth, deps.SESSION.access_token)
 
 
 def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
+    deps = ports()
     with SCAN_POSTPROCESS_FUTURES_LOCK:
         SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event())
     worker_id = str(uuid.uuid4())
@@ -167,7 +171,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
     if not claimed:
         scan_log(logging.INFO, "claim_skipped", postprocess_run_id=run_id, worker_id=worker_id)
         return
-    client = host.MpVmClient(auth)
+    client = deps.MpVmClient(auth)
     task_id = str(claimed["mp_task_id"])
     options = as_dict(claimed.get("options"))
     started_from = str(claimed["started_from"])
@@ -227,7 +231,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
                 else None
             )
             cleanup_text = " Refresh task deleted." if cleanup_deleted else " Refresh task deletion is pending." if cleanup_deleted is False else ""
-            host.schedule_scan_docker_group_cleanup(
+            deps.schedule_scan_docker_group_cleanup(
                 run_id=run_id,
                 auth=auth,
                 token=token,
@@ -241,7 +245,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
                 message=f"The scanner run has no jobs with errorStatus=success.{cleanup_text}{cleanup_summary}",
             )
             if removed_count:
-                host.capture_vulnerability_snapshot("scan_postprocess", run_id)
+                deps.capture_vulnerability_snapshot("scan_postprocess", run_id)
             return
 
         summary = db.refresh_scan_postprocess_counts(run_id) or {}
@@ -271,7 +275,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
                 message += " Refresh task deletion is pending."
                 if final_status == "completed":
                     final_status = "completed_with_errors"
-        host.schedule_scan_docker_group_cleanup(
+        deps.schedule_scan_docker_group_cleanup(
             run_id=run_id,
             auth=auth,
             token=token,
@@ -280,7 +284,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
         )
         db.finish_scan_postprocess_run(run_id, status=final_status, stage=final_status, message=message)
         if completed_count or removed_count:
-            host.capture_vulnerability_snapshot("scan_postprocess", run_id)
+            deps.capture_vulnerability_snapshot("scan_postprocess", run_id)
         scan_log(
             logging.INFO if final_status == "completed" else logging.ERROR,
             "run_finished",
@@ -305,7 +309,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
             else ""
         )
         db.update_scan_task_status(task_id, "postprocess_cancelled", {"postprocess_run_id": run_id})
-        host.schedule_scan_docker_group_cleanup(
+        deps.schedule_scan_docker_group_cleanup(
             run_id=run_id,
             auth=auth,
             token=token,
@@ -341,7 +345,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
             else None
         )
         cleanup_text = " Refresh task deleted." if cleanup_deleted else " Refresh task deletion is pending." if cleanup_deleted is False else ""
-        host.schedule_scan_docker_group_cleanup(
+        deps.schedule_scan_docker_group_cleanup(
             run_id=run_id,
             auth=auth,
             token=token,
@@ -483,6 +487,7 @@ def monitor_successful_scan_jobs(
     require_clean_jobs: bool,
     docker_group_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    deps = ports()
     monitor_started = time.perf_counter()
     scan_deadline = time.monotonic() + timeout_seconds
     resolution_deadline: float | None = None
@@ -520,7 +525,7 @@ def monitor_successful_scan_jobs(
         if worker_client is None:
             # Unit-test callers sometimes use a lightweight auth stub. Production
             # always supplies AuthConfig and receives one isolated Session per worker.
-            worker_client = host.MpVmClient(auth) if isinstance(auth, AuthConfig) else client
+            worker_client = deps.MpVmClient(auth) if isinstance(auth, AuthConfig) else client
             worker_state.client = worker_client
             if worker_client is not client:
                 with resolution_lock:
@@ -532,7 +537,7 @@ def monitor_successful_scan_jobs(
         nonlocal resolution_queue_wait_ms, resolution_request_count
         queued_at = time.perf_counter()
         try:
-            with host.BACKGROUND_REQUEST_SEMAPHORE:
+            with deps.BACKGROUND_REQUEST_SEMAPHORE:
                 started = time.perf_counter()
                 with resolution_lock:
                     resolution_queue_wait_ms += (started - queued_at) * 1000
@@ -569,7 +574,7 @@ def monitor_successful_scan_jobs(
         # Scanner-task assets are built in discrete waves. Do not queue the next
         # wave until every card in the current group has reached a terminal
         # state; this keeps task processing predictable and bounds DB/MP VM load.
-        if len(asset_futures) >= host.SCAN_ASSET_PROCESS_WORKERS:
+        if len(asset_futures) >= deps.SCAN_ASSET_PROCESS_WORKERS:
             drain_asset_batch()
         asset_futures.add(
             executor.submit(
@@ -582,10 +587,10 @@ def monitor_successful_scan_jobs(
         )
 
     with ThreadPoolExecutor(
-        max_workers=host.SCAN_ASSET_PROCESS_WORKERS,
+        max_workers=deps.SCAN_ASSET_PROCESS_WORKERS,
         thread_name_prefix="scan-asset-process",
     ) as asset_executor, ThreadPoolExecutor(
-        max_workers=host.SCAN_TARGET_RESOLUTION_WORKERS,
+        max_workers=deps.SCAN_TARGET_RESOLUTION_WORKERS,
         thread_name_prefix="scan-target-resolution",
     ) as resolution_executor:
         for item in existing_items:
@@ -606,7 +611,7 @@ def monitor_successful_scan_jobs(
 
         while True:
             raise_if_scan_postprocess_cancelled(postprocess_run_id)
-            with host.BACKGROUND_REQUEST_SEMAPHORE:
+            with deps.BACKGROUND_REQUEST_SEMAPHORE:
                 runs = client.get_task_runs(token, task_id, time_from=started_from)
             if not runs and not logged_waiting_for_run:
                 logged_waiting_for_run = True
@@ -633,7 +638,7 @@ def monitor_successful_scan_jobs(
                             run_error_status=latest_run.get("errorStatus"),
                             run_started_at=latest_run.get("startedAt"),
                         )
-                    with host.BACKGROUND_REQUEST_SEMAPHORE:
+                    with deps.BACKGROUND_REQUEST_SEMAPHORE:
                         latest_jobs, successful_jobs = client.split_successful_run_jobs(
                             token,
                             mp_run_id,
@@ -706,8 +711,8 @@ def monitor_successful_scan_jobs(
                     run_started_at = str(latest_run.get("startedAt") or started_from)
                     resolution_results: list[tuple[str, str | None, list[dict[str, Any]], str]] = []
                     target_items = list(pending_targets.items())
-                    for offset in range(0, len(target_items), host.SCAN_TARGET_RESOLUTION_WORKERS):
-                        window = target_items[offset:offset + host.SCAN_TARGET_RESOLUTION_WORKERS]
+                    for offset in range(0, len(target_items), deps.SCAN_TARGET_RESOLUTION_WORKERS):
+                        window = target_items[offset:offset + deps.SCAN_TARGET_RESOLUTION_WORKERS]
                         window_futures = [
                             resolution_executor.submit(resolve_target, target, job_id, run_started_at)
                             for target, job_id in window
@@ -797,7 +802,7 @@ def monitor_successful_scan_jobs(
                     if terminal and scan_finished_at is None:
                         scan_finished_at = str(latest_run.get("finishedAt") or codecs.now_utc())
                         if docker_dynamic_group_from_options(docker_group_options):
-                            host.remember_docker_scan_finished_at(postprocess_run_id, scan_finished_at, confirmed=True)
+                            deps.remember_docker_scan_finished_at(postprocess_run_id, scan_finished_at, confirmed=True)
                         scan_log(
                             logging.INFO,
                             "mp_run_finished",
@@ -807,7 +812,7 @@ def monitor_successful_scan_jobs(
                             scan_finished_at=scan_finished_at,
                         )
                     if terminal and resolution_deadline is None:
-                        resolution_deadline = time.monotonic() + host.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
+                        resolution_deadline = time.monotonic() + deps.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
                     progress = (
                         mp_run_id, run_started_at, bool(seen_asset_ids), len(latest_jobs),
                         len(successful_jobs), len(successful_scan_target_jobs(successful_jobs)), len(seen_asset_ids),
@@ -852,8 +857,8 @@ def monitor_successful_scan_jobs(
                     task_id=task_id,
                     timeout_seconds=timeout_seconds,
                 )
-                resolution_deadline = now + host.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
-            sleep_seconds = min(poll_seconds, host.SCAN_ASSET_RESOLUTION_POLL_SECONDS)
+                resolution_deadline = now + deps.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
+            sleep_seconds = min(poll_seconds, deps.SCAN_ASSET_RESOLUTION_POLL_SECONDS)
             cancel_event = scan_postprocess_cancel_event(postprocess_run_id)
             if cancel_event:
                 if cancel_event.wait(sleep_seconds):
@@ -902,7 +907,7 @@ def monitor_successful_scan_jobs(
     if scan_finished_at is None:
         scan_finished_at = codecs.now_utc()
         if docker_dynamic_group_from_options(docker_group_options):
-            host.remember_docker_scan_finished_at(postprocess_run_id, scan_finished_at, confirmed=False)
+            deps.remember_docker_scan_finished_at(postprocess_run_id, scan_finished_at, confirmed=False)
     return {
         "confirmed_finished_at": latest_run.get("finishedAt")
         if status_strings(latest_run.get("status")) in ({"finished"}, {"completed"})
@@ -918,8 +923,8 @@ def monitor_successful_scan_jobs(
         "scan_finished_at": scan_finished_at,
         "stats": {
             "elapsed_ms": round((time.perf_counter() - monitor_started) * 1000, 2),
-            "asset_process_workers": host.SCAN_ASSET_PROCESS_WORKERS,
-            "target_resolution_workers": host.SCAN_TARGET_RESOLUTION_WORKERS,
+            "asset_process_workers": deps.SCAN_ASSET_PROCESS_WORKERS,
+            "target_resolution_workers": deps.SCAN_TARGET_RESOLUTION_WORKERS,
             "target_resolution_peak_active": resolution_peak_active,
             "target_resolution_requests": resolution_request_count,
             "target_resolution_errors": resolution_error_count,
@@ -937,7 +942,7 @@ def resolve_scanned_target_once(
     mp_job_id: str | None,
     run_started_at: str,
 ) -> tuple[list[dict[str, Any]], str]:
-    records = host.query_scanned_asset_records(client, token, target)
+    records = ports().query_scanned_asset_records(client, token, target)
     require_freshness = "/" in target
     assets = [
         normalize_scanned_asset_record(record, target=target, mp_job_id=mp_job_id)
@@ -1009,7 +1014,7 @@ def refresh_docker_containers_for_scanned_asset(
             iterations=iterations,
         )
         try:
-            docker_source, warning = host.build_docker_vulnerability_source(
+            docker_source, warning = ports().build_docker_vulnerability_source(
                 token=token,
                 asset_id=asset_id,
                 asset_type="Host",
@@ -1054,11 +1059,12 @@ def refresh_docker_containers_for_scanned_asset(
 
 
 def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token: str) -> None:
+    deps = ports()
     item_id = int(item["id"])
     asset_id = str(item["asset_id"])
     removal_operation_id = item.get("removal_operation_id")
     card_saved = bool(removal_operation_id)
-    client = host.MpVmClient(auth)
+    client = deps.MpVmClient(auth)
     context = {
         "postprocess_run_id": item.get("postprocess_run_id"),
         "item_id": item_id,
@@ -1125,8 +1131,8 @@ def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token:
         ok, message, _raw = client.wait_for_asset_removal(
             token,
             str(removal_operation_id),
-            timeout_seconds=host.SCAN_ASSET_REMOVAL_TIMEOUT_SECONDS,
-            poll_seconds=host.SCAN_ASSET_REMOVAL_POLL_SECONDS,
+            timeout_seconds=deps.SCAN_ASSET_REMOVAL_TIMEOUT_SECONDS,
+            poll_seconds=deps.SCAN_ASSET_REMOVAL_POLL_SECONDS,
             cancel_event=scan_postprocess_cancel_event(str(item.get("postprocess_run_id") or "")),
         )
         raise_if_scan_postprocess_cancelled(str(item.get("postprocess_run_id") or ""))
@@ -1209,6 +1215,7 @@ def build_scanned_asset_card(
     token: str,
     parent_operation_id: str,
 ) -> str:
+    deps = ports()
     request = {
         "asset_id": asset_id,
         "timeline_timestamp": None,
@@ -1278,8 +1285,8 @@ def build_scanned_asset_card(
         build_job_id=build_job_id,
         started_at=codecs.now_utc(),
     )
-    cancel_event = host.register_asset_card_build_job(build_job_id)
-    host.run_asset_card_build_job(
+    cancel_event = deps.register_asset_card_build_job(build_job_id)
+    deps.run_asset_card_build_job(
         job_id=build_job_id,
         auth=auth,
         token=token,
