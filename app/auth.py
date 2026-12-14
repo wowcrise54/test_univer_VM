@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .ldap import LdapError, resolve_ldap_identity
 from .persistence import codecs, connection
+from .repositories import access_catalog
 
 COOKIE_NAME = "mpvm_app_session"
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
@@ -187,11 +188,7 @@ def ensure_rbac_catalog() -> None:
     """Seed immutable templates and migrate the former app_users.role values once."""
     current = codecs.now_utc()
     with connection.connect() as conn:
-        for key, (domain, description) in PERMISSIONS.items():
-            conn.execute("""INSERT INTO app_permissions(permission_key,domain,action,description)
-                VALUES (%s,%s,%s,%s) ON CONFLICT(permission_key) DO UPDATE SET
-                domain=EXCLUDED.domain, action=EXCLUDED.action, description=EXCLUDED.description""",
-                (key, domain, key.split(".", 1)[1], description))
+        access_catalog.seed_permissions(conn, PERMISSIONS)
         role_ids: dict[str, int] = {}
         for key in SEEDED_ROLE_KEYS:
             name = BUILTIN_ROLE_NAMES[key]
@@ -206,9 +203,7 @@ def ensure_rbac_catalog() -> None:
                 (key, name, f"Системная роль {BUILTIN_ROLE_NAMES[key].lower()}", current, current)).fetchone()
             assert row is not None
             role_ids[key] = int(row["id"])
-            conn.execute("DELETE FROM app_role_permissions WHERE role_id=%s", (row["id"],))
-            for permission in sorted(BUILTIN_ROLE_PERMISSIONS[key]):
-                conn.execute("INSERT INTO app_role_permissions(role_id,permission_key) VALUES(%s,%s) ON CONFLICT DO NOTHING", (row["id"], permission))
+            access_catalog.sync_role_permissions(conn, row["id"], sorted(BUILTIN_ROLE_PERMISSIONS[key]))
         legacy_row = conn.execute("""SELECT EXISTS(SELECT 1 FROM information_schema.columns
             WHERE table_name='app_users' AND column_name='role') AS present""").fetchone()
         assert legacy_row is not None
@@ -384,8 +379,7 @@ def revoke_session(token: str | None) -> None:
 
 def list_users() -> list[dict[str, Any]]:
     with connection.connect() as conn:
-        rows = conn.execute("SELECT * FROM app_users ORDER BY username").fetchall()
-        return [public_user(dict(row), roles=_roles_for_user(conn,row["id"]), permissions=_permissions_for_user(conn,row["id"])) for row in rows]
+        return [public_user(row) for row in access_catalog.users_with_access(conn)]
 
 
 def _resolve_role_ids(conn, role_ids: list[int], legacy_role: str | None = None) -> list[int]:
@@ -399,8 +393,7 @@ def _resolve_role_ids(conn, role_ids: list[int], legacy_role: str | None = None)
 
 
 def _replace_user_roles(conn, user_id: int, role_ids: list[int]) -> None:
-    conn.execute("DELETE FROM app_user_roles WHERE user_id=%s", (user_id,))
-    for role_id in role_ids: conn.execute("INSERT INTO app_user_roles(user_id,role_id) VALUES(%s,%s)", (user_id,role_id))
+    access_catalog.replace_user_roles(conn, user_id, role_ids)
 
 
 def create_user(payload: UserCreateRequest) -> dict[str, Any]:
@@ -467,12 +460,7 @@ def list_permissions() -> list[dict[str,str]]:
 
 def list_roles() -> list[dict[str,Any]]:
     with connection.connect() as conn:
-        rows=conn.execute("""SELECT roles.*,COUNT(DISTINCT ur.user_id) AS user_count FROM app_roles roles LEFT JOIN app_user_roles ur ON ur.role_id=roles.id GROUP BY roles.id ORDER BY roles.is_system DESC,roles.name""").fetchall()
-        result=[]
-        for row in rows:
-            perms=[item["permission_key"] for item in conn.execute("SELECT permission_key FROM app_role_permissions WHERE role_id=%s ORDER BY permission_key",(row["id"],)).fetchall()]
-            result.append({"id":int(row["id"]),"key":row.get("role_key"),"name":row["name"],"description":row["description"],"is_system":bool(row["is_system"]),"user_count":int(row["user_count"]),"permission_keys":perms})
-        return result
+        return access_catalog.roles_with_access(conn)
 
 
 def clone_role(payload: RoleCloneRequest) -> dict[str,Any]:
@@ -498,8 +486,7 @@ def update_role(role_id:int,payload:RoleUpdateRequest)->dict[str,Any]:
         if changes:
             assignments=", ".join(f"{key}=%s" for key in changes); conn.execute(f"UPDATE app_roles SET {assignments},updated_at=%s WHERE id=%s",[*changes.values(),codecs.now_utc(),role_id])
         if permissions is not None:
-            conn.execute("DELETE FROM app_role_permissions WHERE role_id=%s",(role_id,))
-            for key in permissions: conn.execute("INSERT INTO app_role_permissions(role_id,permission_key) VALUES(%s,%s)",(role_id,key))
+            access_catalog.sync_role_permissions(conn, role_id, permissions)
     return next(role for role in list_roles() if role["id"]==role_id)
 
 

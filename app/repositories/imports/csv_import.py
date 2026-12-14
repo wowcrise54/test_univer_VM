@@ -7,14 +7,16 @@ from typing import Any
 
 from ...persistence import codecs, connection, schema
 from ...persistence.codecs import clean_value, first_value, make_csv_reader, normalize_row
+from ...persistence.sql import copy_rows
 from .assets import (
+    asset_identity,
     cleanup_orphans,
     collect_asset_identity,
     delete_findings_for_assets,
     empty_asset_identity_set,
     resolve_assets_for_replacement,
-    upsert_asset,
-    upsert_software,
+    software_identity,
+    upsert_import_identities,
 )
 from .runs import create_import_run, finish_import_run
 
@@ -48,34 +50,31 @@ def import_csv_text(
         row_count = len(rows)
 
         with connection.connect() as conn:
-            prepared_rows: list[tuple[dict[str, Any], dict[str, str], int, int | None]] = []
+            by_key, software = upsert_import_identities(conn, rows)
+            asset_ids.update(by_key.values())
             affected = empty_asset_identity_set()
-
-            for raw_row, row in rows:
-                asset_id = upsert_asset(conn, row)
-                if asset_id is None:
-                    continue
-                asset_ids.add(asset_id)
-                collect_asset_identity(affected, row)
-                software_id = upsert_software(conn, row)
-                prepared_rows.append((raw_row, row, asset_id, software_id))
+            for _, row in rows:
+                if asset_identity(row):
+                    collect_asset_identity(affected, row)
 
             replacement_asset_ids = resolve_assets_for_replacement(conn, affected, asset_ids)
             delete_findings_for_assets(conn, replacement_asset_ids)
 
-            for raw_row, row, asset_id, software_id in prepared_rows:
-                conn.execute(
-                    """
-                    INSERT INTO vulnerability_findings (
-                        import_run_id, asset_id, software_id, kind, vulnerability_name,
-                        cve, severity, raw_row_json, created_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
+            columns = (
+                "import_run_id", "asset_id", "software_id", "kind", "vulnerability_name",
+                "cve", "severity", "raw_row_json", "created_at",
+            )
+            batch: list[tuple[Any, ...]] = []
+            for raw_row, row in rows:
+                identity = asset_identity(row)
+                if not identity:
+                    continue
+                item = software_identity(row)
+                batch.append(
                     (
                         run_id,
-                        asset_id,
-                        software_id,
+                        by_key[identity[0]],
+                        software[item] if item else None,
                         "os" if row.get("OsVulner") or row.get("Host.OsName") else "software",
                         first_value(row, "SoftVulner", "OsVulner", "Vulnerability", "Vulner"),
                         clean_value(row.get("CVE")),
@@ -84,7 +83,15 @@ def import_csv_text(
                         codecs.now_utc(),
                     ),
                 )
-                finding_count += 1
+                if len(batch) == 5000:
+                    with conn.cursor() as cursor:
+                        copy_rows(cursor, "vulnerability_findings", columns, batch)
+                    finding_count += len(batch)
+                    batch.clear()
+            if batch:
+                with conn.cursor() as cursor:
+                    copy_rows(cursor, "vulnerability_findings", columns, batch)
+                finding_count += len(batch)
             cleanup_orphans(conn)
         finish_import_run(
             run_id,

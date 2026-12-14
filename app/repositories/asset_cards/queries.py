@@ -527,13 +527,10 @@ def query_asset_cards_by_fields(
     offset = max(0, int(offset))
     matched_cte = f"WITH matched_pairs AS ({matched_sql}), matched AS (SELECT DISTINCT asset_id FROM matched_pairs)"
     with connection.connect() as conn:
-        total_row = conn.execute(f"{matched_cte} SELECT COUNT(*) AS count FROM matched", params).fetchone()
-        assert total_row is not None
-        total = total_row["count"]
         cards = conn.execute(
             f"""
             {matched_cte}
-            SELECT card.id, card.asset_id, card.display_name, card.asset_type, card.fqdn,
+            SELECT COUNT(*) OVER () AS match_count, card.id, card.asset_id, card.display_name, card.asset_type, card.fqdn,
                    card.hostname, card.ip_address, card.os_name, card.os_version,
                    card.vulnerability_level, card.token_timestamp, card.stats_json,
                    card.first_seen, card.last_seen
@@ -543,6 +540,11 @@ def query_asset_cards_by_fields(
             """,
             [*params, limit, offset],
         ).fetchall()
+        total = cards[0]["match_count"] if cards else 0
+        if not cards and offset:
+            total_row = conn.execute(f"{matched_cte} SELECT COUNT(*) AS count FROM matched", params).fetchone()
+            assert total_row is not None
+            total = total_row["count"]
         asset_ids = [row["asset_id"] for row in cards]
         rules = collect_asset_query_rules(query)
         field_paths = list(dict.fromkeys(str(rule.get("field_path")) for rule in rules if rule.get("field_path") and rule.get("operator") != "not_exists"))

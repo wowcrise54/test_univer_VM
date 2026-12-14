@@ -425,8 +425,9 @@ def _cleanup_old_logs(config: DiagnosticsConfig) -> None:
 
 
 def log_event(channel: str, event: str, *, level: int = logging.INFO, **fields: Any) -> None:
-    if _CONFIG is None:
-        configure_diagnostics()
+    config = _CONFIG or configure_diagnostics()
+    if channel == "database" and level < logging.ERROR and level < getattr(logging, config.level, logging.INFO):
+        return
     merged = {**current_context(), **{key: value for key, value in fields.items() if value is not None}}
     _LOGGER.log(level, event, extra={"channel": channel, "event": event, "fields": merged})
 
@@ -667,7 +668,10 @@ def _response_size(response: requests.Response) -> int | None:
 
 
 def describe_sql(query: Any) -> dict[str, str]:
-    text = " ".join(str(query).split())
+    return _describe_statement(" ".join(str(query).split()))
+
+
+def _describe_statement(text: str) -> dict[str, str]:
     digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
     verb_match = re.match(r"(?i)^(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b", text)
     table_match = re.search(r"(?i)\b(?:FROM|INTO|UPDATE|TABLE|JOIN)\s+([A-Za-z0-9_.\"]+)", text)
@@ -685,21 +689,24 @@ class DiagnosticCursor(psycopg.Cursor[Any]):
         prepare: bool | None = None,
         binary: bool | None = None,
     ) -> "DiagnosticCursor":
-        details = describe_sql(query)
+        config = _CONFIG or configure_diagnostics()
         started = time.perf_counter()
-        if debug_mode_enabled():
+        details = None
+        if getattr(logging, config.level, logging.INFO) <= logging.DEBUG:
             statement = " ".join(str(query).split())
-            log_event(
-                "database",
-                "db.query.started",
-                level=logging.DEBUG,
-                statement=statement[:MAX_SQL_STATEMENT],
-                statement_truncated=len(statement) > MAX_SQL_STATEMENT or None,
-                parameters=describe_sql_parameters(statement, params),
-                **details,
-            )
-        else:
-            log_event("database", "db.query.started", level=logging.DEBUG, **details)
+            details = _describe_statement(statement)
+            if config.debug_mode:
+                log_event(
+                    "database",
+                    "db.query.started",
+                    level=logging.DEBUG,
+                    statement=statement[:MAX_SQL_STATEMENT],
+                    statement_truncated=len(statement) > MAX_SQL_STATEMENT or None,
+                    parameters=describe_sql_parameters(statement, params),
+                    **details,
+                )
+            else:
+                log_event("database", "db.query.started", level=logging.DEBUG, **details)
         try:
             result = super().execute(query, params, prepare=prepare, binary=binary)
         except Exception:
@@ -707,9 +714,11 @@ class DiagnosticCursor(psycopg.Cursor[Any]):
                 "database",
                 "db.query.failed",
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
-                **details,
+                **(details or describe_sql(query)),
             )
             raise
+        if details is None:
+            return result
         log_event(
             "database",
             "db.query.completed",
@@ -721,10 +730,12 @@ class DiagnosticCursor(psycopg.Cursor[Any]):
         return result  # type: ignore[return-value]
 
     def executemany(self, query: Any, params_seq: Iterable[Any], *, returning: bool = False) -> None:
-        details = describe_sql(query)
+        config = _CONFIG or configure_diagnostics()
+        details = describe_sql(query) if getattr(logging, config.level, logging.INFO) <= logging.DEBUG else None
         batch_size = len(params_seq) if hasattr(params_seq, "__len__") else None
         started = time.perf_counter()
-        log_event("database", "db.batch.started", level=logging.DEBUG, batch_size=batch_size, **details)
+        if details is not None:
+            log_event("database", "db.batch.started", level=logging.DEBUG, batch_size=batch_size, **details)
         try:
             super().executemany(query, params_seq, returning=returning)
         except Exception:
@@ -733,9 +744,11 @@ class DiagnosticCursor(psycopg.Cursor[Any]):
                 "db.batch.failed",
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
                 batch_size=batch_size,
-                **details,
+                **(details or describe_sql(query)),
             )
             raise
+        if details is None:
+            return
         log_event(
             "database",
             "db.batch.completed",

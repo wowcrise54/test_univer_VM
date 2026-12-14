@@ -50,11 +50,12 @@ class VmWorkflowRepository:
                        VALUES(%s,%s,%s,%s,%s,%s)""",
                     (workflow_id, kind, requested_by, idempotency_key, retry_of, json.dumps(request)),
                 )
-                for position, key in enumerate(STEP_KEYS[kind], 1):
-                    conn.execute(
-                        "INSERT INTO vm_workflow_steps(workflow_id,step_key,position) VALUES(%s,%s,%s)",
-                        (workflow_id, key, position),
-                    )
+                conn.execute(
+                    """INSERT INTO vm_workflow_steps(workflow_id,step_key,position)
+                       SELECT %s, step_key, position
+                       FROM unnest(%s::text[]) WITH ORDINALITY AS steps(step_key,position)""",
+                    (workflow_id, list(STEP_KEYS[kind])),
+                )
         except psycopg.errors.UniqueViolation:
             # A concurrent request committed the same idempotency key first.
             # Return that workflow instead of failing the duplicate click.

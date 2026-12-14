@@ -8,7 +8,7 @@ import psycopg
 
 from ...persistence import connection, schema
 from ...persistence.codecs import clean_value, decimal_to_number, json_loads
-from .cache import _hydrate_legacy_asset_card_cache
+from .cache import paging_card
 from .queries import _page_bounds
 
 ASSET_CARD_BASE_COLUMNS = """
@@ -180,6 +180,7 @@ def load_asset_card_vulnerabilities(
         """,
         (asset_id,),
     ).fetchall()
+    groups_by_id: dict[int, dict[str, Any]] = {}
     for group_row in group_rows:
         group = json_loads(group_row.get("group_json"), {})
         if not isinstance(group, dict):
@@ -212,6 +213,12 @@ def load_asset_card_vulnerabilities(
             source_by_kind[source_type] = source
             sources.append(source)
 
+        source["groups"].append(group)
+        groups_by_id[group_row["id"]] = group
+
+    # Preserve the source/group order above and fetch all child rows in bounded batches.
+    group_ids = list(groups_by_id)
+    for offset in range(0, len(group_ids), 100):
         finding_rows = conn.execute(
             """
             SELECT
@@ -240,11 +247,11 @@ def load_asset_card_vulnerabilities(
                 ON link.asset_vulnerability_id = vulnerability.id
             LEFT JOIN vulnerability_passports AS passports
                 ON passports.internal_id = link.passport_internal_id
-            WHERE vulnerability.group_id = %s
+            WHERE vulnerability.group_id = ANY(%s::bigint[])
             GROUP BY vulnerability.id
-            ORDER BY vulnerability.cve_name NULLS LAST, vulnerability.name NULLS LAST, vulnerability.id
+            ORDER BY vulnerability.group_id, vulnerability.cve_name NULLS LAST, vulnerability.name NULLS LAST, vulnerability.id
             """,
-            (group_row["id"],),
+            (group_ids[offset : offset + 100],),
         ).fetchall()
         for finding_row in finding_rows:
             finding = json_loads(finding_row.get("vulnerability_json"), {})
@@ -263,8 +270,7 @@ def load_asset_card_vulnerabilities(
                 "passport_ids": finding_row.get("passport_ids") or [],
                 "passports": passports if isinstance(passports, list) else [],
             })
-            group["items"].append(finding)
-        source["groups"].append(group)
+            groups_by_id[finding_row["group_id"]]["items"].append(finding)
 
     result["sources"] = sources
     return result
@@ -275,13 +281,9 @@ def list_asset_card_vulnerability_groups(asset_id: str) -> dict[str, Any] | None
 
     schema.init_db()
     with connection.connect() as conn:
-        stored_row = conn.execute(
-            "SELECT * FROM asset_cards WHERE asset_id = %s",
-            (asset_id,),
-        ).fetchone()
+        stored_row = paging_card(conn, asset_id, include_vulnerabilities=True)
         if not stored_row:
             return None
-        _hydrate_legacy_asset_card_cache(conn, asset_id, dict(stored_row))
         stored = json_loads(stored_row.get("vulnerabilities_json"), {})
         result = strip_asset_card_raw(stored) if isinstance(stored, dict) else {}
         sources = result.get("sources")
@@ -363,10 +365,9 @@ def list_asset_card_vulnerability_findings(
     if not source_type or not group_collection_id:
         raise ValueError("source and collection_id are required.")
     with connection.connect() as conn:
-        card_row = conn.execute("SELECT * FROM asset_cards WHERE asset_id = %s", (asset_id,)).fetchone()
+        card_row = paging_card(conn, asset_id)
         if not card_row:
             return None
-        _hydrate_legacy_asset_card_cache(conn, asset_id, dict(card_row))
         group_row = conn.execute(
             """
             SELECT *

@@ -94,13 +94,18 @@ class OperationsApiTests(unittest.TestCase):
 
     def test_summary_aggregates_all_operation_statuses_and_kinds(self):
         connection = ScriptedConnection([
-            QueryResult(one={"total": 7, "active": 2, "attention": 3, "updated_at": "2026-07-12T10:00:00+00:00"}),
-            QueryResult(rows=[{"status": "failed", "count": 3}, {"status": "running", "count": 2}]),
-            QueryResult(rows=[{"kind": "asset_card_build", "count": 5}, {"kind": "automation_run", "count": 2}]),
+            QueryResult(rows=[
+                {"grouping_id": 1, "status": "failed", "count": 3},
+                {"grouping_id": 1, "status": "running", "count": 2},
+                {"grouping_id": 2, "kind": "asset_card_build", "count": 5},
+                {"grouping_id": 2, "kind": "automation_run", "count": 2},
+                {"grouping_id": 3, "count": 7, "updated_at": "2026-07-12T10:00:00+00:00"},
+            ]),
         ])
         with patch.object(_pconn, "connect", return_value=connection):
             result = db.get_operations_summary()
 
+        self.assertEqual(len(connection.queries), 1)
         self.assertEqual(result, {
             "total": 7,
             "active": 2,

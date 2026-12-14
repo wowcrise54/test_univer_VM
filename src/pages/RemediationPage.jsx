@@ -27,37 +27,59 @@ export function RemediationPage({ showAlert }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  const load = useCallback(async () => {
+  const [riskEnabled, setRiskEnabled] = useState(false);
+  const [search, setSearch] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [overviewError, setOverviewError] = useState("");
+  const load = useCallback(() => setRevision((value) => value + 1), []);
+
+  useEffect(() => {
+    if (search === filters.q) return;
+    const timer = setTimeout(() => {
+      setFilters((current) => ({ ...current, q: search }));
+    }, search ? 250 : 0);
+    return () => clearTimeout(timer);
+  }, [search, filters.q]);
+
+  useEffect(() => {
+    let active = true;
+    setOverviewError("");
+    Promise.all([
+      api("/api/remediation/summary"),
+      api("/api/remediation/policy"),
+    ]).then(([totals, nextPolicy]) => {
+      if (!active) return;
+      setSummary(totals || {});
+      setPolicy(nextPolicy);
+    }).catch((failure) => {
+      if (active) setOverviewError(failure.operatorMessage || failure.message);
+    });
+    return () => { active = false; };
+  }, [revision]);
+
+  useEffect(() => {
+    let active = true;
     setLoading(true);
     setError("");
     const params = new URLSearchParams();
     Object.entries(filters).forEach(([key, value]) => {
       if (value) params.set(key, String(value));
     });
-    try {
-      const [cases, totals, nextPolicy] = await Promise.all([
-        api(`/api/remediation/cases?${params}`),
-        api("/api/remediation/summary"),
-        api("/api/remediation/policy"),
-      ]);
+    api(`/api/remediation/cases?${params}`).then((cases) => {
+      if (!active) return;
       setRows(cases.rows || []);
-      setSummary(totals || {});
-      setPolicy(nextPolicy);
       setChecked((value) =>
         value.filter((id) =>
           (cases.rows || []).some((item) => item.case_id === id),
         ),
       );
-    } catch (nextError) {
-      setError(nextError.operatorMessage || nextError.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [filters]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
+    }).catch((nextError) => {
+      if (active) setError(nextError.operatorMessage || nextError.message);
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [filters, revision]);
 
   const openCase = async (caseId) => {
     try {
@@ -138,8 +160,8 @@ export function RemediationPage({ showAlert }) {
         <input
           aria-label="Поиск кейсов"
           placeholder="CVE, уязвимость или актив"
-          value={filters.q}
-          onChange={(e) => setFilters({ ...filters, q: e.target.value })}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
         />
         <select
           aria-label="Статус"
@@ -187,6 +209,7 @@ export function RemediationPage({ showAlert }) {
           </Button>
         </div>
       ) : null}
+      {overviewError ? <div className="inline-error">{overviewError}</div> : null}
       {error ? <div className="inline-error">{error}</div> : null}
       <div className="table-shell">
         <table>
@@ -273,8 +296,13 @@ export function RemediationPage({ showAlert }) {
           onSave={updateCase}
         />
       ) : null}
-      <Disclosure title="Приоритизация и кампании">
-        <RiskWorkspace showAlert={showAlert} onRefresh={load} />
+      <Disclosure
+        title="Приоритизация и кампании"
+        onToggle={(event) => {
+          if (event.currentTarget.open) setRiskEnabled(true);
+        }}
+      >
+        <RiskWorkspace enabled={riskEnabled} showAlert={showAlert} onRefresh={load} />
       </Disclosure>
       {policy ? (
         <PolicyEditor
@@ -288,7 +316,7 @@ export function RemediationPage({ showAlert }) {
   );
 }
 
-function RiskWorkspace({ showAlert, onRefresh }) {
+function RiskWorkspace({ enabled, showAlert, onRefresh }) {
   const [data, setData] = useState({ rows: [], total: 0 });
   const [summary, setSummary] = useState({});
   const [campaigns, setCampaigns] = useState([]);
@@ -336,8 +364,8 @@ function RiskWorkspace({ showAlert, onRefresh }) {
     }
   }, [level]);
   useEffect(() => {
-    load();
-  }, [load]);
+    if (enabled) load();
+  }, [enabled, load]);
   const createCampaign = async () => {
     const name = window.prompt("Название кампании");
     if (!name) return;
@@ -614,7 +642,7 @@ function Metric({ label, value, danger }) {
   return (
     <article className={`metric-card${danger ? " metric-card--danger" : ""}`}>
       <span>{label}</span>
-      <strong>{value ?? 0}</strong>
+      <strong>{value ?? "—"}</strong>
     </article>
   );
 }
