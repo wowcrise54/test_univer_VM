@@ -354,31 +354,26 @@ def get_operations_summary(*, sync_sources: bool = False) -> dict[str, Any]:
     if sync_sources:
         sync_operations_from_sources()
     with connection.connect() as conn:
-        totals = conn.execute(
+        rows = conn.execute(
             """
-            SELECT
-                COUNT(*) AS total,
-                COUNT(*) FILTER (WHERE status = ANY(%s)) AS active,
-                COUNT(*) FILTER (WHERE status = ANY(%s)) AS attention,
-                MAX(updated_at) AS updated_at
+            SELECT GROUPING(status,kind) AS grouping_id, status, kind,
+                   COUNT(*) AS count, MAX(updated_at) AS updated_at
             FROM operations
             WHERE cleared_at IS NULL
-            """,
-            (sorted(ACTIVE_OPERATION_STATUSES), sorted(ATTENTION_OPERATION_STATUSES)),
-        ).fetchone()
-        status_rows = conn.execute(
-            "SELECT status, COUNT(*) AS count FROM operations WHERE cleared_at IS NULL GROUP BY status ORDER BY status"
+            GROUP BY GROUPING SETS ((status), (kind), ())
+            ORDER BY grouping_id, status, kind
+            """
         ).fetchall()
-        kind_rows = conn.execute(
-            "SELECT kind, COUNT(*) AS count FROM operations WHERE cleared_at IS NULL GROUP BY kind ORDER BY kind"
-        ).fetchall()
-    assert totals is not None
+    # GROUPING flags the omitted dimensions, including the grand total on an empty table.
+    totals = next(row for row in rows if row["grouping_id"] == 3)
+    by_status = {str(row["status"]): int(row["count"]) for row in rows if row["grouping_id"] == 1}
+    by_kind = {str(row["kind"]): int(row["count"]) for row in rows if row["grouping_id"] == 2}
     return {
-        "total": int(totals["total"] or 0),
-        "active": int(totals["active"] or 0),
-        "attention": int(totals["attention"] or 0),
-        "by_status": {str(row["status"]): int(row["count"] or 0) for row in status_rows},
-        "by_kind": {str(row["kind"]): int(row["count"] or 0) for row in kind_rows},
+        "total": int(totals["count"]),
+        "active": sum(by_status.get(status, 0) for status in ACTIVE_OPERATION_STATUSES),
+        "attention": sum(by_status.get(status, 0) for status in ATTENTION_OPERATION_STATUSES),
+        "by_status": by_status,
+        "by_kind": by_kind,
         "updated_at": totals.get("updated_at"),
     }
 

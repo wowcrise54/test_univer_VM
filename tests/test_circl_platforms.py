@@ -12,6 +12,7 @@ from app.services.wazuh_asset_match import extract_rules, platform_for
     ("Ubuntu", "26.04.1", "Canonical", "Ubuntu 26.04 LTS"),
     ("Debian", "12.15", "Debian", "Debian 12"),
     ("Debian", "13.8", "Debian", "Debian 13"),
+    ("AlmaLinux", "8.10", "AlmaLinux", "AlmaLinux 8"),
     ("AlmaLinux", "9.9", "AlmaLinux", "AlmaLinux 9"),
     ("CentOS", "7.9", "Red Hat", "Red Hat Enterprise Linux 7"),
 ])

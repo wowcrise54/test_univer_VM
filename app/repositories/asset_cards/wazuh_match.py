@@ -169,7 +169,9 @@ def save_assessment(conn: psycopg.Connection[dict[str, Any]], asset_id: str, res
 def read_assessment(conn: psycopg.Connection[dict[str, Any]], asset_id: str) -> dict[str, Any] | None:
     return conn.execute(
         """
-        SELECT card.os_name, card.os_version, card.last_seen, assessment.checked_at, assessment.result
+        SELECT card.os_name, card.os_version, card.last_seen, assessment.checked_at, assessment.result,
+               EXISTS (SELECT 1 FROM wazuh_cti_package_rules) AS wazuh_available,
+               EXISTS (SELECT 1 FROM circl_package_rules) AS circl_available
         FROM asset_cards AS card
         LEFT JOIN wazuh_asset_assessments AS assessment
           ON assessment.asset_id = card.asset_id AND assessment.inventory_at = card.last_seen

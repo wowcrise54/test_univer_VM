@@ -5,6 +5,7 @@ import { api, normalizeApiError } from "../api/client.js";
 import { ActionMenu, Button, ConfirmDialog } from "../shared/ui.jsx";
 import { OperationsPage } from "../pages/OperationsPage.jsx";
 import { AssetVulnerabilitiesTabPaged } from "../features/asset-cards/AssetVulnerabilitiesTab.jsx";
+import { AssetWazuhMatches } from "../features/asset-cards/AssetWazuhMatches.jsx";
 import {
   AssetCard,
   AssetCardsPanel,
@@ -23,6 +24,55 @@ describe("reliability UI", () => {
   beforeEach(() => {
     api.mockReset();
     api.mockResolvedValue({ rows: [] });
+  });
+
+  it.each(["circl", "wazuh-cti"])("reports missing %s rules", async (source) => {
+    api.mockResolvedValue({
+      platform: ["debian", "bookworm"],
+      rules_available: false,
+      inventory_complete: true,
+      packages: 20,
+      evaluated_packages: 0,
+      matches: [],
+    });
+    render(<AssetWazuhMatches assetId="asset-1" source={source} />);
+    expect(await screen.findByText(/Индекс правил .* пуст/)).toBeVisible();
+    expect(screen.getByText(/Недостаточно данных для оценки/)).toBeVisible();
+    expect(screen.queryByText(/не найдено/i)).toBeNull();
+  });
+
+  it("distinguishes unresolved versions from a missing CIRCL index", async () => {
+    api.mockResolvedValue({
+      platform: ["canonical", "noble"],
+      rules_available: true,
+      inventory_complete: true,
+      packages: 20,
+      evaluated_packages: 0,
+      unknown_assessments: 1,
+      matches: [],
+    });
+    render(<AssetWazuhMatches assetId="asset-1" source="circl" />);
+    expect(await screen.findByText(/Правила найдены/)).toBeVisible();
+    expect(screen.queryByText(/Индекс правил .* пуст/)).toBeNull();
+  });
+
+  it("counts package matches with no version constraints separately", async () => {
+    api.mockResolvedValue({
+      platform: ["redhat", "cpe:/o:redhat:enterprise_linux:7"],
+      inventory_complete: true,
+      packages: 3,
+      evaluated_packages: 3,
+      matches: [[[]], [[], [{ version: "1" }]], undefined].map((rules, i) => ({
+        cve: "CVE-2099-1111",
+        package: "example",
+        version: String(i),
+        rules,
+      })),
+    });
+    render(<AssetWazuhMatches assetId="asset-1" />);
+    const note = await screen.findByRole("note");
+    expect(note).toHaveTextContent(/1 из 3/);
+    expect(note).toHaveTextContent(/CentOS 7/);
   });
 
   it("expands and collapses Wazuh findings by package and version", async () => {

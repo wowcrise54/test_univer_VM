@@ -26,7 +26,7 @@ def test_attention_filters_before_pagination():
         {"id": "2", "type": "case", "priority": "critical"},
         {"id": "3", "type": "case", "priority": "critical"},
     ]
-    with patch.object(repository, "_rows", return_value=rows):
+    with patch.object(repository, "_rows", return_value=(rows, 0)):
         first = repository.attention(permissions={"remediation.read"}, kind="case", priority="critical", limit=1, cursor=None)
         second = repository.attention(permissions={"remediation.read"}, kind="case", priority="critical", limit=1, cursor=first["next_cursor"])
     assert first["total"] == 2

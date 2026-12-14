@@ -165,6 +165,43 @@ afterEach(() => {
 });
 
 describe("remediation workflows", () => {
+  it("loads risk only on first expansion and coalesces search input", async () => {
+    mount();
+    await ready();
+    for (const path of [
+      "/api/risk/queue",
+      "/api/risk/summary",
+      "/api/remediation/campaigns",
+      "/api/asset-groups/tree",
+    ]) {
+      expect(calls(path)).toHaveLength(0);
+    }
+    const input = screen.getByLabelText("Поиск кейсов");
+    for (const value of ["C", "CV", "CVE"]) {
+      fireEvent.change(input, { target: { value } });
+    }
+    await waitFor(() => expect(calls("/api/remediation/cases?q=CVE")).toHaveLength(1));
+    expect(calls("/api/remediation/cases?q=C")).toHaveLength(0);
+    expect(calls("/api/remediation/cases?q=CV")).toHaveLength(0);
+    expect(calls("/api/remediation/summary")).toHaveLength(1);
+    expect(calls("/api/remediation/policy")).toHaveLength(1);
+    await openRisk();
+    expect(calls("/api/risk/queue")).toHaveLength(1);
+    expect(calls("/api/risk/summary")).toHaveLength(1);
+  });
+
+  it("renders cases while the summary request is still pending", async () => {
+    const original = api.getMockImplementation();
+    api.mockImplementation((path, options) =>
+      path === "/api/remediation/summary"
+        ? new Promise(() => {})
+        : original(path, options),
+    );
+    mount();
+    await ready();
+    expect(calls("/api/remediation/summary")).toHaveLength(1);
+  });
+
   it("serializes search, status, severity and overdue filters", async () => {
     mount();
     await ready();

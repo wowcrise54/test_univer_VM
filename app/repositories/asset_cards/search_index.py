@@ -160,12 +160,10 @@ def replace_asset_card_search_index(
             entry[1] = value_text
     if catalog:
         with conn.cursor() as cur:
-            cur.executemany(
-                """
-                INSERT INTO asset_card_search_field_catalog
-                    (asset_id, field_path, value_type, field_name, sample_value)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
+            copy_rows(
+                cur,
+                "asset_card_search_field_catalog",
+                ("asset_id", "field_path", "value_type", "field_name", "sample_value"),
                 [(asset_id, path, vtype, name, sample) for (path, vtype), (name, sample) in catalog.items()],
             )
     return len(rows)

@@ -9,7 +9,7 @@ import psycopg
 
 from ...persistence import connection, schema
 from ...persistence.codecs import clean_value, first_non_empty, json_loads, safe_int
-from .cache import _hydrate_legacy_asset_card_cache
+from .cache import paging_card
 from .queries import _page_bounds
 
 
@@ -163,13 +163,9 @@ def list_asset_card_configuration_tree(
     limit, _offset = _page_bounds(limit, 0, default=200, maximum=500)
     parent = clean_value(parent_path) or "asset"
     with connection.connect() as conn:
-        card = conn.execute(
-            "SELECT * FROM asset_cards WHERE asset_id = %s",
-            (asset_id,),
-        ).fetchone()
+        card = paging_card(conn, asset_id)
         if not card:
             return None
-        _hydrate_legacy_asset_card_cache(conn, asset_id, dict(card))
         filter_sql, filter_params = _direct_child_filter_sql(parent)
         total_row = conn.execute(
             f"""
@@ -338,14 +334,9 @@ def get_asset_card_configuration_detail(
     target_path = clean_value(path) or "asset"
     target_kind = clean_value(kind) or "node"
     with connection.connect() as conn:
-        card_row = conn.execute(
-            "SELECT * FROM asset_cards WHERE asset_id = %s",
-            (asset_id,),
-        ).fetchone()
+        card_row = paging_card(conn, asset_id)
         if not card_row:
             return None
-            assert card_row is not None
-        _hydrate_legacy_asset_card_cache(conn, asset_id, dict(card_row))
         if target_kind == "root":
             root = json_loads(card_row.get("root_json"), {})
             data = root.get("data") if isinstance(root, dict) else None

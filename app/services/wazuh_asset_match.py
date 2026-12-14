@@ -22,6 +22,7 @@ PLATFORMS = {
     ("ubuntu", "26.04"): ("canonical", "resolute"),
     ("debian", "12"): ("debian", "bookworm"),
     ("debian", "13"): ("debian", "trixie"),
+    ("almalinux", "8"): ("almalinux", "cpe:/o:almalinux:almalinux:8"),
     ("almalinux", "9"): ("almalinux", "cpe:/o:almalinux:almalinux:9"),
     # Wazuh uses the Red Hat 7 feed for CentOS 7.
     ("centos", "7"): ("redhat", "cpe:/o:redhat:enterprise_linux:7"),
@@ -259,4 +260,5 @@ def load_asset_assessment(
             _exclude_existing(conn, asset_id, result)
         passport_ids = sorted({match["passport_id"] for match in result["matches"]})
         passports = wazuh_match.read_passports(conn, passport_ids) if passport_ids else {}
-        return {**result, "passports": passports, "checked_at": saved["checked_at"], "pending": False}
+        return {**result, "passports": passports, "checked_at": saved["checked_at"], "pending": False,
+                "rules_available": saved["circl_available" if source == "circl" else "wazuh_available"]}

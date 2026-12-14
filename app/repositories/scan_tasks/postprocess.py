@@ -58,12 +58,24 @@ def create_scan_postprocess_run(
 
 
 def get_scan_postprocess_run(run_id: str, *, include_items: bool = False) -> dict[str, Any] | None:
+    return _load_run(run_id, latest=False, include_items=include_items)
+
+
+def get_latest_scan_postprocess_run(mp_task_id: str, *, include_items: bool = False) -> dict[str, Any] | None:
+    return _load_run(mp_task_id, latest=True, include_items=include_items)
+
+
+def _load_run(key: str, *, latest: bool, include_items: bool) -> dict[str, Any] | None:
+    query = (
+        "SELECT * FROM scan_postprocess_runs WHERE mp_task_id = %s ORDER BY created_at DESC LIMIT 1"
+        if latest else "SELECT * FROM scan_postprocess_runs WHERE run_id = %s"
+    )
     with connection.connect() as conn:
-        row = conn.execute("SELECT * FROM scan_postprocess_runs WHERE run_id = %s", (run_id,)).fetchone()
+        row = conn.execute(query, (key,)).fetchone()
         items = (
             conn.execute(
                 "SELECT * FROM scan_postprocess_items WHERE postprocess_run_id = %s ORDER BY id",
-                (run_id,),
+                (row["run_id"],),
             ).fetchall()
             if row and include_items
             else []
@@ -74,22 +86,6 @@ def get_scan_postprocess_run(run_id: str, *, include_items: bool = False) -> dic
     if include_items:
         result["items"] = [decode_scan_postprocess_item(dict(item)) for item in items]
     return result
-
-
-def get_latest_scan_postprocess_run(mp_task_id: str, *, include_items: bool = False) -> dict[str, Any] | None:
-    with connection.connect() as conn:
-        row = conn.execute(
-            """
-            SELECT * FROM scan_postprocess_runs
-            WHERE mp_task_id = %s
-            ORDER BY created_at DESC
-            LIMIT 1
-            """,
-            (mp_task_id,),
-        ).fetchone()
-    if not row:
-        return None
-    return get_scan_postprocess_run(str(row["run_id"]), include_items=include_items)
 
 
 def list_resumable_scan_postprocess_runs() -> list[dict[str, Any]]:
@@ -340,22 +336,20 @@ def refresh_scan_postprocess_counts(run_id: str) -> dict[str, Any] | None:
     with connection.connect() as conn:
         row = conn.execute(
             """
-            SELECT
-                COUNT(*) FILTER (WHERE asset_id IS NOT NULL) AS asset_count,
-                COUNT(*) FILTER (WHERE status = 'completed') AS completed_count,
-                COUNT(*) FILTER (WHERE status IN ('resolution_failed', 'build_failed', 'removal_failed')) AS failed_count
-            FROM scan_postprocess_items
-            WHERE postprocess_run_id = %s
+            UPDATE scan_postprocess_runs AS run
+            SET asset_count=counts.asset_count, completed_count=counts.completed_count,
+                failed_count=counts.failed_count, updated_at=%s
+            FROM (
+                SELECT COUNT(asset_id) AS asset_count,
+                       COUNT(*) FILTER (WHERE status='completed') AS completed_count,
+                       COUNT(*) FILTER (WHERE status IN ('resolution_failed','build_failed','removal_failed')) AS failed_count
+                FROM scan_postprocess_items WHERE postprocess_run_id=%s
+            ) counts
+            WHERE run.run_id=%s RETURNING run.*
             """,
-            (run_id,),
+            (codecs.now_utc(), run_id, run_id),
         ).fetchone()
-    assert row is not None
-    return update_scan_postprocess_run(
-        run_id,
-        asset_count=int(row["asset_count"] or 0),
-        completed_count=int(row["completed_count"] or 0),
-        failed_count=int(row["failed_count"] or 0),
-    )
+    return decode_scan_postprocess_run(dict(row)) if row else None
 
 
 def decode_scan_postprocess_run(row: dict[str, Any]) -> dict[str, Any]:

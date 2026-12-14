@@ -9,11 +9,32 @@ from psycopg.types.json import Jsonb
 from ..persistence import codecs, locks
 
 
+def missing_catalog_page(conn: psycopg.Connection[dict[str, Any]], after: str) -> list[dict[str, Any]]:
+    return conn.execute(
+        """
+        WITH page AS MATERIALIZED (
+            SELECT internal_id, raw_detail_json
+            FROM vulnerability_passports
+            WHERE internal_id > %s AND internal_id LIKE 'circl:CVE-%%'
+              AND internal_id ~ '^circl:CVE-[0-9]{4}-[0-9]{4,}$'
+              AND raw_detail_json IS NOT NULL
+            ORDER BY internal_id LIMIT 2000
+        )
+        SELECT p.internal_id, CASE WHEN NOT EXISTS (
+            SELECT 1 FROM circl_vulnerabilities c WHERE c.cve = substr(p.internal_id, 7)
+        ) THEN p.raw_detail_json::jsonb END AS passport
+        FROM page p ORDER BY p.internal_id
+        """, (after,),
+        prepare=False,
+    ).fetchall()
+
+
 def save_batch(
     conn: psycopg.Connection[dict[str, Any]],
     records: list[tuple[str, datetime, dict[str, Any]]],
     *,
     snapshot_rows: int | None = None,
+    restore: bool = False,
     rules: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]],
 ) -> None:
     if not records and snapshot_rows is None:
@@ -88,7 +109,8 @@ def save_batch(
                 "UPDATE circl_sync_state SET snapshot_rows = GREATEST(snapshot_rows, %s) WHERE source = 'cvelistv5'",
                 (snapshot_rows,),
             )
-        save_passports(conn, list(rules))
+        if not restore:
+            save_passports(conn, list(rules))
 
 
 def state(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:

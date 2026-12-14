@@ -11,6 +11,7 @@ from ...persistence.codecs import clean_value
 from ...persistence.sql import validated_sort_sql
 from ..asset_cards.passport_links import reconcile_asset_card_vulnerability_passport_links
 from ..circl import for_passport
+from ..circl_osv import for_passport as osv_for_passport
 from ..passport_replacements import rebind_reissued_findings
 from .counts import cached_passport_total, invalidate_passport_totals, passport_total_key, remember_passport_total
 from .replacements import _plan_passport_id_replacements
@@ -301,6 +302,9 @@ def get_vulnerability_passport(internal_id: str) -> dict[str, Any] | None:
             return None
         passport = decode_vulnerability_passport(dict(row))
         passport["circl"] = for_passport(conn, internal_id)
+        notices = osv_for_passport(conn, internal_id)
+        passport["osv_advisories"] = [n for n in notices if n["source"].startswith("osv_")]
+        passport["vendor_advisories"] = [n for n in notices if not n["source"].startswith("osv_")]
         return passport
 
 

@@ -25,8 +25,7 @@ def _risk_sql(alias: str = "x") -> str:
       + CASE COALESCE({alias}.exposure,'internal') WHEN 'external' THEN 15 WHEN 'internal' THEN 7 ELSE 2 END
       + CASE WHEN c.status IN ('open','in_progress') AND c.due_at<NOW() THEN 10 ELSE 0 END
       + CASE WHEN c.first_seen_at<NOW()-INTERVAL '90 days' THEN 5 WHEN c.first_seen_at<NOW()-INTERVAL '30 days' THEN 3 ELSE 0 END
-      + CASE WHEN EXISTS(SELECT 1 FROM vulnerability_passports vp WHERE vp.internal_id=c.passport_internal_id
-          AND vp.exploitation_evidence) THEN 5 ELSE 0 END
+      + CASE WHEN vp.exploitation_evidence THEN 5 ELSE 0 END
       + LEAST(5,COALESCE(spread.n,0)-1)
     ))::integer"""
 
@@ -35,6 +34,7 @@ def _risk_sql(alias: str = "x") -> str:
 _QUEUE_SOURCE_SQL = """FROM remediation_cases c
     JOIN asset_cards card ON card.asset_id=c.asset_id
     LEFT JOIN asset_contexts x ON x.asset_id=c.asset_id
+    LEFT JOIN vulnerability_passports vp ON vp.internal_id=c.passport_internal_id
     LEFT JOIN (SELECT vulnerability_key,COUNT(*) n FROM remediation_cases GROUP BY vulnerability_key) spread
       ON spread.vulnerability_key=c.vulnerability_key"""
 
@@ -55,14 +55,21 @@ class RiskRepository:
         clean = self._validate(values)
         if not clean:
             raise ValueError("No context fields supplied.")
-        updated: list[str] = []
+        updates: list[tuple[Any, ...]] = []
         with connection.connect() as conn:
-            for asset_id in sorted(set(asset_ids)):
-                # Lock the parent even when no context exists: concurrent creation
-                # must not bypass a caller's expected version zero.
-                if not conn.execute("SELECT 1 FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,)).fetchone():
-                    continue
-                current = conn.execute("SELECT * FROM asset_contexts WHERE asset_id=%s", (asset_id,)).fetchone()
+            # Lock parents first, even for version zero. Read contexts in a new
+            # statement so a concurrent commit during the lock wait is visible.
+            locked = conn.execute(
+                "SELECT asset_id FROM asset_cards WHERE asset_id=ANY(%s::text[]) ORDER BY asset_id FOR UPDATE",
+                (asset_ids,),
+            ).fetchall()
+            updated = {row["asset_id"] for row in locked}
+            contexts = conn.execute(
+                "SELECT * FROM asset_contexts WHERE asset_id=ANY(%s::text[])", (list(updated),)
+            ).fetchall()
+            by_asset = {row["asset_id"]: row for row in contexts}
+            for asset_id in sorted(updated):
+                current = by_asset.get(asset_id)
                 version = int(current["version"]) if current else 0
                 if expected_versions is not None and asset_id in expected_versions and expected_versions[asset_id] != version:
                     raise DomainError("VERSION_CONFLICT", "Asset context changed. Read it again before saving.", status_code=409, context={"asset_id": asset_id, "current_version": version})
@@ -77,11 +84,7 @@ class RiskRepository:
                     merged.update(dict(current))
                     merged["tags"] = current.get("tags") or []
                 merged.update(clean)
-                conn.execute(
-                    """INSERT INTO asset_contexts(asset_id,criticality,environment,exposure,owner,tags,updated_by)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(asset_id) DO UPDATE SET criticality=EXCLUDED.criticality,
-                    environment=EXCLUDED.environment,exposure=EXCLUDED.exposure,owner=EXCLUDED.owner,tags=EXCLUDED.tags,
-                    version=asset_contexts.version+1,updated_by=EXCLUDED.updated_by,updated_at=NOW()""",
+                updates.append(
                     (
                         asset_id,
                         merged["criticality"],
@@ -89,14 +92,25 @@ class RiskRepository:
                         merged["exposure"],
                         merged["owner"],
                         json.dumps(merged["tags"]),
-                        actor,
                     ),
                 )
+            for offset in range(0, len(updates), 5000):
+                columns = [list(column) for column in zip(*updates[offset : offset + 5000], strict=True)]
                 conn.execute(
-                    "INSERT INTO asset_context_events(asset_id,actor_username,changes_json) VALUES(%s,%s,%s)",
-                    (asset_id, actor, json.dumps(clean)),
+                    """WITH changed AS (
+                           INSERT INTO asset_contexts(asset_id,criticality,environment,exposure,owner,tags,updated_by)
+                           SELECT incoming.*, %s FROM unnest(%s::text[],%s::text[],%s::text[],
+                                                            %s::text[],%s::text[],%s::jsonb[]) AS incoming
+                           ON CONFLICT(asset_id) DO UPDATE SET criticality=EXCLUDED.criticality,
+                               environment=EXCLUDED.environment, exposure=EXCLUDED.exposure,
+                               owner=EXCLUDED.owner, tags=EXCLUDED.tags, version=asset_contexts.version+1,
+                               updated_by=EXCLUDED.updated_by, updated_at=NOW()
+                           RETURNING asset_id
+                       )
+                       INSERT INTO asset_context_events(asset_id,actor_username,changes_json)
+                       SELECT asset_id,%s,%s::jsonb FROM changed""",
+                    (actor, *columns, actor, json.dumps(clean)),
                 )
-                updated.append(asset_id)
         return {"updated_count": len(updated), "asset_ids": [asset_id for asset_id in dict.fromkeys(asset_ids) if asset_id in updated]}
 
     def import_csv(self, text: str, actor: str | None) -> dict[str, Any]:
@@ -171,7 +185,7 @@ class RiskRepository:
                     CASE WHEN vp.exploitation_evidence_source LIKE 'raw_detail_json:%%' THEN COALESCE(vp.detail_updated_at,vp.last_seen)
                     ELSE vp.last_seen END END exploitation_evidence_updated_at
                 ,COALESCE(spread.n,0)::int affected_hosts
-                {source_sql} LEFT JOIN vulnerability_passports vp ON vp.internal_id=c.passport_internal_id
+                {source_sql}
                 WHERE {where} ORDER BY risk_score DESC,c.due_at NULLS LAST,c.case_id LIMIT %s OFFSET %s""",
                 (*params, limit, offset),
             ).fetchall()
@@ -209,13 +223,14 @@ class RiskRepository:
 
     def summary(self) -> dict[str, Any]:
         score = _risk_sql()
+        # OFFSET 0 prevents PostgreSQL from inlining the score into every FILTER.
         with connection.connect() as conn:
             row = conn.execute(
                 f"""SELECT COUNT(*) FILTER (WHERE risk_score >= 80) AS urgent,
                   COUNT(*) FILTER (WHERE risk_score >= 60 AND risk_score < 80) AS high,
                   COUNT(*) FILTER (WHERE risk_score >= 35 AND risk_score < 60) AS medium,
                   COUNT(*) FILTER (WHERE risk_score < 35) AS low
-                  FROM (SELECT {score} risk_score {_QUEUE_SOURCE_SQL} WHERE c.status<>'resolved') scored"""
+                  FROM (SELECT {score} risk_score {_QUEUE_SOURCE_SQL} WHERE c.status<>'resolved' OFFSET 0) scored"""
             ).fetchone()
         counts = {key: int((row or {}).get(key) or 0) for key in ("urgent", "high", "medium", "low")}
         return {**counts, "total": sum(counts.values()), "risk_model_version": MODEL_VERSION}
@@ -237,10 +252,11 @@ class RiskRepository:
                     actor,
                 ),
             ).fetchone()
-            for case_id in case_ids:
+            if case_ids:
                 conn.execute(
-                    "INSERT INTO remediation_campaign_cases(campaign_id,case_id) VALUES(%s,%s) ON CONFLICT DO NOTHING",
-                    (campaign_id, case_id),
+                    """INSERT INTO remediation_campaign_cases(campaign_id,case_id)
+                       SELECT %s, unnest(%s::text[]) ON CONFLICT DO NOTHING""",
+                    (campaign_id, case_ids),
                 )
             conn.execute(
                 "INSERT INTO remediation_campaign_events(campaign_id,actor_username,event_type,changes_json) VALUES(%s,%s,'created',%s)",

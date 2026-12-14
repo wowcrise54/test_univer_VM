@@ -35,37 +35,57 @@ class AttentionRepository:
     def __init__(self, *, stale_days: int = 14) -> None:
         self.stale_days = max(1, int(stale_days))
 
-    def _rows(self, *, permissions: set[str], owner: str | None = None) -> list[dict[str, Any]]:
+    def _rows(
+        self, *, permissions: set[str], owner: str | None, kind: str | None, priority: str | None, prefix: int
+    ) -> tuple[list[dict[str, Any]], int]:
         schema.init_db()
         result: list[dict[str, Any]] = []
+        omitted = 0
         with connection.connect() as conn:
-            if "remediation.read" in permissions:
+            if "remediation.read" in permissions and (not kind or kind == "case"):
                 clauses = ["c.status IN ('open','in_progress')"]
                 params: list[Any] = []
                 if owner:
                     clauses.append("LOWER(COALESCE(c.assignee,''))=LOWER(%s)")
                     params.append(owner)
+                priority_filter = ""
+                if priority:
+                    priority_filter = "WHERE priority=%s"
+                    params.append(priority)
+                # Only this prefix can contribute to the merged page. Keep the
+                # window narrow and fetch titles after limiting the candidates.
                 rows = conn.execute(
-                    f"""SELECT c.case_id,c.title,c.severity,c.assignee,c.due_at,c.updated_at,c.asset_id,
-                               card.display_name,(c.due_at IS NOT NULL AND c.due_at < NOW()) AS overdue
-                        FROM remediation_cases c LEFT JOIN asset_cards card ON card.asset_id=c.asset_id
-                        WHERE {' AND '.join(clauses)}""", params,
+                    f"""WITH ranked AS (
+                            SELECT c.case_id,c.due_at,c.updated_at,
+                                   CASE WHEN lower(c.severity)='critical'
+                                             OR (lower(c.severity)='high' AND c.due_at<NOW()) THEN 'critical'
+                                        WHEN lower(c.severity)='high' OR c.due_at<NOW() THEN 'high'
+                                        ELSE 'medium' END AS priority
+                            FROM remediation_cases c WHERE {' AND '.join(clauses)}
+                        ), candidates AS MATERIALIZED (
+                            SELECT case_id,priority,COUNT(*) OVER () AS total FROM ranked
+                            {priority_filter}
+                            ORDER BY priority COLLATE "C",due_at NULLS LAST,updated_at,case_id COLLATE "C"
+                            LIMIT %s
+                        )
+                        SELECT c.case_id,c.title,c.assignee,c.due_at,c.updated_at,p.priority,p.total,
+                               (c.due_at IS NOT NULL AND c.due_at < NOW()) AS overdue
+                        FROM candidates p JOIN remediation_cases c USING(case_id)""",
+                    [*params, min(max(1, prefix), 2**63 - 1)],
                 ).fetchall()
+                if rows:
+                    omitted = int(rows[0]["total"]) - len(rows)
                 for row in rows:
                     item = dict(row)
-                    severity = str(item.get("severity") or "unknown").lower()
-                    priority = "critical" if severity == "critical" else ("high" if severity == "high" else "medium")
-                    if item.get("overdue"):
-                        priority = "critical" if severity in {"critical", "high"} else "high"
                     result.append({
-                        "id": str(item["case_id"]), "type": "case", "priority": priority,
+                        "id": str(item["case_id"]), "type": "case", "priority": item["priority"],
                         "title": item.get("title") or f"Remediation case {item['case_id']}",
                         "reason": "SLA просрочен" if item.get("overdue") else "Открытый remediation-кейс",
                         "owner": item.get("assignee"), "due_at": _iso(item.get("due_at")),
                         "action": "open_case", "href": f"/remediation?case={item['case_id']}",
                         "updated_at": _iso(item.get("updated_at")),
                     })
-            if "operations.read" in permissions:
+            if "operations.read" in permissions and (not kind or kind == "operation") and (not priority or priority == "high"):
                 clauses = ["cleared_at IS NULL", "status IN ('failed','interrupted','completed_with_errors')"]
                 params = []
                 rows = conn.execute(
@@ -84,7 +104,7 @@ class AttentionRepository:
                         "href": f"/operations?operation={item['operation_id']}",
                         "updated_at": _iso(item.get("updated_at") or item.get("created_at")),
                     })
-            if {"assets.read", "asset_cards.read"}.issubset(permissions):
+            if {"assets.read", "asset_cards.read"}.issubset(permissions) and (not kind or kind == "coverage") and (not priority or priority == "medium"):
                 rows = conn.execute(
                     f"""WITH latest AS (SELECT DISTINCT ON (subject_id) subject_id,status,updated_at
                        FROM operations WHERE kind='asset_card_build' ORDER BY subject_id,created_at DESC)
@@ -110,7 +130,7 @@ class AttentionRepository:
                         "owner": None, "due_at": None, "action": "open_asset",
                         "href": f"/asset-cards/{item.get('asset_id')}", "updated_at": _iso(item.get("updated_at") or item.get("last_seen")),
                     })
-            if "automations.read" in permissions:
+            if "automations.read" in permissions and (not kind or kind == "automation") and (not priority or priority == "high"):
                 rows = conn.execute(
                     "SELECT a.run_id,r.name AS runbook_name,a.status,a.updated_at,a.created_at FROM automation_runs a LEFT JOIN automation_runbooks r ON r.runbook_id=a.runbook_id WHERE a.status IN ('failed','warning','completed_with_warnings')"
                 ).fetchall()
@@ -123,17 +143,20 @@ class AttentionRepository:
                         "href": f"/automations/runs/{item['run_id']}", "updated_at": _iso(item.get("updated_at") or item.get("created_at")),
                     })
         result.sort(key=lambda item: (_PRIORITY.get(item["priority"], 9), item.get("due_at") is None, item.get("due_at") or "", item.get("updated_at") or "", item["id"]))
-        return result
+        return result, omitted
 
     def attention(self, *, permissions: set[str], limit: int, cursor: str | None, owner: str | None = None, kind: str | None = None, priority: str | None = None) -> dict[str, Any]:
         offset = decode_cursor(cursor)
-        rows = self._rows(permissions=permissions, owner=owner)
+        rows, omitted = self._rows(
+            permissions=permissions, owner=owner, kind=kind, priority=priority, prefix=offset + limit
+        )
         if kind:
             rows = [item for item in rows if item["type"] == kind]
         if priority:
             rows = [item for item in rows if item["priority"] == priority]
         page = rows[offset:offset + limit]
-        return {"items": page, "total": len(rows), "next_cursor": encode_cursor(offset + limit) if offset + limit < len(rows) else None}
+        total = len(rows) + omitted
+        return {"items": page, "total": total, "next_cursor": encode_cursor(offset + limit) if offset + limit < total else None}
 
     def search(self, *, query: str, kind: str | None, permissions: set[str], limit: int, cursor: str | None) -> dict[str, Any]:
         schema.init_db()

@@ -257,40 +257,42 @@ def _has_fix_exists_sql(fix_text: str | None = None, *, wazuh: bool = False) -> 
     ), params
 
 
+def _fix_lookup(selector_filter: str, cti_ids: str = "") -> str:
+    # Each passport can be linked to thousands of findings. Deduplicate IDs
+    # before fetching the detail document and evaluating its JSON fields.
+    extra = ""
+    if cti_ids:
+        extra = f"""
+            UNION
+            SELECT 'id:' || internal_id, internal_id
+            FROM vulnerability_passports WHERE {cti_ids}
+        """
+    return f"""
+        WITH candidates AS (
+            SELECT DISTINCT finding.selector, fix_link.passport_internal_id
+            FROM asset_card_vulnerabilities AS finding
+            JOIN asset_card_vulnerability_groups AS vulnerability_group
+                ON vulnerability_group.id = finding.group_id
+            JOIN asset_card_vulnerability_passports AS fix_link
+                ON fix_link.asset_vulnerability_id = finding.id
+            WHERE {_VALID_FINDING_SQL} AND finding.selector IN ({selector_filter})
+            {extra}
+        ), documents AS MATERIALIZED (
+            SELECT candidates.selector, passport.raw_detail_json::jsonb AS raw_detail_json
+            FROM candidates
+            JOIN vulnerability_passports AS passport ON passport.internal_id = candidates.passport_internal_id
+        )
+        SELECT selector, MAX({_passport_fix_sql("documents")}) AS how_to_fix
+        FROM documents GROUP BY selector
+    """
+
+
 def _fix_rollup_cte() -> str:
-    return (
-        ", fix_rollup AS (\n"
-        "    SELECT\n"
-        "        fix_findings.selector,\n"
-        "        MAX(fix_findings.how_to_fix) "
-        "FILTER (WHERE fix_findings.how_to_fix IS NOT NULL) AS how_to_fix\n"
-        "    FROM (\n"
-        "        SELECT\n"
-        f"            {VULNERABILITY_SELECTOR_SQL} AS selector,\n"
-        f"            {_passport_fix_sql('fix_passport')} AS how_to_fix\n"
-        "        FROM asset_card_vulnerabilities AS finding\n"
-        "        JOIN asset_card_vulnerability_groups AS vulnerability_group\n"
-        "            ON vulnerability_group.id = finding.group_id\n"
-        "        JOIN asset_card_vulnerability_passports AS fix_link\n"
-        "            ON fix_link.asset_vulnerability_id = finding.id\n"
-        "        JOIN vulnerability_passports AS fix_passport\n"
-        "            ON fix_passport.internal_id = fix_link.passport_internal_id\n"
-        "        WHERE COALESCE(\n"
-        "            NULLIF(TRIM(finding.vulnerability_id), ''),\n"
-        "            NULLIF(TRIM(finding.cve_name), ''),\n"
-        "            NULLIF(TRIM(finding.name), ''),\n"
-        "            NULLIF(TRIM(finding.vulnerability_instance_id), '')\n"
-        "        ) IS NOT NULL"
-        f"\n        AND {VULNERABILITY_SELECTOR_SQL} IN (SELECT DISTINCT selector FROM filtered_findings)\n"
-        "        UNION ALL\n"
-        "        SELECT 'id:' || finding.internal_id, "
-        f"{_passport_fix_sql('finding')}\n"
-        "        FROM vulnerability_passports AS finding\n"
-        "        WHERE finding.internal_id IN (SELECT DISTINCT passport_id FROM filtered_findings)\n"
-        "    ) AS fix_findings\n"
-        "    GROUP BY fix_findings.selector\n"
-        ")"
+    lookup = _fix_lookup(
+        "SELECT DISTINCT selector FROM filtered_findings",
+        "internal_id IN (SELECT DISTINCT passport_id FROM filtered_findings)",
     )
+    return f", fix_rollup AS ({lookup})"
 
 
 def _fix_text_query(selectors: list[Any]) -> tuple[str, list[Any]]:
@@ -298,53 +300,14 @@ def _fix_text_query(selectors: list[Any]) -> tuple[str, list[Any]]:
     unique_selectors = [value for value in dict.fromkeys(selectors) if value]
     if not unique_selectors:
         return "", []
-    wazuh_passport_ids = [
+    cti_ids = [
         selector.removeprefix("id:")
         for selector in unique_selectors
         if isinstance(selector, str) and selector.startswith(("id:wazuh-cti:", "id:circl:"))
     ]
-    wazuh_lookup = (
-        "            UNION ALL\n"
-        "            SELECT 'id:' || fix_passport.internal_id, "
-        + _passport_fix_sql("fix_passport")
-        + "\n            FROM vulnerability_passports AS fix_passport\n"
-        "            WHERE fix_passport.internal_id = ANY(%s)\n"
-    ) if wazuh_passport_ids else ""
     placeholders = ", ".join(["%s"] * len(unique_selectors))
-    return (
-        """
-        SELECT
-            fix_findings.selector,
-            MAX(fix_findings.how_to_fix)
-                FILTER (WHERE fix_findings.how_to_fix IS NOT NULL) AS how_to_fix
-        FROM (
-            SELECT
-                """
-        + VULNERABILITY_SELECTOR_SQL
-        + """ AS selector,
-                """
-        + _passport_fix_sql("fix_passport")
-        + """ AS how_to_fix
-            FROM asset_card_vulnerabilities AS finding
-            JOIN asset_card_vulnerability_groups AS vulnerability_group
-                ON vulnerability_group.id = finding.group_id
-            JOIN asset_card_vulnerability_passports AS fix_link
-                ON fix_link.asset_vulnerability_id = finding.id
-            JOIN vulnerability_passports AS fix_passport
-                ON fix_passport.internal_id = fix_link.passport_internal_id
-            WHERE COALESCE(
-                NULLIF(TRIM(finding.vulnerability_id), ''),
-                NULLIF(TRIM(finding.cve_name), ''),
-                NULLIF(TRIM(finding.name), ''),
-                NULLIF(TRIM(finding.vulnerability_instance_id), '')
-            ) IS NOT NULL
-              AND """
-        + VULNERABILITY_SELECTOR_SQL
-        + f" IN ({placeholders})\n"
-        + wazuh_lookup
-        + "        ) AS fix_findings\n"
-        "        GROUP BY fix_findings.selector\n"
-    ), unique_selectors + ([wazuh_passport_ids] if wazuh_passport_ids else [])
+    query = _fix_lookup(placeholders, "internal_id = ANY(%s)" if cti_ids else "")
+    return query, unique_selectors + ([cti_ids] if cti_ids else [])
 
 
 def _attach_fix_text(
@@ -361,6 +324,106 @@ def _attach_fix_text(
 HAS_FIX_FILTER_VALUES = {"yes", "no", "any"}
 SUMMARY_FINDINGS_TABLE = "vulnerability_summary_findings"
 
+# Rank narrow rows before collecting component arrays or sorting host metadata.
+# All hosts tied at the cutoff must participate in the final tie breakers.
+_DASHBOARD_TOTALS = """
+    , selectors AS (
+        SELECT selector, MIN(severity_rank) AS severity_rank,
+               COUNT(DISTINCT asset_id) AS hosts, COUNT(*) AS hits
+        FROM filtered_findings GROUP BY selector
+    ), hosts AS (
+        SELECT asset_id, MIN(severity_rank) AS severity_rank, COUNT(*) AS hits
+        FROM filtered_findings GROUP BY asset_id
+    ), cves AS (
+        SELECT upper(trim(cve)) FROM filtered_findings
+        WHERE NULLIF(trim(cve), '') IS NOT NULL GROUP BY 1
+    )
+    SELECT COUNT(*) AS affected_hosts, COALESCE(SUM(hits), 0) AS findings,
+           COUNT(*) FILTER (WHERE severity_rank <= 2) AS high_risk_hosts,
+           (SELECT COUNT(*) FROM cves) AS unique_cves,
+           (SELECT COUNT(selector) FROM selectors) AS unique_vulnerabilities,
+           (SELECT COUNT(*) FROM selectors WHERE severity_rank = 5) AS unrated_vulnerabilities,
+           ARRAY(SELECT selector FROM selectors
+                 ORDER BY hosts DESC, hits DESC, selector ASC LIMIT 8) AS top_selectors,
+           ARRAY(SELECT asset_id FROM hosts
+                 ORDER BY hits DESC FETCH FIRST 8 ROWS WITH TIES) AS top_assets
+    FROM hosts
+"""
+
+# Equivalent to local_cti_analytics_findings for the unfiltered dashboard.
+# Each assessment owns one asset. Deduplicate its package keys locally before
+# adding passport text, so DISTINCT never sorts the entire expanded inventory.
+_DASHBOARD_CTI = """
+    WITH matches AS MATERIALIZED (
+        SELECT a.asset_id, m.*
+        FROM wazuh_asset_assessments a
+        JOIN asset_cards c ON c.asset_id = a.asset_id AND c.last_seen = a.inventory_at
+        CROSS JOIN LATERAL (
+            SELECT DISTINCT item->>'passport_id' AS passport_id, upper(trim(item->>'cve')) AS cve,
+                            item->>'package' AS package, item->>'version' AS version
+            FROM jsonb_array_elements(a.result->'matches') item
+            WHERE NULLIF(trim(item->>'cve'), '') IS NOT NULL
+        ) m
+    ), passports AS MATERIALIZED (
+        SELECT p.internal_id, p.severity, p.score
+        FROM (SELECT DISTINCT passport_id FROM matches) ids
+        JOIN vulnerability_passports p ON p.internal_id = ids.passport_id
+        {passport_filter}
+    )
+    SELECT m.asset_id, 'id:' || m.passport_id AS selector, m.passport_id,
+           m.cve AS cve_name, m.package, m.version, m.severity, m.score
+    FROM (
+        -- Keep the passport join before the anti-join. PostgreSQL estimates
+        -- just one surviving match and otherwise rescans passports per row.
+        SELECT matches.*, p.severity, p.score
+        FROM matches JOIN passports p ON p.internal_id = matches.passport_id
+        OFFSET 0
+    ) m
+    WHERE NOT EXISTS (
+        SELECT 1 FROM asset_card_vulnerabilities existing
+        WHERE existing.asset_id = m.asset_id AND upper(trim(existing.cve_name)) = m.cve
+    )
+"""
+
+_CTI_PAGE_DETAILS = """
+    SELECT m.*, COALESCE(NULLIF(p.name, ''), m.cve_name) AS name,
+           CASE WHEN m.score ~ '^[0-9]+([.][0-9]+)?$' THEN m.score::numeric END AS cvss_score,
+           concat_ws(' ', m.package, m.version) AS object_name,
+           jsonb_build_array(m.asset_id, m.package, m.version)::text AS group_id,
+           NULL::text AS updated_at,
+           CASE WHEN starts_with(m.passport_id, 'circl:') THEN 'circl' ELSE 'wazuh' END AS source_type
+    FROM dashboard_cti m JOIN selected s ON s.selector = m.selector
+    JOIN vulnerability_passports p ON p.internal_id = m.passport_id
+"""
+
+_SUMMARY_TOP_SELECT = """
+SELECT
+    selector,
+    MAX(NULLIF(vulnerability_id, '')) AS vulnerability_id,
+    MAX(NULLIF(cve, '')) AS cve,
+    MAX(NULLIF(name, '')) AS name,
+    CASE MIN(severity_rank)
+        WHEN 1 THEN 'critical' WHEN 2 THEN 'high' WHEN 3 THEN 'medium'
+        WHEN 4 THEN 'low' ELSE 'unknown' END AS severity,
+    MIN(severity_rank) AS severity_rank,
+    MAX(cvss_score) AS cvss_score,
+    COUNT(DISTINCT asset_id) AS affected_hosts,
+    COUNT(*) AS findings,
+    COUNT(DISTINCT group_id) AS affected_objects,
+    ARRAY_AGG(DISTINCT object_name ORDER BY object_name)
+        FILTER (WHERE NULLIF(object_name, '') IS NOT NULL)
+        AS components,
+    ARRAY_AGG(DISTINCT source_type ORDER BY source_type) AS sources,
+    ARRAY_AGG(DISTINCT container_name ORDER BY container_name)
+        FILTER (WHERE NULLIF(container_name, '') IS NOT NULL)
+        AS docker_containers,
+    ARRAY_AGG(DISTINCT image_name ORDER BY image_name)
+        FILTER (WHERE NULLIF(image_name, '') IS NOT NULL)
+        AS docker_images,
+    '[]'::jsonb AS passports,
+    MAX(last_seen) AS last_seen
+"""
+
 
 def _filtered_findings_cte(
     *,
@@ -375,12 +438,15 @@ def _filtered_findings_cte(
     fix_q: str | None = None,
     selector: str | None = None,
     include_details: bool = True,
+    dashboard_page: bool = False,
 ) -> tuple[str, list[Any]]:
     native_filters = [
         "COALESCE(NULLIF(TRIM(finding.vulnerability_id), ''), "
         "NULLIF(TRIM(finding.cve_name), ''), NULLIF(TRIM(finding.name), ''), "
         "NULLIF(TRIM(finding.vulnerability_instance_id), '')) IS NOT NULL"
     ]
+    if dashboard_page:
+        native_filters.append("finding.selector IN (SELECT selector FROM selected)")
     filters: list[str] = []
     params: list[Any] = []
     native_params: list[Any] = []
@@ -449,6 +515,13 @@ def _filtered_findings_cte(
     if selector:
         filters.append(f"({VULNERABILITY_SELECTOR_SQL}) = %s")
         params.append(selector)
+        # CTI selectors are exactly 'id:' || passport.internal_id. Filter the
+        # indexed key too, before expanding unrelated passports in the view.
+        if selector.startswith("id:"):
+            wazuh_filters.append("finding.passport_id = %s")
+            wazuh_params.append(selector[3:])
+        else:
+            wazuh_filters.append("FALSE")
 
     detail_columns = f""",
                 finding.id AS finding_id,
@@ -511,6 +584,9 @@ def _filtered_findings_cte(
         """)
         query_params.extend([*native_params, *params])
     if source in (None, "wazuh", "circl"):
+        cti_source = "local_cti_analytics_findings"
+        if dashboard_page:
+            cti_source = "(" + _CTI_PAGE_DETAILS + ")"
         where = " AND ".join([*wazuh_filters, *filters]) or "TRUE"
         wazuh_details = f""",
                 NULL::bigint, finding.passport_id, finding.passport_id, NULL::text,
@@ -523,7 +599,7 @@ def _filtered_findings_cte(
         """ if include_details else ""
         branches.append(f"""
             SELECT finding.selector {wazuh_details}
-            FROM local_cti_analytics_findings AS finding
+            FROM {cti_source} AS finding
             JOIN asset_cards AS card ON card.asset_id = finding.asset_id
             WHERE {where}
         """)
@@ -536,6 +612,94 @@ def _filtered_findings_cte(
         if include_details else "selector"
     )
     return f"WITH filtered_findings ({columns}) AS ({' UNION ALL '.join(branches)})", query_params
+
+
+def _combined_summary_sql() -> str:
+    """Merge disjoint native and CTI selectors in one statement snapshot.
+
+    A shared selector can also share hosts. Signal that case to the caller
+    instead of adding potentially overlapping counts.
+    """
+    details, _ = _filtered_findings_cte(dashboard_page=True)
+    host_counts = ", ".join(
+        f"COUNT(*) FILTER (WHERE rank = {i}) AS findings_{label}"
+        for i, label in enumerate(VULNERABILITY_SEVERITIES, 1)
+    )
+    merged_counts = ", ".join(
+        f"SUM(findings_{label}) AS findings_{label}" for label in VULNERABILITY_SEVERITIES
+    )
+    severity_rows = " UNION ALL ".join(
+        f"""SELECT '{label}' AS severity, {i} AS severity_rank,
+                   SUM(findings_{label}) AS findings,
+                   COUNT(*) FILTER (WHERE findings_{label} > 0) AS affected_hosts,
+                   (SELECT COUNT(*) FROM selectors WHERE {i} = ANY(severity_ranks)) AS unique_vulnerabilities
+            FROM hosts HAVING SUM(findings_{label}) > 0"""
+        for i, label in enumerate(VULNERABILITY_SEVERITIES, 1)
+    )
+    return f"""
+        WITH dashboard_cti AS MATERIALIZED (
+            {_DASHBOARD_CTI.format(passport_filter="")}
+        ), compact AS MATERIALIZED (
+            SELECT selector, asset_id, cve_name, {_severity_rank("severity")} AS rank,
+                   CASE WHEN score ~ '^[0-9]+([.][0-9]+)?$' THEN score::numeric END AS cvss_score,
+                   CASE WHEN starts_with(passport_id, 'circl:') THEN 'circl' ELSE 'wazuh' END AS source_type
+            FROM dashboard_cti
+        ), cti_selectors AS (
+            SELECT selector, MIN(rank) AS severity_rank, ARRAY[MIN(rank)]::smallint[] AS severity_ranks,
+                   COUNT(DISTINCT asset_id) AS affected_hosts, COUNT(*) AS findings
+            FROM compact GROUP BY selector
+        ), selectors AS (
+            SELECT selector, severity_rank, severity_ranks, affected_hosts, findings FROM vulnerability_rollup
+            UNION ALL SELECT * FROM cti_selectors
+        ), selected AS (
+            SELECT selector FROM selectors ORDER BY affected_hosts DESC, findings DESC, selector LIMIT 8
+        ), host_parts AS (
+            SELECT asset_id, findings, unique_vulnerabilities, high_risk_vulnerabilities,
+                   severity_rank, cvss_score, sources, findings_critical, findings_high,
+                   findings_medium, findings_low, findings_unknown
+            FROM vulnerability_host_rollup
+            UNION ALL
+            SELECT asset_id, COUNT(*), COUNT(DISTINCT selector),
+                   COUNT(DISTINCT selector) FILTER (WHERE rank <= 2), MIN(rank), MAX(cvss_score),
+                   ARRAY_AGG(DISTINCT source_type), {host_counts}
+            FROM compact GROUP BY asset_id
+        ), hosts AS (
+            SELECT asset_id, SUM(findings) AS finding_count, SUM(unique_vulnerabilities) AS unique_vulnerabilities,
+                   SUM(high_risk_vulnerabilities) AS high_risk_vulnerabilities, MIN(severity_rank) AS severity_rank,
+                   MAX(cvss_score) AS cvss_score, {merged_counts}
+            FROM host_parts GROUP BY asset_id
+        ), top_hosts AS (
+            SELECT h.*, c.display_name, c.hostname, c.fqdn, c.ip_address, c.os_name, c.os_version,
+                   c.asset_type, c.last_seen,
+                   CASE h.severity_rank WHEN 1 THEN 'critical' WHEN 2 THEN 'high'
+                       WHEN 3 THEN 'medium' WHEN 4 THEN 'low' ELSE 'unknown' END AS severity,
+                   ARRAY(SELECT DISTINCT src FROM host_parts hp, unnest(hp.sources) src
+                         WHERE hp.asset_id = h.asset_id ORDER BY src) AS sources
+            FROM hosts h JOIN asset_cards c USING (asset_id)
+            ORDER BY finding_count DESC, high_risk_vulnerabilities DESC, unique_vulnerabilities DESC, h.asset_id
+            LIMIT 8
+        ), top_vulns AS (
+            {details}
+            {_SUMMARY_TOP_SELECT}
+            FROM filtered_findings GROUP BY selector
+            ORDER BY affected_hosts DESC, findings DESC, selector
+        ), cves AS (
+            SELECT unnest(cves) FROM vulnerability_rollup
+            UNION SELECT cve_name FROM compact
+        ), severities AS ({severity_rows})
+        SELECT COUNT(*) AS affected_hosts, SUM(finding_count) AS findings,
+               COUNT(*) FILTER (WHERE severity_rank <= 2) AS high_risk_hosts,
+               (SELECT COUNT(*) FROM selectors) AS unique_vulnerabilities,
+               (SELECT COUNT(*) FROM selectors WHERE severity_rank = 5) AS unrated_vulnerabilities,
+               (SELECT COUNT(*) FROM cves) AS unique_cves,
+               (SELECT jsonb_agg(s ORDER BY severity_rank) FROM severities s) AS by_severity,
+               (SELECT jsonb_agg(h ORDER BY finding_count DESC, high_risk_vulnerabilities DESC,
+                        unique_vulnerabilities DESC, asset_id) FROM top_hosts h) AS top_hosts,
+               (SELECT jsonb_agg(v ORDER BY affected_hosts DESC, findings DESC, selector)
+                FROM top_vulns v) AS top_vulnerabilities
+        FROM hosts
+        HAVING NOT EXISTS (SELECT 1 FROM cti_selectors JOIN vulnerability_rollup USING (selector))
+    """
 
 
 def _decode_vulnerability(row: dict[str, Any]) -> dict[str, Any]:
@@ -746,9 +910,18 @@ _VALID_FINDING_SQL = """COALESCE(
 # Shared by the live aggregate and the rollup fast path: both provide ``paged``
 # (one row per selector of the page) and ``filtered_findings`` (selector,
 # finding_id of the findings behind those selectors).
-_PASSPORT_PAGE_CTES = """, mapped_passports AS (
+_PASSPORT_PAGE_CTES = """, page_links AS (
+                SELECT paged.selector,
+                       COALESCE(f.passport_id, link.passport_internal_id) AS passport_id,
+                       MIN(CASE link.match_method WHEN 'vulner_id' THEN 0 ELSE 1 END) AS match_priority
+                FROM paged
+                JOIN filtered_findings AS f ON f.selector = paged.selector
+                LEFT JOIN asset_card_vulnerability_passports AS link
+                    ON link.asset_vulnerability_id = f.finding_id
+                GROUP BY paged.selector, COALESCE(f.passport_id, link.passport_internal_id)
+            ), mapped_passports AS (
                 SELECT
-                    paged.selector,
+                    page_links.selector,
                     passport.internal_id,
                     passport.external_id,
                     passport.name,
@@ -777,29 +950,11 @@ _PASSPORT_PAGE_CTES = """, mapped_passports AS (
                         END, ''),
                         NULLIF(passport.raw_detail_json::jsonb #>> '{localizedDescription,text}', '')
                     ) AS short_description,
-                    BOOL_OR(passport.raw_detail_json IS NOT NULL) AS has_detail,
-                    MIN(
-                        CASE link.match_method WHEN 'vulner_id' THEN 0 ELSE 1 END
-                    ) AS match_priority
-                FROM paged
-                JOIN filtered_findings
-                    ON filtered_findings.selector = paged.selector
-                LEFT JOIN asset_card_vulnerability_passports AS link
-                    ON link.asset_vulnerability_id = filtered_findings.finding_id
+                    passport.raw_detail_json IS NOT NULL AS has_detail,
+                    page_links.match_priority
+                FROM page_links
                 JOIN vulnerability_passports AS passport
-                    ON passport.internal_id = COALESCE(filtered_findings.passport_id, link.passport_internal_id)
-                GROUP BY
-                    paged.selector,
-                    passport.internal_id,
-                    passport.external_id,
-                    passport.name,
-                    passport.severity,
-                    passport.score,
-                    passport.issue_time,
-                    passport.package_id,
-                    passport.package_version,
-                    passport.cves_json,
-                    passport.raw_detail_json
+                    ON passport.internal_id = page_links.passport_id
             ), passport_rollup AS (
                 SELECT
                     selector,
@@ -1026,9 +1181,10 @@ class VulnerabilityAnalyticsRepository:
         fix_q: str | None = None,
     ) -> dict[str, Any]:
         schema.init_db()
-        use_rollup = ROLLUP_ENABLED and not any(
+        dashboard_summary = not any(
             (q, host_q, os, asset_type, asset_id, severity, source, has_fix, fix_q)
         )
+        use_rollup = ROLLUP_ENABLED and dashboard_summary
         cte, params = _filtered_findings_cte(
             q=q,
             host_q=host_q,
@@ -1060,8 +1216,19 @@ class VulnerabilityAnalyticsRepository:
                                 NULLIF(TRIM(finding.name), ''),
                                 NULLIF(TRIM(finding.vulnerability_instance_id), '')
                               ) IS NOT NULL
-                        ) OR card.asset_id IN (
-                            SELECT asset_id FROM local_cti_analytics_findings
+                        ) OR EXISTS (
+                            -- Coverage only needs the first current, non-duplicate CTI match.
+                            SELECT 1 FROM wazuh_asset_assessments assessment
+                            CROSS JOIN LATERAL jsonb_array_elements(assessment.result->'matches') AS match
+                            JOIN vulnerability_passports p ON p.internal_id = match->>'passport_id'
+                            WHERE assessment.asset_id = card.asset_id
+                              AND assessment.inventory_at = card.last_seen
+                              AND NULLIF(trim(match->>'cve'), '') IS NOT NULL
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM asset_card_vulnerabilities existing
+                                  WHERE existing.asset_id = assessment.asset_id
+                                    AND upper(trim(existing.cve_name)) = upper(trim(match->>'cve'))
+                              )
                         )) AS cards_with_findings,
                         (
                             SELECT COUNT(*)
@@ -1076,7 +1243,15 @@ class VulnerabilityAnalyticsRepository:
                 ).fetchone()
                 or {}
             )
-            if use_rollup and not _has_current_wazuh_matches(conn):
+            has_cti = use_rollup and _has_current_wazuh_matches(conn)
+            combined = conn.execute(_combined_summary_sql()).fetchone() if has_cti else None
+            if combined is not None:
+                totals_row = dict(combined)
+                severity_rows = totals_row.pop("by_severity") or []
+                top_vulnerability_rows = totals_row.pop("top_vulnerabilities") or []
+                top_host_rows = totals_row.pop("top_hosts") or []
+                fix_map = self._top_fix_map(conn, top_vulnerability_rows)
+            elif use_rollup and not has_cti:
                 (
                     totals_row,
                     severity_rows,
@@ -1089,13 +1264,16 @@ class VulnerabilityAnalyticsRepository:
                 conn.execute(
                     f"CREATE TEMP TABLE {SUMMARY_FINDINGS_TABLE} ON COMMIT DROP AS "
                     + cte
-                    + " SELECT * FROM filtered_findings",
+                    + """ SELECT selector,vulnerability_id,cve,name,severity,severity_rank,cvss_score,
+                                 group_id,source_type,object_name,container_name,image_name,asset_id,
+                                 display_name,hostname,fqdn,ip_address,os_name,os_version,asset_type,last_seen
+                          FROM filtered_findings""",
                     params,
                 )
                 totals_row = dict(
                     conn.execute(
                         findings_cte
-                        + """
+                        + (_DASHBOARD_TOTALS if dashboard_summary else """
                         , vulnerability_rollup AS (
                             SELECT selector, MIN(severity_rank) AS severity_rank
                             FROM filtered_findings
@@ -1104,14 +1282,14 @@ class VulnerabilityAnalyticsRepository:
                         SELECT
                             COUNT(DISTINCT asset_id) AS affected_hosts,
                             COUNT(*) AS findings,
-                            COUNT(DISTINCT selector) AS unique_vulnerabilities,
+                            (SELECT COUNT(selector) FROM vulnerability_rollup) AS unique_vulnerabilities,
                             COUNT(DISTINCT UPPER(TRIM(cve)))
                                 FILTER (WHERE NULLIF(TRIM(cve), '') IS NOT NULL) AS unique_cves,
                             COUNT(DISTINCT asset_id) FILTER (WHERE severity_rank <= 2) AS high_risk_hosts,
                             (SELECT COUNT(*) FROM vulnerability_rollup WHERE severity_rank = 5)
                                 AS unrated_vulnerabilities
                         FROM filtered_findings
-                        """,
+                        """),
                     ).fetchone()
                     or {}
                 )
@@ -1129,9 +1307,10 @@ class VulnerabilityAnalyticsRepository:
                     ORDER BY severity_rank
                     """,
                 ).fetchall()
+                top_filter = "WHERE selector = ANY(%s)" if dashboard_summary else ""
                 top_vulnerability_rows = conn.execute(
                     findings_cte
-                    + """
+                    + f"""
                     SELECT
                         aggregated.selector,
                         aggregated.vulnerability_id,
@@ -1150,32 +1329,9 @@ class VulnerabilityAnalyticsRepository:
                         aggregated.passports,
                         aggregated.last_seen
                     FROM (
-                        SELECT
-                            selector,
-                            MAX(NULLIF(vulnerability_id, '')) AS vulnerability_id,
-                            MAX(NULLIF(cve, '')) AS cve,
-                            MAX(NULLIF(name, '')) AS name,
-                            CASE MIN(severity_rank)
-                                WHEN 1 THEN 'critical' WHEN 2 THEN 'high' WHEN 3 THEN 'medium'
-                                WHEN 4 THEN 'low' ELSE 'unknown' END AS severity,
-                            MIN(severity_rank) AS severity_rank,
-                            MAX(cvss_score) AS cvss_score,
-                            COUNT(DISTINCT asset_id) AS affected_hosts,
-                            COUNT(*) AS findings,
-                            COUNT(DISTINCT group_id) AS affected_objects,
-                            ARRAY_AGG(DISTINCT object_name ORDER BY object_name)
-                                FILTER (WHERE NULLIF(object_name, '') IS NOT NULL)
-                                AS components,
-                            ARRAY_AGG(DISTINCT source_type ORDER BY source_type) AS sources,
-                            ARRAY_AGG(DISTINCT container_name ORDER BY container_name)
-                                FILTER (WHERE NULLIF(container_name, '') IS NOT NULL)
-                                AS docker_containers,
-                            ARRAY_AGG(DISTINCT image_name ORDER BY image_name)
-                                FILTER (WHERE NULLIF(image_name, '') IS NOT NULL)
-                                AS docker_images,
-                            '[]'::jsonb AS passports,
-                            MAX(last_seen) AS last_seen
+                        {_SUMMARY_TOP_SELECT}
                         FROM filtered_findings
+                        {top_filter}
                         GROUP BY selector
                         ORDER BY affected_hosts DESC, findings DESC, selector ASC
                         LIMIT 8
@@ -1183,11 +1339,13 @@ class VulnerabilityAnalyticsRepository:
                     ORDER BY aggregated.affected_hosts DESC, aggregated.findings DESC,
                         aggregated.selector ASC
                     """,
+                    [totals_row["top_selectors"]] if dashboard_summary else [],
                 ).fetchall()
                 fix_map = self._top_fix_map(conn, top_vulnerability_rows)
+                host_filter = "WHERE asset_id = ANY(%s)" if dashboard_summary else ""
                 top_host_rows = conn.execute(
                     findings_cte
-                    + """
+                    + f"""
                     SELECT
                         asset_id,
                         MAX(display_name) AS display_name,
@@ -1208,11 +1366,13 @@ class VulnerabilityAnalyticsRepository:
                         ARRAY_AGG(DISTINCT source_type ORDER BY source_type) AS sources,
                         MAX(last_seen) AS last_seen
                     FROM filtered_findings
+                    {host_filter}
                     GROUP BY asset_id
                     ORDER BY finding_count DESC, high_risk_vulnerabilities DESC,
                         unique_vulnerabilities DESC, asset_id
                     LIMIT 8
                     """,
+                    [totals_row["top_assets"]] if dashboard_summary else [],
                 ).fetchall()
 
         coverage = {
@@ -1455,7 +1615,13 @@ class VulnerabilityAnalyticsRepository:
             and not any((q, host_q, os, asset_type, asset_id, severity, source, has_fix, fix_q))
             and sort_by in _ROLLUP_SORTS
         )
+        dashboard_page = (
+            expression == "affected_hosts"
+            and not any((q, host_q, os, asset_type, asset_id, source, has_fix, fix_q))
+            and (not severity or severity.strip().lower() == "critical")
+        )
         cte, params = _filtered_findings_cte(
+            dashboard_page=dashboard_page,
             q=q,
             host_q=host_q,
             os=os,
@@ -1466,6 +1632,42 @@ class VulnerabilityAnalyticsRepository:
             has_fix=has_fix,
             fix_q=fix_q,
         )
+        # Both the aggregate and the passport lookup read this CTE. Keep the
+        # materialized rows free of unused host metadata and instance details.
+        cte = f"""WITH filtered_findings AS (
+            {cte}
+            SELECT selector, finding_id, passport_id, vulnerability_id, cve, name, severity_rank,
+                   cvss_score, asset_id, group_id, object_name, source_type, container_name, image_name, last_seen
+            FROM filtered_findings
+        )"""
+        if dashboard_page:
+            critical = "WHERE lower(trim(p.severity)) = 'critical'" if severity else ""
+            native_critical = "AND lower(trim(finding.severity)) = 'critical'" if severity else ""
+            count = ", COUNT(selector) OVER () AS selector_total" if include_total else ""
+            # Rank narrow keys first. Only the selected page needs Docker JSON,
+            # component arrays and passport links. Keep both reads in one snapshot.
+            cte = f"""
+                WITH dashboard_cti AS MATERIALIZED (
+                    {_DASHBOARD_CTI.format(passport_filter=critical)}
+                ), selected AS (
+                    SELECT selector, COUNT(DISTINCT asset_id) AS affected_hosts {count}
+                    FROM (
+                        SELECT finding.selector, finding.asset_id
+                        FROM asset_card_vulnerabilities finding
+                        JOIN asset_card_vulnerability_groups g ON g.id = finding.group_id
+                        JOIN asset_cards c ON c.asset_id = finding.asset_id
+                        WHERE {_VALID_FINDING_SQL} {native_critical}
+                        UNION ALL
+                        SELECT selector, asset_id FROM dashboard_cti
+                    ) keys
+                    GROUP BY selector
+                    ORDER BY affected_hosts {direction} NULLS LAST, selector ASC
+                    LIMIT %s OFFSET %s
+                ), filtered_findings AS (
+                    {cte} SELECT * FROM filtered_findings
+                )
+            """
+            params = [limit, offset, *params]
         if sort_by_fix_columns:
             cte = f"{cte}{_fix_rollup_cte()}"
         aggregate = """
@@ -1503,10 +1705,10 @@ class VulnerabilityAnalyticsRepository:
                 FROM aggregated
                 {fix_join}
             ), paged AS (
-                SELECT fix_joined.*
+                SELECT fix_joined.*{page_count}
                 FROM fix_joined
                 ORDER BY {expression} {direction} NULLS LAST, fix_joined.selector ASC
-                LIMIT %s OFFSET %s
+                {pagination}
             )
         """ + _PASSPORT_PAGE_CTES
         with connection.connect() as conn:
@@ -1521,7 +1723,47 @@ class VulnerabilityAnalyticsRepository:
                     include_total=include_total,
                 )
             else:
-                if include_total:
+                if sort_by_fix_columns:
+                    aggregate_sql = aggregate.replace(
+                        "{fix_select}", ", fix_rollup.how_to_fix"
+                    ).replace(
+                        "{fix_join}",
+                        "LEFT JOIN fix_rollup\n"
+                        "                    ON fix_rollup.selector = aggregated.selector",
+                    )
+                else:
+                    aggregate_sql = aggregate.replace(
+                        "{fix_select}", ""
+                    ).replace("{fix_join}", "")
+                # Count the grouped selectors before LIMIT, sharing the CTI expansion and filters.
+                page_count = ", COUNT(selector) OVER () AS selector_total" if include_total else ""
+                if dashboard_page and include_total:
+                    page_count = ", (SELECT selector_total FROM selected LIMIT 1) AS selector_total"
+                aggregate_sql = aggregate_sql.replace(
+                    "{pagination}", "" if dashboard_page else "LIMIT %s OFFSET %s"
+                )
+                aggregate_sql = aggregate_sql.replace("{page_count}", page_count)
+                rows = conn.execute(
+                    cte
+                    + aggregate_sql.replace("{expression}", expression).replace("{direction}", direction)
+                    + f"""
+                    SELECT page.*
+                    FROM (
+                        SELECT
+                            aggregated.*,
+                            COALESCE(passport_rollup.passports, '[]'::jsonb) AS passports
+                        FROM paged AS aggregated
+                        LEFT JOIN passport_rollup
+                            ON passport_rollup.selector = aggregated.selector
+                    ) AS page
+                    ORDER BY {expression} {direction} NULLS LAST, page.selector ASC
+                    """,
+                    params if dashboard_page else [*params, limit, offset],
+                ).fetchall()
+                if include_total and rows:
+                    total = int(rows[0]["selector_total"])
+                elif include_total and offset:
+                    # Past the last page there is no row carrying the window count.
                     count_cte, count_params = _filtered_findings_cte(
                         q=q,
                         host_q=host_q,
@@ -1540,35 +1782,6 @@ class VulnerabilityAnalyticsRepository:
                         count_params,
                     ).fetchone()
                     total = int((count_row or {}).get("count") or 0)
-                if sort_by_fix_columns:
-                    aggregate_sql = aggregate.replace(
-                        "{fix_select}", ", fix_rollup.how_to_fix"
-                    ).replace(
-                        "{fix_join}",
-                        "LEFT JOIN fix_rollup\n"
-                        "                    ON fix_rollup.selector = aggregated.selector",
-                    )
-                else:
-                    aggregate_sql = aggregate.replace(
-                        "{fix_select}", ""
-                    ).replace("{fix_join}", "")
-                rows = conn.execute(
-                    cte
-                    + aggregate_sql.replace("{expression}", expression).replace("{direction}", direction)
-                    + f"""
-                    SELECT page.*
-                    FROM (
-                        SELECT
-                            aggregated.*,
-                            COALESCE(passport_rollup.passports, '[]'::jsonb) AS passports
-                        FROM paged AS aggregated
-                        LEFT JOIN passport_rollup
-                            ON passport_rollup.selector = aggregated.selector
-                    ) AS page
-                    ORDER BY {expression} {direction} NULLS LAST, page.selector ASC
-                    """,
-                    [*params, limit, offset],
-                ).fetchall()
             decoded_rows = [_decode_vulnerability(dict(row)) for row in rows]
             fix_map: dict[Any, Any] = {}
             if not sort_by_fix_columns:
@@ -1930,10 +2143,14 @@ class VulnerabilityAnalyticsRepository:
                 if fix_sql:
                     fix_rows = conn.execute(fix_sql, fix_params).fetchall()
                     fix_map = {row["selector"]: row.get("how_to_fix") for row in fix_rows}
-            count_row = conn.execute(
-                cte + "SELECT COUNT(DISTINCT asset_id) AS count FROM filtered_findings", params
-            ).fetchone()
-            total = int((count_row or {}).get("count") or 0)
+            # The selection already counts distinct assets for this exact selector.
+            if selector:
+                total = int((selection_row or {}).get("affected_hosts") or 0)
+            else:
+                count_row = conn.execute(
+                    cte + "SELECT COUNT(DISTINCT asset_id) AS count FROM filtered_findings", params
+                ).fetchone()
+                total = int((count_row or {}).get("count") or 0)
             rows = conn.execute(
                 cte
                 + aggregate.replace("{expression}", expression).replace("{direction}", direction)
