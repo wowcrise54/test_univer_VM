@@ -43,17 +43,24 @@ def rotate(user_id: int, previous: UUID, version: UUID, ciphertext: bytes) -> bo
         """, (version, ciphertext, user_id, previous)).rowcount)
 
 
-def pending_owners() -> list[int]:
+def pending_owners(*, cleanup: bool = False) -> list[int]:
     with connect() as conn:
         return [r["user_id"] for r in conn.execute("""
             SELECT user_id FROM mpvm_personal_sessions s WHERE EXISTS (
                 SELECT FROM scan_postprocess_runs WHERE execution_identity=s.binding
+                AND worker_id IS NULL
                 AND status IN ('monitoring','resolving','processing','waiting','cancelling')
             ) OR EXISTS (
                 SELECT FROM vm_workflow_runs WHERE execution_identity=s.binding
                 AND status IN ('queued','running','cancelling')
-            )
-        """).fetchall()]
+            ) OR (%s AND EXISTS (
+                SELECT FROM scan_postprocess_runs r WHERE r.execution_identity=s.binding
+                  AND ((r.options_json::jsonb->>'auto_created_refresh_task'='true'
+                        AND EXISTS (SELECT FROM scan_tasks t WHERE t.mp_task_id=r.mp_task_id))
+                    OR (r.options_json::jsonb #>> '{docker_dynamic_group,cleanup_after}' IS NOT NULL
+                        AND r.options_json::jsonb #>> '{docker_dynamic_group,removed_at}' IS NULL))
+            ))
+        """, (cleanup,)).fetchall()]
 
 
 def pause_scan(run_id: str, worker_id: str) -> None:

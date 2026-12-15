@@ -26,6 +26,8 @@ from ..mpvm.common import as_dict, http_error
 from ..mpvm.scanner_task_rows import remote_scanner_task_templates
 from ..mpvm_client import MpVmApiError
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
+from ..repositories.execution import freeze_selection
+from .execution_mode import external
 
 ports: Provider[ServicesAssetCardRefreshPorts] = unbound
 
@@ -272,6 +274,10 @@ def refresh_asset_card_batch(
         offset += len(page_rows)
         if len(page_rows) < limit or offset >= int(page.get("total") or 0):
             break
+
+    if external() and idempotency_prefix.startswith("bulk-refresh:"):
+        assets = freeze_selection(idempotency_prefix.split(":", 1)[1], [str(row["asset_id"]) for row in rows])
+        rows = [{"asset_id": asset} for asset in assets]
 
     batch_config = config
     if rows:

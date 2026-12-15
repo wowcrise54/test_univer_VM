@@ -23,6 +23,7 @@ def create_scan_postprocess_run(
     started_from: str,
     options: dict[str, Any],
     idempotency_key: str | None = None,
+    launching: bool = False,
 ) -> dict[str, Any]:
     current = codecs.now_utc()
     refresh_asset_id = options.get("refresh_asset_id")
@@ -32,12 +33,13 @@ def create_scan_postprocess_run(
             """
             INSERT INTO scan_postprocess_runs (
                 run_id, mp_task_id, status, stage, options_json, started_from,
-                created_at, updated_at, execution_identity
+                created_at, updated_at, execution_identity, worker_id
             )
-            VALUES (%s, %s, 'monitoring', 'waiting_for_run', %s, %s, %s, %s, %s)
+            VALUES (%s, %s, 'monitoring', 'waiting_for_run', %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (run_id, mp_task_id, json.dumps(options, ensure_ascii=False), started_from, current, current, binding()),
+            (run_id, mp_task_id, json.dumps(options, ensure_ascii=False), started_from, current, current, binding(),
+             "launching" if launching else None),
         ).fetchone()
         assert row is not None
         register_operation(
@@ -87,6 +89,14 @@ def _load_run(key: str, *, latest: bool, include_items: bool) -> dict[str, Any] 
     if include_items:
         result["items"] = [decode_scan_postprocess_item(dict(item)) for item in items]
     return result
+
+
+def release_launch(run_id: str) -> None:
+    with connection.connect() as conn:
+        conn.execute("""
+            UPDATE scan_postprocess_runs SET worker_id=NULL
+            WHERE run_id=%s AND worker_id='launching' AND execution_identity=%s
+        """, (run_id, binding()))
 
 
 def list_resumable_scan_postprocess_runs() -> list[dict[str, Any]]:

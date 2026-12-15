@@ -21,11 +21,14 @@ from ..mpvm.common import http_error
 from ..mpvm.docker_vulnerabilities import docker_scan_group_name, validate_docker_vulnerability_pdql
 from ..mpvm.scanner_task_rows import remote_scanner_task_templates
 from ..mpvm_client import MpVmApiError
+from ..mpvm_identity import binding
+from ..repositories.scan_tasks.postprocess import release_launch
 from ..services.asset_card_build_jobs import register_asset_card_build_job
 from ..services.asset_card_refresh import (
     build_asset_refresh_task_payload,
     run_asset_card_bulk_refresh_operation,
 )
+from ..services.execution_mode import external, forward, invoke
 from ..services.scan_postprocess import SCAN_LOG, scan_log
 from ..services.wazuh_asset_match import load_asset_assessment
 from .routers import asset_cards_router
@@ -79,6 +82,8 @@ def query_asset_card_assets(payload: AssetCardAssetQueryRequest) -> dict[str, An
 
 @asset_cards_router.post("/api/asset-cards/build")
 def build_asset_card_endpoint(payload: AssetCardBuildRequest) -> dict[str, Any]:
+    if forward():
+        return invoke("build", payload)
     deps = ports()
     client, token = deps.require_mpvm()
     asset_id = payload.asset_id.strip()
@@ -151,6 +156,7 @@ def create_asset_card_build_job(
             operation="refresh" if db.asset_card_exists(asset_id) else "create",
             request=request,
             idempotency_key=clean_idempotency_key,
+            execution_identity=binding() if external() else None,
         )
     except psycopg.errors.UniqueViolation as exc:
         raise HTTPException(
@@ -168,16 +174,17 @@ def create_asset_card_build_job(
                 "job": db.get_active_asset_card_build_job(),
             },
         )
-    cancel_event = register_asset_card_build_job(job_id)
-    background_tasks.add_task(
-        deps.run_asset_card_build_job,
-        job_id=job_id,
-        auth=client.auth,
-        token=token,
-        request=request,
-        cancel_event=cancel_event,
-        trace_id=trace_id,
-    )
+    if not external():
+        cancel_event = register_asset_card_build_job(job_id)
+        background_tasks.add_task(
+            deps.run_asset_card_build_job,
+            job_id=job_id,
+            auth=client.auth,
+            token=token,
+            request=request,
+            cancel_event=cancel_event,
+            trace_id=trace_id,
+        )
     log_event(
         "asset-card-build",
         "build.scheduled",
@@ -229,6 +236,7 @@ def create_asset_card_build_jobs_batch(
     try:
         jobs = db.create_asset_card_build_jobs(
             specs,
+            execution_identity=binding() if external() else None,
             batch_operation={
                 "operation_id": batch_id,
                 "source_id": batch_id,
@@ -260,19 +268,20 @@ def create_asset_card_build_jobs_batch(
             },
         )
 
-    cancel_events = {
-        spec["job_id"]: register_asset_card_build_job(spec["job_id"])
-        for spec in specs
-    }
-    background_tasks.add_task(
-        deps.run_asset_card_build_jobs,
-        jobs=specs,
-        auth=client.auth,
-        token=token,
-        requests=[requests_by_job_id[spec["job_id"]] for spec in specs],
-        cancel_events=cancel_events,
-        trace_id=trace_id,
-    )
+    if not external():
+        cancel_events = {
+            spec["job_id"]: register_asset_card_build_job(spec["job_id"])
+            for spec in specs
+        }
+        background_tasks.add_task(
+            deps.run_asset_card_build_jobs,
+            jobs=specs,
+            auth=client.auth,
+            token=token,
+            requests=[requests_by_job_id[spec["job_id"]] for spec in specs],
+            cancel_events=cancel_events,
+            trace_id=trace_id,
+        )
     log_event(
         "asset-card-build",
         "batch.scheduled",
@@ -339,8 +348,11 @@ def refresh_asset_cards_bulk(
     request["template_task_id"] = template["mp_task_id"]
     operation_id = str(uuid.uuid4())
     label = "Все карточки активов" if payload.selection == "all" else "Карточки старше порога свежести"
+    if external():
+        deps.require_mpvm()
     operation = db.register_operation(
         operation_id,
+        execution_identity=binding() if external() else None,
         kind="asset_card_bulk_refresh",
         source_id=operation_id,
         status="queued",
@@ -352,6 +364,8 @@ def refresh_asset_cards_bulk(
         request=request,
         idempotency_key=clean_key,
     )
+    if external():
+        return {"operation_id": operation_id, "operation": operation}
     cancel_event = deps.CONTAINER.operation_runner.cancellations.register("asset-card-bulk-refresh", operation_id)
     future = deps.CONTAINER.operation_runner.submit(
         "asset-card-bulk-refresh",
@@ -376,6 +390,8 @@ def refresh_asset_card_by_scan(
     """Create and start a one-IP scanner task, then refresh the local card through normal post-processing."""
     deps = ports()
     clean_key = idempotency_key if isinstance(idempotency_key, str) else None
+    if forward():
+        return invoke("refresh", payload, asset_id, clean_key)
     replay = db.get_operation_by_idempotency_key(clean_key)
     if replay and replay.get("kind") == "scan_postprocess":
         run = db.get_scan_postprocess_run(replay["source_id"], include_items=True)
@@ -447,6 +463,7 @@ def refresh_asset_card_by_scan(
                 mp_task_id=refresh_task_id,
                 started_from=started_from,
                 options=options,
+                **({"launching": True} if external() else {}),
                 idempotency_key=clean_key,
             )
         return postprocess_holder["run"]
@@ -503,7 +520,10 @@ def refresh_asset_card_by_scan(
     postprocess = ensure_refresh_postprocess_run(str(start_result["started_from"]))
     if created_before_start:
         postprocess = db.get_scan_postprocess_run(postprocess_run_id) or postprocess
-    background_tasks.add_task(deps.schedule_scan_postprocess, postprocess_run_id, client.auth, token)
+    if external():
+        release_launch(postprocess_run_id)
+    else:
+        background_tasks.add_task(deps.schedule_scan_postprocess, postprocess_run_id, client.auth, token)
     scan_log(
         logging.INFO,
         "asset_refresh_scan_started",

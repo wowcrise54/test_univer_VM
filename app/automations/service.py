@@ -17,7 +17,9 @@ from croniter import croniter
 from .. import db
 from ..core.config import Settings
 from ..core.runtime import OperationRunner
+from ..mpvm_identity import current as current_principal
 from ..persistence import codecs
+from ..services.execution_mode import external
 from .repository import AutomationRepository
 
 StepHandler = Callable[[str, dict[str, Any], dict[str, Any], str, int], dict[str, Any]]
@@ -225,10 +227,16 @@ class AutomationService:
             message="Runbook queued.",
             request={"version": version["version"], "dry_run": dry_run},
         )
+        actor = current_principal.get()
+        details: dict[str, Any] = {"trigger": trigger_type}
+        if actor is not None:
+            details["initiated_by"] = actor.user_id
         self.repository.audit(
-            "run.started", runbook_id=runbook_id, run_id=run["run_id"], details={"trigger": trigger_type}
+            "run.started", runbook_id=runbook_id, run_id=run["run_id"], details=details,
         )
-        self.runner.submit("automation-run", self.execute_run, run["run_id"])
+
+        if not external():
+            self.runner.submit("automation-run", self.execute_run, run["run_id"])
         return run
 
     def execute_run(self, run_id: str) -> None:
@@ -349,9 +357,11 @@ class AutomationService:
         except Exception as exc:
             self._finish_run(run_id, "needs_attention", context, error=str(exc)[:2000])
 
-    def resume_runs(self) -> None:
-        for run in self.repository.resumable_runs():
-            if not run:
+    def resume_runs(self, *, dispatch: Callable[[str], None] | None = None,
+                    active: set[str] | None = None) -> None:
+        runs = self.repository.resumable_runs(registered=True) if dispatch else self.repository.resumable_runs()
+        for run in runs:
+            if not run or (active and run["run_id"] in active):
                 continue
             if run.get("cancel_requested"):
                 self._finish_run(run["run_id"], "cancelled", {"steps": {}})
@@ -364,7 +374,10 @@ class AutomationService:
                     error="Application restarted while a remote step outcome was ambiguous.",
                 )
                 continue
-            self.runner.submit("automation-run", self.execute_run, run["run_id"])
+            if dispatch:
+                dispatch(run["run_id"])
+            else:
+                self.runner.submit("automation-run", self.execute_run, run["run_id"])
 
     def _finish_run(self, run_id: str, status: str, context: dict[str, Any], error: str | None = None) -> None:
         self.repository.set_run_status(run_id, status, result=context, error=error)

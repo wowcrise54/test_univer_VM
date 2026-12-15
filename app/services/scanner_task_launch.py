@@ -25,6 +25,8 @@ from ..mpvm_client import (
     extract_ips_from_csv,
 )
 from ..persistence import codecs
+from ..repositories.scan_tasks.postprocess import release_launch
+from ..services.execution_mode import external, forward, invoke
 from ..services.scan_postprocess import SCAN_LOG, scan_log
 
 if TYPE_CHECKING:
@@ -38,6 +40,8 @@ def _start_scanner_task_request(
     task_id: str, options: StartScannerTaskRequest, clean_idempotency_key: str | None,
     *, background_tasks: BackgroundTasks | None = None,
 ) -> dict[str, Any]:
+    if forward():
+        return invoke("start", options, task_id, clean_idempotency_key)
     deps = ports()
     replay = db.get_operation_by_idempotency_key(clean_idempotency_key)
     if replay and replay.get("kind") == "scan_postprocess":
@@ -69,6 +73,7 @@ def _start_scanner_task_request(
                 mp_task_id=task_id,
                 started_from=started_from,
                 options=run_options,
+                **({"launching": True} if external() else {}),
                 idempotency_key=clean_idempotency_key,
             )
         return postprocess_holder["run"]
@@ -118,7 +123,9 @@ def _start_scanner_task_request(
     postprocess = ensure_postprocess_run(str(result["started_from"]))
     if created_before_start:
         postprocess = db.get_scan_postprocess_run(postprocess_run_id) or postprocess
-    if background_tasks is None:
+    if external():
+        release_launch(postprocess_run_id)
+    elif background_tasks is None:
         deps.schedule_scan_postprocess(postprocess_run_id, client.auth, token)
     else:
         background_tasks.add_task(deps.schedule_scan_postprocess, postprocess_run_id, client.auth, token)

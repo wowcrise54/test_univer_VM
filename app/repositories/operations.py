@@ -56,6 +56,7 @@ def register_operation(
     started_at: str | None = None,
     finished_at: str | None = None,
     updated_at: str | None = None,
+    execution_identity: str | None = None,
     _conn: psycopg.Connection[Any] | None = None,
 ) -> dict[str, Any]:
     """Create or refresh the normalized operation registry without replacing richer request data."""
@@ -71,10 +72,12 @@ def register_operation(
                 operation_id, kind, source_id, status, stage, progress_percent,
                 subject_type, subject_id, subject_label, message, error_json,
                 request_json, result_json, trace_id, retry_of, idempotency_key,
-                created_at, started_at, finished_at, updated_at
+                created_at, started_at, finished_at, updated_at, execution_identity
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT(kind, source_id) DO UPDATE SET
+                worker_cancel = operations.worker_cancel OR
+                    (EXCLUDED.kind = 'asset_card_bulk_refresh' AND EXCLUDED.status = 'cancelling'),
                 status = EXCLUDED.status,
                 stage = EXCLUDED.stage,
                 progress_percent = GREATEST(operations.progress_percent, EXCLUDED.progress_percent),
@@ -122,6 +125,7 @@ def register_operation(
                 started_at,
                 finished_at,
                 current,
+                execution_identity,
             ),
         ).fetchone()
         assert row is not None

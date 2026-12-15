@@ -45,6 +45,7 @@ class AppContainer:
                 "automation-scheduler": 1,
                 "passport-sync-scheduler": 1,
                 "asset-card-bulk-refresh": 1,
+                "asset-card": 2,
             }
         )
         self.background = EmbeddedJobs(self.operation_runner)

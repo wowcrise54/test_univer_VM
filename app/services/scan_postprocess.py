@@ -38,6 +38,7 @@ from ..mpvm_identity import current as current_principal
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..persistence import codecs
 from ..repositories.personal_sessions import pause_scan
+from .execution_mode import external, owns
 from .personal_sessions import ReconnectRequired
 from .stale_scan_assets import cleanup_stale_scan_assets
 
@@ -86,14 +87,16 @@ def cancel_scan_postprocess_run(run_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Scan post-processing run not found.")
 
     with SCAN_POSTPROCESS_FUTURES_LOCK:
-        SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event()).set()
+        if not external() or run_id in SCAN_POSTPROCESS_CANCEL_EVENTS:
+            SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event()).set()
 
     # Stop both the remote scan and a currently running local card build. The
     # worker also observes the durable flag, so this remains safe across races
     # and application restarts.
     try:
-        client, token = deps.require_mpvm()
-        client.stop_scanner_task_best_effort(token, str(run["mp_task_id"]))
+        if not external():
+            client, token = deps.require_mpvm()
+            client.stop_scanner_task_best_effort(token, str(run["mp_task_id"]))
     except (HTTPException, MpVmApiError, requests.RequestException):
         scan_log(logging.WARNING, "cancel_remote_stop_deferred", postprocess_run_id=run_id)
     for item in db.list_scan_postprocess_items(run_id):
@@ -106,6 +109,8 @@ def cancel_scan_postprocess_run(run_id: str) -> dict[str, Any]:
 
 
 def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None:
+    if not owns("remote"):
+        return
     with SCAN_POSTPROCESS_FUTURES_LOCK:
         current = SCAN_POSTPROCESS_FUTURES.get(run_id)
         if current and not current.done():
@@ -131,7 +136,9 @@ def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None
     future.add_done_callback(forget)
 
 
-def resume_scan_postprocess_runs(*, strict: bool = False) -> None:
+def resume_scan_postprocess_runs(*, strict: bool = False, cleanup: bool = True) -> None:
+    if not owns("remote"):
+        return
     deps = ports()
     if current_principal.get() is not None:
         client, token = deps.require_mpvm()
@@ -141,13 +148,15 @@ def resume_scan_postprocess_runs(*, strict: bool = False) -> None:
         scan_log(logging.DEBUG, "resume_skipped_no_session")
         return
     try:
-        refresh_cleanup_runs = db.list_pending_asset_refresh_task_cleanups()
-        docker_cleanup_runs = db.list_pending_docker_group_cleanups()
+        refresh_cleanup_runs = db.list_pending_asset_refresh_task_cleanups() if cleanup else []
+        docker_cleanup_runs = db.list_pending_docker_group_cleanups() if cleanup else []
         runs = db.list_resumable_scan_postprocess_runs()
     except psycopg.Error:
         if strict:
             raise
         SCAN_LOG.exception("[scan-postprocess] failed to list resumable runs")
+        return
+    if not (runs or refresh_cleanup_runs or docker_cleanup_runs):
         return
     scan_log(logging.INFO, "refresh_task_cleanup_resume", pending_count=len(refresh_cleanup_runs))
     for cleanup_run in refresh_cleanup_runs:

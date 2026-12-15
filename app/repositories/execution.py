@@ -1,0 +1,80 @@
+"""PostgreSQL ownership and durable work discovery for MP VM executors."""
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from ..persistence.codecs import now_utc
+from ..persistence.connection import DATABASE_URL, connect
+
+
+def leader(role: str) -> psycopg.Connection[Any]:
+    # Never return a session lock to the shared connection pool.
+    conn = psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=5)
+    try:
+        row = conn.execute("SELECT pg_try_advisory_lock(134783315, %s::int)",
+                           ({"remote": 1, "automation": 2}[role],)).fetchone()
+        if not row or not row[0]:
+            raise RuntimeError("Execution role already active")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def recover_cards() -> None:
+    stamp = now_utc()
+    with connect() as conn:
+        conn.execute("""
+            UPDATE asset_card_build_jobs j SET status='interrupted', stage='interrupted',
+                finished_at=%s, updated_at=%s
+            WHERE status IN ('queued','running','cancelling') AND NOT EXISTS (
+                SELECT FROM operations o WHERE o.operation_id=j.job_id AND o.execution_identity IS NOT NULL
+            )
+        """, (stamp, stamp))
+        conn.execute("""
+            UPDATE asset_card_build_jobs j SET status='queued', stage='queued', updated_at=%s
+            WHERE status='running' AND EXISTS (
+                SELECT FROM operations o WHERE o.operation_id=j.job_id AND o.execution_identity IS NOT NULL
+            )
+        """, (stamp,))
+
+
+def freeze_selection(operation_id: str, assets: list[str]) -> list[str]:
+    """The target index is part of each child's idempotency key."""
+    with connect() as conn:
+        row = conn.execute("""
+            UPDATE operations SET worker_assets=COALESCE(worker_assets, %s)
+            WHERE operation_id=%s AND kind='asset_card_bulk_refresh' AND execution_identity IS NOT NULL
+            RETURNING worker_assets
+        """, (Jsonb(assets), operation_id)).fetchone()
+        if not row:
+            raise RuntimeError("Missing bulk refresh operation")
+        return row["worker_assets"]
+
+
+def pending_cards() -> list[dict[str, Any]]:
+    with connect() as conn:
+        return conn.execute("""
+            SELECT o.operation_id, o.kind, o.execution_identity, s.user_id, o.worker_cancel,
+                   j.cancel_requested
+            FROM operations o
+            LEFT JOIN asset_card_build_jobs j ON j.job_id=o.operation_id
+            LEFT JOIN mpvm_personal_sessions s ON s.binding=o.execution_identity
+            WHERE o.execution_identity IS NOT NULL AND (
+                (o.kind='asset_card_build' AND j.status IN ('queued','running','cancelling')) OR
+                (o.kind='asset_card_bulk_refresh' AND o.status IN ('queued','running','cancelling'))
+            ) ORDER BY o.created_at
+        """).fetchall()
+
+
+def cancellations() -> list[dict[str, Any]]:
+    with connect() as conn:
+        return conn.execute("""
+            SELECT run_id AS id, 'scan' AS kind FROM scan_postprocess_runs
+                WHERE cancel_requested AND status='cancelling'
+            UNION ALL SELECT job_id, 'asset-card' FROM asset_card_build_jobs
+                WHERE cancel_requested AND status='cancelling'
+            UNION ALL SELECT workflow_id::text, 'vm-workflow' FROM vm_workflow_runs
+                WHERE cancel_requested AND status IN ('queued','running','cancelling')
+        """).fetchall()

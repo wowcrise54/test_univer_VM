@@ -10,6 +10,7 @@ from .. import db
 from ..core.ports import ApiScannerTasksPorts, Provider, unbound
 from ..mpvm.common import http_error
 from ..mpvm_client import MpVmApiError
+from ..services.execution_mode import forward, invoke
 from ..services.scanner_task_launch import (
     _start_scanner_task_request,
     delete_scanner_task_idempotent,
@@ -159,6 +160,8 @@ def retry_false_precheck(
     task_id: str,
     payload: StartScannerTaskRequest | None = None,
 ) -> dict[str, Any]:
+    if forward():
+        return invoke("retry", payload or StartScannerTaskRequest(), task_id)
     client, token = ports().require_mpvm()
     try:
         return run_false_targets_precheck(

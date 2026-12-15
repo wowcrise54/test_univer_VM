@@ -160,8 +160,8 @@ def invalidate(rejected: str) -> None:
             store.remove(principal.user_id, payload["version"])
 
 
-def resume_personal(resume: Callable[[], None]) -> None:
-    for user_id in store.pending_owners():
+def resume_personal(resume: Callable[[], None], *, cleanup: bool = False) -> None:
+    for user_id in store.pending_owners(cleanup=cleanup):
         principal = Principal(user_id)
         handle = current.set(principal)
         try:

@@ -356,6 +356,10 @@ class VmWorkflowService:
             self._schedule(workflow["workflow_id"], monitor_only=bool(self._operation_ids(workflow)))
 
     def _schedule(self, workflow_id: str, monitor_only: bool = False) -> None:
+        from .execution_mode import owns
+
+        if not owns("remote"):
+            return
         with self._lock:
             if workflow_id in self._scheduled:
                 return
@@ -589,8 +593,11 @@ class VmWorkflowService:
     def _operation_ids(workflow: dict[str, Any]) -> builtins.list[str]:
         result = workflow.get("result") or {}
         values = result.get("operation_ids") or []
-        if workflow.get("operation_id") and workflow["operation_id"] not in values:
-            values = [workflow["operation_id"], *values]
+        operation = workflow.get("operation_id")
+        if not operation and not workflow.get("retry_of"):
+            operation = (workflow.get("request") or {}).get("existing_operation")
+        if operation and operation not in values:
+            values = [operation, *values]
         return [str(value) for value in dict.fromkeys(values) if value]
 
     @staticmethod

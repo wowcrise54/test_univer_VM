@@ -72,6 +72,7 @@ def create_asset_card_build_job(
     asset_id: str,
     operation: str,
     request: dict[str, Any],
+    execution_identity: str | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any] | None:
     jobs = create_asset_card_build_jobs(
@@ -84,7 +85,7 @@ def create_asset_card_build_job(
                 "request": request,
                 "idempotency_key": idempotency_key,
             }
-        ]
+        ], execution_identity=execution_identity,
     )
     return jobs[0] if jobs else None
 
@@ -92,6 +93,7 @@ def create_asset_card_build_job(
 def create_asset_card_build_jobs(
     jobs: list[dict[str, Any]],
     *,
+    execution_identity: str | None = None,
     batch_operation: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Atomically admit and register one or two independent asset-card jobs."""
@@ -182,6 +184,7 @@ def create_asset_card_build_jobs(
                     subject_id=item["asset_id"],
                     subject_label=item["asset_id"],
                     request=item["request"],
+                    execution_identity=execution_identity,
                     trace_id=item["trace_id"],
                     idempotency_key=item["idempotency_key"],
                     created_at=current,

@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..repositories.jobs import submit_singleton
+from .execution_mode import external
 from .personal_sessions import resume_personal
 
 
@@ -13,7 +14,7 @@ def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
     Each completed stage is checkpointed by DatabaseRecovery. Keeping scheduler
     activation last prevents it from observing partially initialized state.
     """
-    return [
+    steps: list[tuple[str, Callable[[], Any]]] = [
         ("migrations", lambda: runtime.db.init_db()),
         ("rbac", lambda: runtime.app_auth.ensure_rbac_catalog()),
         ("bootstrap", lambda: runtime.app_auth.ensure_bootstrap_admin(
@@ -44,3 +45,8 @@ def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
         ("background", lambda: runtime.CONTAINER.background.start()),
         ("passport_sync_scheduler", lambda: runtime.PASSPORT_SYNC_SCHEDULER.start()),
     ]
+    if external():
+        delegated = {"card_jobs", "postprocess_leases", "postprocess_resume", "workflow_resume",
+                     "personal_resume", "automation_resume", "scheduler"}
+        return [step for step in steps if step[0] not in delegated]
+    return steps
