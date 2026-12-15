@@ -151,6 +151,7 @@ class AuthConfig:
 class MpVmClient:
     def __init__(self, auth: AuthConfig) -> None:
         self.auth = auth
+        self.refresh_token: str | None = None
         self.session = build_session(verify_tls=auth.verify_tls)
 
     @staticmethod
@@ -158,7 +159,10 @@ class MpVmClient:
         return build_retry_adapter()
 
     def ensure_access_token(self) -> str:
-        return resolve_access_token(self.auth, self.session, self._json_response, MpVmApiError)
+        def remember(data: dict[str, Any]) -> None:
+            self.refresh_token = data.get("refresh_token")
+
+        return resolve_access_token(self.auth, self.session, self._json_response, MpVmApiError, on_grant=remember)
 
     def create_pdql_token(
         self,

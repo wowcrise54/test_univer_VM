@@ -8,6 +8,8 @@ from fastapi import BackgroundTasks
 from ..core.ports import ApiSessionPorts, Provider, unbound
 from ..mpvm.common import http_error, simplify_named_items
 from ..mpvm_client import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
+from ..mpvm_identity import current
+from ..services import personal_sessions
 from .routers import session_router
 from .schemas import ConnectionRequest
 
@@ -37,14 +39,21 @@ def connect_session(payload: ConnectionRequest, background_tasks: BackgroundTask
     except (MpVmApiError, requests.RequestException) as exc:
         raise http_error(exc) from exc
 
-    deps.SESSION.client = client
-    deps.SESSION.access_token = access_token
-    deps.SESSION.api_url = api_url
-    deps.SESSION.token_url = token_url
-    deps.SESSION.username = payload.username
-    deps.SESSION.verify_tls = payload.verify_tls
-    deps.state.MPVM_ENV_CONNECT_RETRY_AFTER = 0.0
-    deps.state.MPVM_ENV_CONNECT_ERROR = None
+    principal = current.get()
+    if principal is not None:
+        try:
+            personal_sessions.save(principal, auth, access_token, client.refresh_token)
+        finally:
+            client.session.close()
+    else:
+        deps.SESSION.client = client
+        deps.SESSION.access_token = access_token
+        deps.SESSION.api_url = api_url
+        deps.SESSION.token_url = token_url
+        deps.SESSION.username = payload.username
+        deps.SESSION.verify_tls = payload.verify_tls
+        deps.state.MPVM_ENV_CONNECT_RETRY_AFTER = 0.0
+        deps.state.MPVM_ENV_CONNECT_ERROR = None
     # Returning the authenticated session must not wait for stale scan recovery.
     # Recovery is queued after the HTTP response and uses its own bounded executor.
     background_tasks.add_task(deps.resume_connected_workflows)
@@ -59,6 +68,10 @@ def connect_session(payload: ConnectionRequest, background_tasks: BackgroundTask
 
 @session_router.post("/api/session/disconnect")
 def disconnect_session() -> dict[str, Any]:
+    principal = current.get()
+    if principal is not None:
+        personal_sessions.disconnect(principal)
+        return {"connected": False}
     deps = ports()
     deps.SESSION.client = None
     deps.SESSION.access_token = None
@@ -71,6 +84,17 @@ def disconnect_session() -> dict[str, Any]:
 
 @session_router.get("/api/session")
 def session_info() -> dict[str, Any]:
+    principal = current.get()
+    if principal is not None:
+        auth = personal_sessions.read(principal)
+        return {
+            "connected": auth is not None,
+            "api_url": auth.api_url if auth else None,
+            "token_url": auth.token_url if auth else None,
+            "username": auth.username if auth else None,
+            "verify_tls": auth.verify_tls if auth else True,
+            "env_connect_error": None,
+        }
     deps = ports()
     connected = deps.mpvm_session_connected()
     return {

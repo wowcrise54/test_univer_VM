@@ -34,8 +34,11 @@ from ..mpvm_client import (
     is_host_discovery_profile,
     status_strings,
 )
+from ..mpvm_identity import current as current_principal
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..persistence import codecs
+from ..repositories.personal_sessions import pause_scan
+from .personal_sessions import ReconnectRequired
 from .stale_scan_assets import cleanup_stale_scan_assets
 
 ports: Provider[ServicesScanPostprocessPorts] = unbound
@@ -130,7 +133,11 @@ def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None
 
 def resume_scan_postprocess_runs(*, strict: bool = False) -> None:
     deps = ports()
-    if not deps.SESSION.client or not deps.SESSION.access_token:
+    if current_principal.get() is not None:
+        client, token = deps.require_mpvm()
+    else:
+        client, token = deps.SESSION.client, deps.SESSION.access_token
+    if not client or not token:
         scan_log(logging.DEBUG, "resume_skipped_no_session")
         return
     try:
@@ -145,8 +152,8 @@ def resume_scan_postprocess_runs(*, strict: bool = False) -> None:
     scan_log(logging.INFO, "refresh_task_cleanup_resume", pending_count=len(refresh_cleanup_runs))
     for cleanup_run in refresh_cleanup_runs:
         cleanup_auto_created_refresh_task(
-            client=deps.SESSION.client,
-            token=deps.SESSION.access_token,
+            client=client,
+            token=token,
             run_id=str(cleanup_run["run_id"]),
             task_id=str(cleanup_run["mp_task_id"]),
         )
@@ -154,13 +161,13 @@ def resume_scan_postprocess_runs(*, strict: bool = False) -> None:
     for cleanup_run in docker_cleanup_runs:
         deps.schedule_scan_docker_group_cleanup(
             run_id=str(cleanup_run["run_id"]),
-            auth=deps.SESSION.client.auth,
-            token=deps.SESSION.access_token,
+            auth=client.auth,
+            token=token,
             options=cleanup_run.get("options"),
         )
     scan_log(logging.INFO, "resume_scan", resumable_count=len(runs))
     for run in runs:
-        deps.schedule_scan_postprocess(str(run["run_id"]), deps.SESSION.client.auth, deps.SESSION.access_token)
+        deps.schedule_scan_postprocess(str(run["run_id"]), client.auth, token)
 
 
 def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
@@ -180,6 +187,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
     poll_seconds = max(1.0, float(options.get("task_poll_seconds") or 15))
     require_clean_jobs = bool(options.get("require_clean_jobs"))
     scan_finished_at: str | None = None
+    paused = False
     scan_log(
         logging.INFO,
         "run_started",
@@ -324,6 +332,10 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
             message=f"Scan post-processing cancelled.{cleanup_text}",
         )
         scan_log(logging.INFO, "run_cancelled", postprocess_run_id=run_id, task_id=task_id)
+    except ReconnectRequired:
+        paused = True
+        pause_scan(run_id, worker_id)
+        return
     except Exception as exc:
         error = str(exc)[:4000]
         SCAN_LOG.exception(
@@ -365,7 +377,8 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
             error=error,
         )
     finally:
-        cleanup_finished_task_prechecks(client=client, token=token, task_id=task_id)
+        if not paused:
+            cleanup_finished_task_prechecks(client=client, token=token, task_id=task_id)
         client.session.close()
         with SCAN_POSTPROCESS_FUTURES_LOCK:
             SCAN_POSTPROCESS_CANCEL_EVENTS.pop(run_id, None)

@@ -5,6 +5,8 @@ from contextvars import ContextVar, copy_context
 from functools import wraps
 from typing import Any, TypeVar
 
+from .mpvm_identity import current
+
 T = TypeVar("T")
 lane: ContextVar[str] = ContextVar("mpvm_lane", default="interactive")
 
@@ -18,9 +20,13 @@ def run_in_lane[TResult](queue: str, function: Callable[..., TResult], /, *args:
     elif category == "interactive":
         category = "manual"
     token = lane.set(category)
+    service = queue.startswith(("automation-", "passport-sync", "runtime-"))
+    identity = current.set(None) if service else None
     try:
         return function(*args, **kwargs)
     finally:
+        if identity is not None:
+            current.reset(identity)
         lane.reset(token)
 
 

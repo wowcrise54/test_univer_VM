@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .ldap import LdapError, resolve_ldap_identity
 from .persistence import codecs, connection
-from .repositories import access_catalog
+from .repositories import access_catalog, personal_sessions
 
 COOKIE_NAME = "mpvm_app_session"
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
@@ -29,7 +29,7 @@ SYSTEM_ROLE_KEYS = {"admin", "operator", "viewer", "engineer_windows", "engineer
 PERMISSIONS: dict[str, tuple[str, str]] = {
     "system.read": ("Система", "Просмотр состояния и общих настроек"),
     "connection.read": ("Подключение", "Просмотр состояния подключения MP VM"),
-    "connection.manage": ("Подключение", "Изменение глобального подключения MP VM"),
+    "connection.manage": ("Подключение", "Управление личным подключением MP VM"),
     "tasks.read": ("Задачи", "Просмотр задач сканирования"),
     "tasks.manage": ("Задачи", "Создание, изменение и удаление задач"),
     "tasks.execute": ("Задачи", "Проверка, запуск и остановка задач"),
@@ -433,6 +433,7 @@ def update_user(user_id: int, payload: UserUpdateRequest, *, actor_id: int) -> d
         # Role changes keep sessions: permissions are re-read from the database on
         # every request, so a removed role stops granting access immediately.
         if changes.get("is_active") is False or "password_hash" in changes:
+            personal_sessions.revoke_in_transaction(conn, user_id)
             conn.execute("UPDATE app_auth_sessions SET revoked_at=%s WHERE user_id=%s AND revoked_at IS NULL",(codecs.now_utc(),user_id))
         assert row is not None
         return public_user(dict(row),roles=_roles_for_user(conn,user_id),permissions=_permissions_for_user(conn,user_id))

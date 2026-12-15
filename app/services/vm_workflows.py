@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..repositories.vm_workflows import ACTIVE, TERMINAL, VmWorkflowRepository
+from .personal_sessions import ReconnectRequired
 from .snapshot_cache import SnapshotCache
 
 if TYPE_CHECKING:
@@ -386,6 +387,8 @@ class VmWorkflowService:
                     self._complete_without_operations(workflow_id, no_operation_workflow, start_errors)
                     return
             self._monitor(workflow_id, operation_ids, token)
+        except ReconnectRequired:
+            self.repository.update_run(workflow_id, stage="awaiting_auth")
         except Exception as exc:
             current = self.repository.get(workflow_id)
             if current and current["status"] not in TERMINAL:

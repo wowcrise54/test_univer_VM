@@ -57,10 +57,31 @@ def build_retry_adapter() -> HTTPAdapter:
 
 class LimitedSession(DiagnosticSession):
     def _send_request(self, method: str, url: str, **kwargs: Any) -> Response:
+        from ..services.personal_sessions import ReconnectRequired, invalidate, refresh
+
+        if kwargs.get("headers"):
+            kwargs["headers"] = dict(kwargs["headers"])
+        response, token = self._attempt(method, url, **kwargs)
+        if response.status_code == 401 and token:
+            response.close()
+            refreshed = refresh(token)
+            if method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                raise ReconnectRequired()
+            kwargs["headers"]["Authorization"] = f"Bearer {refreshed}"
+            response, _ = self._attempt(method, url, **kwargs)
+            if response.status_code == 401:
+                response.close()
+                invalidate(refreshed)
+                raise ReconnectRequired()
+        return response
+
+    def _attempt(self, method: str, url: str, **kwargs: Any) -> tuple[Response, str | None]:
         from ..services.mpvm_capacity import permit
+        from ..services.personal_sessions import check_request
 
         with ExitStack() as stack:
             results = stack.enter_context(permit(url))
+            token = check_request(url, kwargs.get("headers"))
             response = super()._send_request(method, url, **kwargs)
             results.append(response)
             if kwargs.get("stream"):
@@ -74,7 +95,7 @@ class LimitedSession(DiagnosticSession):
                         held.close()
 
                 response.close = release_stream  # type: ignore[method-assign]
-            return response
+            return response, token
 
 
 def build_session(*, verify_tls: bool) -> DiagnosticSession:

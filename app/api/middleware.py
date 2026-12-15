@@ -23,6 +23,7 @@ from ..diagnostics import (
     parse_http_body,
     redact,
 )
+from ..mpvm_identity import Principal, current
 
 ports: Provider[ApiMiddlewarePorts] = unbound
 
@@ -74,7 +75,11 @@ async def application_auth_middleware(request: Request, call_next):
             target_id=path,
         )
         return auth_error(403, "PERMISSION_DENIED", f"Недостаточно прав: {permission}.")
-    response = await call_next(request)
+    context = current.set(Principal(int(user["id"])))
+    try:
+        response = await call_next(request)
+    finally:
+        current.reset(context)
     if permission in deps.AUDITED_PERMISSIONS and response.status_code < 400:
         await run_in_threadpool(
             app_auth.audit_event,

@@ -16,6 +16,7 @@ services:
         required: false
     environment:
       MPVM_EXTERNAL_WORKERS: "1"
+      MPVM_SESSION_KEY_FILE: /run/mpvm-keys/session.key
       MPVM_GLOBAL_REQUEST_LIMIT: "${MPVM_GLOBAL_REQUEST_LIMIT:-20}"
       MPVM_ADMISSION_TIMEOUT_SECONDS: "${MPVM_ADMISSION_TIMEOUT_SECONDS:-60}"
       MPVM_SLOW_REQUEST_SECONDS: "${MPVM_SLOW_REQUEST_SECONDS:-15}"
@@ -40,6 +41,7 @@ services:
       postgres:
         condition: service_healthy
     volumes:
+      - mpvm_session_keys:/run/mpvm-keys
       - ./exports:/app/exports
       - ./output:/app/output
     restart: unless-stopped
@@ -111,4 +113,5 @@ services:
     restart: unless-stopped
 
 volumes:
+  mpvm_session_keys:
   mpvm_postgres:

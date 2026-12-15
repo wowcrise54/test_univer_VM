@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..repositories.jobs import submit_singleton
+from .personal_sessions import resume_personal
 
 
 def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
@@ -37,6 +38,7 @@ def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
         ("backfill", lambda: runtime.start_asset_search_backfill(strict=True)),
         ("postprocess_resume", lambda: runtime.resume_scan_postprocess_runs(strict=True)),
         ("workflow_resume", lambda: runtime.CONTAINER.services.vm_workflows.resume()),
+        ("personal_resume", lambda: resume_personal(runtime.resume_connected_workflows)),
         ("automation_resume", lambda: runtime.get_automation_service().resume_runs()),
         ("scheduler", lambda: runtime.get_automation_service().start_scheduler()),
         ("background", lambda: runtime.CONTAINER.background.start()),

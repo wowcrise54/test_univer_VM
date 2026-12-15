@@ -60,7 +60,7 @@ def metadata_counts(conn: Connection, passport_ids: list[str], sources: tuple[st
     """Count bulletins already linked to the supplied passports, including legacy summaries."""
     if not passport_ids:
         return {"bulletins": 0, "with_affected": 0}
-    return conn.execute("""
+    counts = conn.execute("""
         SELECT count(*) AS bulletins,
                count(*) FILTER (WHERE jsonb_typeof(detail->'affected') = 'array'
                                 AND detail->'affected' <> '[]'::jsonb) AS with_affected
@@ -70,6 +70,8 @@ def metadata_counts(conn: Connection, passport_ids: list[str], sources: tuple[st
             WHERE passport_internal_id = ANY(%s)
         )
     """, (list(sources), passport_ids)).fetchone()
+    assert counts is not None
+    return counts
 
 
 def for_passport(conn: Connection, passport_id: str) -> list[dict[str, Any]]:

@@ -13,6 +13,8 @@ from ..mpvm_client import (
     TRENDING_VULNERABILITY_PDQL,
     VULNER_PASSPORT_PDQL,
 )
+from ..mpvm_identity import current
+from ..services import personal_sessions
 from ..services.job_runtime import worker_status
 from ..services.mpvm_session import mpvm_session_connected
 from .routers import system_router
@@ -51,7 +53,9 @@ def system_status() -> dict[str, Any]:
     database_error = None if readiness["ready"] else readiness.get("reason")
     deps.state.DATABASE_STARTUP_ERROR = database_error
     circuit = db.database_circuit_status()
-    connected = mpvm_session_connected()
+    principal = current.get()
+    personal = personal_sessions.read(principal) if principal is not None and readiness["ready"] else None
+    connected = personal is not None if principal is not None else mpvm_session_connected()
     mpvm_state = "ok" if connected else "degraded"
     workers = worker_status(readiness["ready"])
     components = {
@@ -67,7 +71,7 @@ def system_status() -> dict[str, Any]:
             "state": mpvm_state,
             "message": "Сессия MP VM активна." if connected else "Нет активной сессии MP VM.",
             "retryable": not connected,
-            "api_url": deps.SESSION.api_url,
+            "api_url": personal.api_url if personal else (None if principal else deps.SESSION.api_url),
         },
         "background_workers": {
             **workers,

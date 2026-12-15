@@ -42,6 +42,7 @@ from ..mpvm.common import (
 )
 from ..mpvm.docker_vulnerabilities import build_docker_vulnerability_source
 from ..mpvm_client import DOCKER_VULNERABILITY_PDQL, AuthConfig, MpVmApiError, MpVmClient
+from ..mpvm_identity import binding
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 
 # Process-wide resources owned by the application container. They are bound by
@@ -380,7 +381,7 @@ def build_asset_card(
         now = time.monotonic()
         with ASSET_METADATA_CACHE_LOCK:
             for asset_type in ordered_types:
-                cache_key = (api_url, asset_type)
+                cache_key = (f"{binding()}:{api_url}", asset_type)
                 cached = ASSET_METADATA_CACHE.get(cache_key)
                 if ASSET_METADATA_TTL_SECONDS and cached and now - cached[0] <= ASSET_METADATA_TTL_SECONDS:
                     metadata_cache[asset_type] = cached[1]

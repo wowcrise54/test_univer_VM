@@ -8,6 +8,8 @@ from fastapi import HTTPException
 
 from ..core.ports import Provider, ServicesMpvmSessionPorts, unbound
 from ..mpvm_client import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
+from ..mpvm_identity import current
+from . import personal_sessions
 
 if TYPE_CHECKING:
     from ..mpvm_client import MpVmClient
@@ -108,6 +110,9 @@ def env_connect_error_message(exc: Exception) -> str:
 
 
 def mpvm_session_connected() -> bool:
+    principal = current.get()
+    if principal is not None:
+        return personal_sessions.read(principal) is not None
     deps = ports()
     if not deps.SESSION.client or not deps.SESSION.access_token:
         deps.configure_session_from_env()
@@ -116,6 +121,12 @@ def mpvm_session_connected() -> bool:
 
 def require_mpvm() -> tuple[MpVmClient, str]:
     deps = ports()
+    principal = current.get()
+    if principal is not None:
+        auth = personal_sessions.read(principal)
+        if auth is None or not auth.access_token:
+            raise personal_sessions.ReconnectRequired()
+        return deps.MpVmClient(auth), auth.access_token
     deps.mpvm_session_connected()
     if not deps.SESSION.client or not deps.SESSION.access_token:
         raise HTTPException(status_code=409, detail="MP VM connection is not configured. Connect first.")

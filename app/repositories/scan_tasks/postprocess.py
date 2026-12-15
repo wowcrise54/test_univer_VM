@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ...mpvm_identity import binding
 from ...persistence import codecs, connection
 from ...persistence.codecs import json_loads, text_parameter
 from ..operations import register_operation
@@ -31,12 +32,12 @@ def create_scan_postprocess_run(
             """
             INSERT INTO scan_postprocess_runs (
                 run_id, mp_task_id, status, stage, options_json, started_from,
-                created_at, updated_at
+                created_at, updated_at, execution_identity
             )
-            VALUES (%s, %s, 'monitoring', 'waiting_for_run', %s, %s, %s, %s)
+            VALUES (%s, %s, 'monitoring', 'waiting_for_run', %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (run_id, mp_task_id, json.dumps(options, ensure_ascii=False), started_from, current, current),
+            (run_id, mp_task_id, json.dumps(options, ensure_ascii=False), started_from, current, current, binding()),
         ).fetchone()
         assert row is not None
         register_operation(
@@ -95,8 +96,9 @@ def list_resumable_scan_postprocess_runs() -> list[dict[str, Any]]:
             SELECT * FROM scan_postprocess_runs
             WHERE status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
               AND worker_id IS NULL
+              AND execution_identity=%s
             ORDER BY created_at
-            """
+            """, (binding(),)
         ).fetchall()
     return [decode_scan_postprocess_run(dict(row)) for row in rows]
 
@@ -109,11 +111,12 @@ def claim_scan_postprocess_run(run_id: str, worker_id: str) -> dict[str, Any] | 
             UPDATE scan_postprocess_runs
             SET worker_id = %s, started_at = COALESCE(started_at, %s), updated_at = %s
             WHERE run_id = %s
+              AND execution_identity=%s
               AND worker_id IS NULL
               AND status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
             RETURNING *
             """,
-            (worker_id, current, current, run_id),
+            (worker_id, current, current, run_id, binding()),
         ).fetchone()
     return decode_scan_postprocess_run(dict(row)) if row else None
 
@@ -424,8 +427,9 @@ def list_pending_asset_refresh_task_cleanups() -> list[dict[str, Any]]:
             JOIN scan_tasks task ON task.mp_task_id = run.mp_task_id
             WHERE run.status NOT IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
               AND run.options_json::jsonb ->> 'auto_created_refresh_task' = 'true'
+              AND run.execution_identity=%s
             ORDER BY run.mp_task_id, run.updated_at DESC
-            """
+            """, (binding(),)
         ).fetchall()
     return [decode_scan_postprocess_run(dict(row)) for row in rows]
 
@@ -440,7 +444,8 @@ def list_pending_docker_group_cleanups() -> list[dict[str, Any]]:
               AND NULLIF(options_json::jsonb #>> '{docker_dynamic_group,name}', '') IS NOT NULL
               AND NULLIF(options_json::jsonb #>> '{docker_dynamic_group,cleanup_after}', '') IS NOT NULL
               AND NULLIF(options_json::jsonb #>> '{docker_dynamic_group,removed_at}', '') IS NULL
+              AND execution_identity=%s
             ORDER BY options_json::jsonb #>> '{docker_dynamic_group,cleanup_after}', created_at
-            """
+            """, (binding(),)
         ).fetchall()
     return [decode_scan_postprocess_run(dict(row)) for row in rows]

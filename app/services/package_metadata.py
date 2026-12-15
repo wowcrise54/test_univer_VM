@@ -16,7 +16,7 @@ HINTS = {
 
 def describe_package(name: str, version: str, family: str, *, source: str = "", origin: str = "") -> dict:
     """Keep binary and declared source names separate. Suffixes do not prove repository origin."""
-    data = dict(name=name, version=version, source=source or None, origin=origin or None,
+    data: dict[str, object] = dict(name=name, version=version, source=source or None, origin=origin or None,
                 upstream=None, revision=None, epoch=None, hints=[], backport_hint=None)
     if family != "deb":
         return data
@@ -34,7 +34,7 @@ def describe_package(name: str, version: str, family: str, *, source: str = "", 
 
 
 def summarize(rows):
-    counts = Counter()
+    counts: Counter[str] = Counter()
     for row in rows:
         item = describe_package(**row)
         counts["total"] += 1

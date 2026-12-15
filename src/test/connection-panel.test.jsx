@@ -69,6 +69,16 @@ describe("ConnectionPanel env auto-connect state", () => {
 });
 
 describe("ConnectionPanel lookups", () => {
+  it.each(["Подключиться", "Отключиться"])("clears credentials after %s", async (name) => {
+    api.mockResolvedValueOnce({ connected: name === "Подключиться" });
+    const setConnectionDraft = vi.fn();
+    renderPanel({ connected: true }, { setConnectionDraft });
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(setConnectionDraft).toHaveBeenCalledOnce());
+    const update = setConnectionDraft.mock.calls[0][0];
+    expect(update({ ...draft, password: "p", client_secret: "s", access_token: "t" })).toEqual(draft);
+  });
+
   const connected = { connected: true, api_url: "https://vm.example" };
 
   it("shows when lookups were refreshed automatically", () => {
