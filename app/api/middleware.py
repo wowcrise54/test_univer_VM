@@ -10,7 +10,6 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .. import auth as app_auth
-from .. import db
 from ..core.ports import ApiMiddlewarePorts, Provider, unbound
 from ..diagnostics import (
     capture_http_traffic,
@@ -24,6 +23,7 @@ from ..diagnostics import (
     redact,
 )
 from ..mpvm_identity import Principal, current
+from ..persistence import connection
 
 ports: Provider[ApiMiddlewarePorts] = unbound
 
@@ -356,7 +356,7 @@ def database_error_handler(request: Request, exc: psycopg.Error) -> JSONResponse
         "api.database.query_failed" if programming_error else "api.database.failed",
         method=request.method,
         path=request.url.path,
-        database=db.database_label(),
+        database=connection.database_label(),
     )
     if programming_error:
         return JSONResponse(

@@ -7,7 +7,10 @@ from concurrent.futures import FIRST_COMPLETED, Future, wait
 from typing import TYPE_CHECKING, Any
 
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
+from ..repositories import operations as operations_repo
 from ..repositories.vm_workflows import ACTIVE, TERMINAL, VmWorkflowRepository
+from .deferred_scan import configuration_stamp, validate_deferred
+from .execution_mode import forward
 from .personal_sessions import ReconnectRequired
 from .snapshot_cache import SnapshotCache
 
@@ -165,8 +168,11 @@ class VmWorkflowService:
         preflight = self.scan_preflight(task_id=task_id, options=options)
         if not preflight["ready"]:
             raise VmPreflightBlocked(preflight)
+        request = {"task_id": task_id, "options": options}
+        if forward():
+            request["deferred_config"] = configuration_stamp(task_id)
         workflow, replay = self.repository.create(
-            kind="scan", request={"task_id": task_id, "options": options}, requested_by=actor,
+            kind="scan", request=request, requested_by=actor,
             idempotency_key=idempotency_key,
         )
         if not replay:
@@ -353,7 +359,7 @@ class VmWorkflowService:
 
     def resume(self) -> None:
         for workflow in self.repository.active():
-            self._schedule(workflow["workflow_id"], monitor_only=bool(self._operation_ids(workflow)))
+            self._schedule(str(workflow["workflow_id"]), monitor_only=bool(self._operation_ids(workflow)))
 
     def _schedule(self, workflow_id: str, monitor_only: bool = False) -> None:
         from .execution_mode import owns
@@ -416,6 +422,8 @@ class VmWorkflowService:
         if workflow["kind"] == "scan":
             if not self.scan_starter:
                 raise RuntimeError("VM scan starter is not configured.")
+            if "deferred_config" in request:
+                validate_deferred(request)
             self.repository.update_step(workflow_id, "validation", status="running", message="Проверка задачи MP VM.")
             result = self.scan_starter(str(request["task_id"]), request.get("options") or {}, workflow_id)
             if result.get("status") != "started":
@@ -586,8 +594,7 @@ class VmWorkflowService:
 
     @staticmethod
     def _operation(operation_id: str) -> dict[str, Any] | None:
-        from .. import db
-        return db.get_operation(operation_id, sync_sources=True)
+        return operations_repo.get_operation(operation_id, sync_sources=True)
 
     @staticmethod
     def _operation_ids(workflow: dict[str, Any]) -> builtins.list[str]:

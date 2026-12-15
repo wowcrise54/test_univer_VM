@@ -71,3 +71,22 @@ def test_composition_root_resolves_all_declared_dependencies():
             dependencies = module.ports()
             assert dependencies is not main
             assert not hasattr(dependencies, "__dict__")
+            if hasattr(dependencies, "state"):
+                assert dependencies.state is main.runtime.state
+                assert not hasattr(dependencies.state, "CONTAINER")
+
+
+def test_worker_bootstrap_does_not_load_http_application():
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from app.bootstrap import runtime
+from app.execution_worker import Consumer
+assert Consumer(runtime.CONTAINER).runner is runtime.CONTAINER.operation_runner
+assert 'app.main' not in sys.modules
+"""],
+        check=True, timeout=30,
+    )

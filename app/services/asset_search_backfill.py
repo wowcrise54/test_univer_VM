@@ -7,14 +7,15 @@ from datetime import UTC, datetime
 
 import psycopg
 
-from .. import db
 from ..diagnostics import log_exception
+from ..repositories import operations as operations_repo
+from ..repositories.asset_cards import cache as cache_repo
 from ..repositories.jobs import submit_singleton
 
 
 def start_asset_search_backfill(*, strict: bool = False) -> None:
     try:
-        coverage = db.asset_card_search_index_coverage()
+        coverage = cache_repo.asset_card_search_index_coverage()
         if (
             coverage["indexed_cards"] < coverage["total_cards"]
             or coverage["software_inventory_indexed_cards"] < coverage["software_inventory_total_cards"]
@@ -32,13 +33,13 @@ def run_asset_search_backfill(
 ) -> None:
     operation_id = operation_id or str(uuid.uuid4())
     try:
-        coverage = db.asset_card_search_index_coverage()
+        coverage = cache_repo.asset_card_search_index_coverage()
         total = max(coverage["total_cards"], coverage["software_inventory_total_cards"], 1)
         indexed = min(
             coverage["indexed_cards"],
             coverage["software_inventory_indexed_cards"],
         )
-        db.register_operation(
+        operations_repo.register_operation(
             operation_id,
             kind="asset_search_reindex",
             source_id=operation_id,
@@ -60,19 +61,19 @@ def run_asset_search_backfill(
             if search_done and software_done:
                 break
             if not search_done:
-                batch = db.backfill_asset_card_search_index_batch(limit=20)
+                batch = cache_repo.backfill_asset_card_search_index_batch(limit=20)
             else:
-                batch = db.backfill_asset_card_software_inventory_batch(limit=20)
+                batch = cache_repo.backfill_asset_card_software_inventory_batch(limit=20)
             if not batch["processed"]:
                 break
             if on_batch:
                 on_batch()
-            coverage = db.asset_card_search_index_coverage()
+            coverage = cache_repo.asset_card_search_index_coverage()
             indexed = min(
                 coverage["indexed_cards"],
                 coverage["software_inventory_indexed_cards"],
             )
-            db.register_operation(
+            operations_repo.register_operation(
                 operation_id,
                 kind="asset_search_reindex",
                 source_id=operation_id,
@@ -97,7 +98,7 @@ def run_asset_search_backfill(
             >= coverage["software_inventory_total_cards"]
             else "completed_with_errors"
         )
-        db.register_operation(
+        operations_repo.register_operation(
             operation_id,
             kind="asset_search_reindex",
             source_id=operation_id,
@@ -119,7 +120,7 @@ def run_asset_search_backfill(
     except Exception as exc:
         log_exception("app", "asset_search.backfill.failed", operation_id=operation_id)
         try:
-            db.register_operation(
+            operations_repo.register_operation(
                 operation_id,
                 kind="asset_search_reindex",
                 source_id=operation_id,

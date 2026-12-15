@@ -4,7 +4,6 @@ import os
 from datetime import UTC, datetime
 from typing import Any
 
-from .. import db
 from ..core.ports import ApiSystemPorts, Provider, unbound
 from ..mpvm_client import (
     ASSET_CARD_PDQL,
@@ -14,6 +13,7 @@ from ..mpvm_client import (
     VULNER_PASSPORT_PDQL,
 )
 from ..mpvm_identity import current
+from ..persistence import circuit_breaker, connection
 from ..services import personal_sessions
 from ..services.job_runtime import worker_status
 from ..services.mpvm_session import mpvm_session_connected
@@ -30,7 +30,7 @@ def health() -> dict[str, Any]:
     return {
         "ok": True,
         "app": "mpvm-rest-client",
-        "database": db.database_label(),
+        "database": connection.database_label(),
         "database_ready": state["ready"],
         "database_error": state.get("reason"),
         "connected": connected,
@@ -52,7 +52,7 @@ def system_status() -> dict[str, Any]:
     database_state = "ok" if readiness["database_ready"] else "down"
     database_error = None if readiness["ready"] else readiness.get("reason")
     deps.state.DATABASE_STARTUP_ERROR = database_error
-    circuit = db.database_circuit_status()
+    circuit = circuit_breaker.database_circuit_status()
     principal = current.get()
     personal = personal_sessions.read(principal) if principal is not None and readiness["ready"] else None
     connected = personal is not None if principal is not None else mpvm_session_connected()

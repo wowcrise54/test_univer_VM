@@ -152,6 +152,27 @@ class ArchitectureBoundaryTests(unittest.TestCase):
                     offenders.append(f"{p.name}:{node.lineno}")
         self.assertEqual(offenders, [], "repositories must not import the app.db facade")
 
+    def test_backend_does_not_depend_on_compatibility_facades(self):
+        from importlib.util import resolve_name
+
+        forbidden = {"app.main", "app.db"}
+        offenders = []
+        for module, path in self._module_map().items():
+            if module in forbidden:
+                continue
+            package = module.rsplit(".", 1)[0]
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.ImportFrom):
+                    base = resolve_name("." * node.level + (node.module or ""), package)
+                    names = {base, *(f"{base}.{item.name}" for item in node.names)}
+                elif isinstance(node, ast.Import):
+                    names = {item.name for item in node.names}
+                else:
+                    continue
+                if names & forbidden:
+                    offenders.append(f"{module}:{node.lineno}")
+        self.assertEqual(offenders, [])
+
     def test_repositories_do_not_import_services_or_api(self):
         edges = self._import_edges()
         offenders = []

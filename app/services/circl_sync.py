@@ -19,6 +19,7 @@ from psycopg.rows import dict_row
 
 from ..persistence.connection import DATABASE_URL
 from ..repositories import circl
+from ..repositories.circl_osv import claim
 from . import circl_osv
 from .wazuh_asset_match import PACKAGE, PLATFORMS, VERSION, extract_rules
 
@@ -306,8 +307,7 @@ def restore_catalog(stop: Event, *, debian_rules: DebianRules | None = None,
     after = "circl:"
     restored = 0
     with psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True, connect_timeout=5) as conn:
-        lock = conn.execute("SELECT pg_try_advisory_lock(hashtextextended('circl:cvelistv5', 0)) AS acquired").fetchone()
-        if not lock or not lock["acquired"]:
+        if not claim(conn, "cvelistv5"):
             raise RuntimeError("CIRCL sync is active")
         while not stop.is_set() and (rows := circl.missing_catalog_page(conn, after)):
             batch = []
@@ -419,10 +419,7 @@ def retry_delay(exc: Exception, fallback: int) -> float:
 
 def synchronize(session: requests.Session, stop: Event) -> None:
     with psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True, connect_timeout=5) as conn:
-        lock = conn.execute(
-            "SELECT pg_try_advisory_lock(hashtextextended('circl:cvelistv5', 0)) AS acquired",
-        ).fetchone()
-        if not lock or not lock["acquired"]:
+        if not claim(conn, "cvelistv5"):
             return
         state = circl.state(conn)
         after = state["platform_rule_cursor"]

@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 import requests
 from fastapi import BackgroundTasks, HTTPException
 
-from .. import db
 from ..api.schemas import DeleteScannerTaskRequest, ScannerTaskRequest, StartScannerTaskRequest
 from ..core.ports import Provider, ServicesScannerTaskLaunchPorts, unbound
 from ..mpvm.common import as_dict, http_error
@@ -25,6 +24,10 @@ from ..mpvm_client import (
     extract_ips_from_csv,
 )
 from ..persistence import codecs
+from ..repositories import assets as assets_repo
+from ..repositories import operations as operations_repo
+from ..repositories.scan_tasks import postprocess as postprocess_repo
+from ..repositories.scan_tasks import tasks as tasks_repo
 from ..repositories.scan_tasks.postprocess import release_launch
 from ..services.execution_mode import external, forward, invoke
 from ..services.scan_postprocess import SCAN_LOG, scan_log
@@ -41,15 +44,15 @@ def _start_scanner_task_request(
     *, background_tasks: BackgroundTasks | None = None,
 ) -> dict[str, Any]:
     if forward():
-        return invoke("start", options, task_id, clean_idempotency_key)
+        return invoke("start", options, task_id, clean_idempotency_key, defer_start=background_tasks is not None)
     deps = ports()
-    replay = db.get_operation_by_idempotency_key(clean_idempotency_key)
+    replay = operations_repo.get_operation_by_idempotency_key(clean_idempotency_key)
     if replay and replay.get("kind") == "scan_postprocess":
         workflow = deps.CONTAINER.repositories.vm_workflows.by_operation(replay["operation_id"])
         return {
             "status": "started",
             "postprocess_run_id": replay["source_id"],
-            "postprocess": db.get_scan_postprocess_run(replay["source_id"], include_items=True),
+            "postprocess": postprocess_repo.get_scan_postprocess_run(replay["source_id"], include_items=True),
             "operation": replay,
             "operation_id": replay["operation_id"],
             "workflow_id": workflow.get("workflow_id") if workflow else None,
@@ -68,7 +71,7 @@ def _start_scanner_task_request(
 
     def ensure_postprocess_run(started_from: str) -> dict[str, Any]:
         if "run" not in postprocess_holder:
-            postprocess_holder["run"] = db.create_scan_postprocess_run(
+            postprocess_holder["run"] = postprocess_repo.create_scan_postprocess_run(
                 postprocess_run_id,
                 mp_task_id=task_id,
                 started_from=started_from,
@@ -122,7 +125,7 @@ def _start_scanner_task_request(
         run_options["docker_dynamic_group"] = docker_group
     postprocess = ensure_postprocess_run(str(result["started_from"]))
     if created_before_start:
-        postprocess = db.get_scan_postprocess_run(postprocess_run_id) or postprocess
+        postprocess = postprocess_repo.get_scan_postprocess_run(postprocess_run_id) or postprocess
     if external():
         release_launch(postprocess_run_id)
     elif background_tasks is None:
@@ -144,7 +147,7 @@ def sync_scanner_task_configuration_before_start(
     task_id: str,
 ) -> dict[str, Any]:
     """Make the locally saved task configuration authoritative before validation and start."""
-    local_task = db.get_scan_task(task_id)
+    local_task = tasks_repo.get_scan_task(task_id)
     task_payload = local_task.get("payload") if isinstance(local_task, dict) else None
     if not isinstance(task_payload, dict) or not task_payload:
         raise HTTPException(
@@ -157,7 +160,7 @@ def sync_scanner_task_configuration_before_start(
 
     payload = copy.deepcopy(task_payload)
     update_response = client.update_scanner_task(token, task_id, payload)
-    db.record_scan_task(
+    tasks_repo.record_scan_task(
         mp_task_id=task_id,
         payload=payload,
         status="updated_before_start",
@@ -180,7 +183,7 @@ def delete_scanner_task_idempotent(
     idempotency_key: str | None,
 ) -> dict[str, Any]:
     clean_key = idempotency_key if isinstance(idempotency_key, str) else None
-    replay = db.get_operation_by_idempotency_key(clean_key)
+    replay = operations_repo.get_operation_by_idempotency_key(clean_key)
     if replay:
         if replay.get("kind") != "task_delete":
             raise HTTPException(status_code=409, detail={"code": "IDEMPOTENCY_KEY_CONFLICT", "message": "Idempotency key belongs to another operation.", "component": "operations"})
@@ -195,7 +198,7 @@ def delete_scanner_task_idempotent(
     else:
         initial_stage = "deleting_remote_task"
         initial_message = "Deleting scanner task from MP VM."
-    db.register_operation(
+    operations_repo.register_operation(
         operation_id,
         kind="task_delete",
         source_id=operation_id,
@@ -212,7 +215,7 @@ def delete_scanner_task_idempotent(
     try:
         result = delete_scanner_task_impl(task_id, payload)
     except Exception as exc:
-        db.register_operation(
+        operations_repo.register_operation(
             operation_id,
             kind="task_delete",
             source_id=operation_id,
@@ -228,7 +231,7 @@ def delete_scanner_task_idempotent(
             finished_at=datetime.now(UTC).isoformat(timespec="seconds"),
         )
         raise
-    db.register_operation(
+    operations_repo.register_operation(
         operation_id,
         kind="task_delete",
         source_id=operation_id,
@@ -268,7 +271,7 @@ def scanner_task_payload(payload: ScannerTaskRequest) -> dict[str, Any]:
             "include_targets": include.get("targets") or payload.include_targets,
             "exclude_targets": exclude.get("targets") or payload.exclude_targets,
             "agent_ids": agents.get("agentIds") or payload.agent_ids,
-            "credential_id": db._credential_id_from_payload(raw) or payload.credential_id,
+            "credential_id": tasks_repo._credential_id_from_payload(raw) or payload.credential_id,
             "credential_transport": "ssh" if isinstance(transports.get("terminal"), dict) else payload.credential_transport,
             "host_discovery_enabled": discovery.get("enabled", payload.host_discovery_enabled),
             "host_discovery_profile_id": discovery.get("profile") or payload.host_discovery_profile_id,
@@ -327,7 +330,7 @@ def start_scanner_task_impl(
             poll_seconds=min(options.task_poll_seconds, 5),
         )
         if not valid:
-            db.update_scan_task_status(task_id, "validation_failed", {"error": error})
+            tasks_repo.update_scan_task_status(task_id, "validation_failed", {"error": error})
             return {**result, "status": "validation_failed", "error": error}
 
     if options.precheck_enabled:
@@ -335,7 +338,7 @@ def start_scanner_task_impl(
         result["precheck"] = precheck_result
         successful_targets = precheck_result.get("successful_targets") or []
         if not successful_targets:
-            db.update_scan_task_status(task_id, "precheck_failed", precheck_result)
+            tasks_repo.update_scan_task_status(task_id, "precheck_failed", precheck_result)
             return {**result, "status": "precheck_failed"}
         if precheck_context is not None:
             precheck_context["connection_check"] = {
@@ -359,7 +362,7 @@ def start_scanner_task_impl(
     )
     try:
         if before_remote_start and docker_group_run_id and docker_group:
-            db.update_scan_postprocess_docker_group(
+            postprocess_repo.update_scan_postprocess_docker_group(
                 docker_group_run_id,
                 state="starting",
                 scanner_start_requested_at=codecs.now_utc(),
@@ -373,7 +376,7 @@ def start_scanner_task_impl(
     except Exception as exc:
         if docker_group and before_remote_start and docker_group_run_id:
             try:
-                db.update_scan_postprocess_docker_group(
+                postprocess_repo.update_scan_postprocess_docker_group(
                     docker_group_run_id,
                     state="start_failed",
                     scanner_start_error=str(exc)[:4000],
@@ -398,7 +401,7 @@ def start_scanner_task_impl(
     result["docker_dynamic_group"] = docker_group
     if before_remote_start and docker_group_run_id and docker_group:
         try:
-            db.update_scan_postprocess_docker_group(
+            postprocess_repo.update_scan_postprocess_docker_group(
                 docker_group_run_id,
                 state="active",
                 scanner_started_at=started_from,
@@ -411,7 +414,7 @@ def start_scanner_task_impl(
                 task_id,
             )
     try:
-        db.update_scan_task_status(task_id, "started", start_response)
+        tasks_repo.update_scan_task_status(task_id, "started", start_response)
     except Exception:
         SCAN_LOG.exception(
             "[scan-postprocess] scanner started but local task status update failed task_id=%s",
@@ -427,7 +430,7 @@ def run_precheck_for_scanner_task(
     task_id: str,
     options: StartScannerTaskRequest,
 ) -> dict[str, Any]:
-    local_task = db.get_scan_task(task_id)
+    local_task = tasks_repo.get_scan_task(task_id)
     if not local_task or not isinstance(local_task.get("payload"), dict):
         raise HTTPException(status_code=404, detail="Local scanner task payload not found. Create or update the task first.")
 
@@ -441,7 +444,7 @@ def run_precheck_for_scanner_task(
         precheck_payload["profile"] = options.precheck_profile_id
 
     precheck_task_id = client.create_scanner_task(token, precheck_payload)
-    db.record_scan_task(
+    tasks_repo.record_scan_task(
         mp_task_id=precheck_task_id,
         payload=precheck_payload,
         status="precheck_created",
@@ -464,7 +467,7 @@ def run_precheck_for_scanner_task(
                 "successful_target_count": 0, "false_targets": requested_targets,
                 "false_target_count": len(requested_targets), "requested_target_count": len(requested_targets),
             }
-            db.update_scan_task_status(precheck_task_id, "precheck_validation_failed", response)
+            tasks_repo.update_scan_task_status(precheck_task_id, "precheck_validation_failed", response)
             return {**response, "message": error}
 
     started_from = datetime.now(UTC).isoformat()
@@ -474,7 +477,7 @@ def run_precheck_for_scanner_task(
         timeout_seconds=options.create_settle_seconds,
         poll_seconds=min(options.precheck_poll_seconds, 5),
     )
-    db.update_scan_task_status(precheck_task_id, "precheck_started", start_response)
+    tasks_repo.update_scan_task_status(precheck_task_id, "precheck_started", start_response)
 
     targets, message = client.wait_for_connection_check_targets(
         token,
@@ -501,7 +504,7 @@ def run_precheck_for_scanner_task(
         "requested_target_count": len(requested_targets),
         "message": message,
     }
-    db.update_scan_task_status(precheck_task_id, status, precheck_result)
+    tasks_repo.update_scan_task_status(precheck_task_id, status, precheck_result)
 
     if targets:
         include = as_dict(audit_payload.get("include"))
@@ -511,7 +514,7 @@ def run_precheck_for_scanner_task(
             include["assetsGroups"] = []
         audit_payload["include"] = include
         update_response = client.update_scanner_task(token, task_id, audit_payload)
-        db.record_scan_task(
+        tasks_repo.record_scan_task(
             mp_task_id=task_id,
             payload=audit_payload,
             status="precheck_updated_targets",
@@ -525,7 +528,7 @@ def run_false_targets_precheck(
     *, client: MpVmClient, token: str, source_precheck_task_id: str,
     options: StartScannerTaskRequest,
 ) -> dict[str, Any]:
-    source = db.get_scan_task(source_precheck_task_id)
+    source = tasks_repo.get_scan_task(source_precheck_task_id)
     result = source.get("last_remote_response") if source else None
     if not source or not isinstance(result, dict):
         raise HTTPException(status_code=404, detail="Precheck run not found.")
@@ -546,7 +549,7 @@ def run_false_targets_precheck(
     retry_payload["name"] = build_precheck_task_name("MP VM false retry", str(retry_payload.get("name") or audit_task_id))
     retry_task_id = client.create_scanner_task(token, retry_payload)
     lineage = {"audit_task_id": audit_task_id, "parent_precheck_task_id": source_precheck_task_id}
-    db.record_scan_task(
+    tasks_repo.record_scan_task(
         mp_task_id=retry_task_id, payload=retry_payload, status="precheck_created", remote_response=lineage,
         parent_task_id=str(audit_task_id),
     )
@@ -563,7 +566,7 @@ def run_false_targets_precheck(
                 "false_targets": include["targets"], "false_target_count": len(include["targets"]),
                 "requested_target_count": len(include["targets"]),
             }
-            db.update_scan_task_status(retry_task_id, "precheck_validation_failed", failed)
+            tasks_repo.update_scan_task_status(retry_task_id, "precheck_validation_failed", failed)
             return {**failed, "message": error}
 
     started_from = datetime.now(UTC).isoformat()
@@ -571,7 +574,7 @@ def run_false_targets_precheck(
         token, retry_task_id, timeout_seconds=options.create_settle_seconds,
         poll_seconds=min(options.precheck_poll_seconds, 5),
     )
-    db.update_scan_task_status(retry_task_id, "precheck_started", {**lineage, "start": started})
+    tasks_repo.update_scan_task_status(retry_task_id, "precheck_started", {**lineage, "start": started})
     successful_targets, message = client.wait_for_connection_check_targets(
         token, retry_task_id, time_from=started_from,
         timeout_seconds=options.precheck_timeout_minutes * 60,
@@ -586,7 +589,7 @@ def run_false_targets_precheck(
         "false_target_count": len(remaining_false), "requested_target_count": len(include["targets"]),
         "message": message,
     }
-    db.update_scan_task_status(retry_task_id, "precheck_finished" if successful_targets else "precheck_failed", retry_result)
+    tasks_repo.update_scan_task_status(retry_task_id, "precheck_finished" if successful_targets else "precheck_failed", retry_result)
     return retry_result
 
 
@@ -601,7 +604,7 @@ def cleanup_precheck_tasks(
     feeds the retry of unreachable targets.
     """
     deleted = failed = 0
-    for precheck_id in db.list_child_scan_task_ids(audit_task_id):
+    for precheck_id in tasks_repo.list_child_scan_task_ids(audit_task_id):
         try:
             client.delete_scanner_task(token, precheck_id, mode="delete_v3")
         except (MpVmApiError, requests.RequestException) as exc:
@@ -613,9 +616,9 @@ def cleanup_precheck_tasks(
             continue
         deleted += 1
         if forget_locally:
-            db.delete_scan_task(precheck_id)
+            tasks_repo.delete_scan_task(precheck_id)
         else:
-            db.mark_scan_task_removed(precheck_id)
+            tasks_repo.mark_scan_task_removed(precheck_id)
     if deleted or failed:
         scan_log(logging.INFO, "precheck_tasks_cleaned", audit_task_id=audit_task_id, deleted=deleted, failed=failed)
     return {"deleted": deleted, "failed": failed}
@@ -624,8 +627,8 @@ def cleanup_precheck_tasks(
 def delete_scanner_task_impl(task_id: str, payload: DeleteScannerTaskRequest) -> dict[str, Any]:
     deps = ports()
     if payload.mode == "local_only":
-        db.delete_child_scan_tasks(task_id)
-        db.delete_scan_task(task_id)
+        tasks_repo.delete_child_scan_tasks(task_id)
+        tasks_repo.delete_scan_task(task_id)
         deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
         return {"id": task_id, "mode": payload.mode, "localOnly": True}
 
@@ -634,14 +637,14 @@ def delete_scanner_task_impl(task_id: str, payload: DeleteScannerTaskRequest) ->
         if payload.mode == "auto":
             if not remote_scanner_task_exists(client, token, task_id):
                 cleanup_precheck_tasks(client=client, token=token, audit_task_id=task_id, forget_locally=True)
-                db.delete_child_scan_tasks(task_id)
-                db.delete_scan_task(task_id)
+                tasks_repo.delete_child_scan_tasks(task_id)
+                tasks_repo.delete_scan_task(task_id)
                 deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
                 return {"id": task_id, "mode": payload.mode, "localOnly": True, "remoteFound": False}
             response = client.delete_scanner_task(token, task_id, mode="delete_v3")
             cleanup_precheck_tasks(client=client, token=token, audit_task_id=task_id, forget_locally=True)
-            db.delete_child_scan_tasks(task_id)
-            db.delete_scan_task(task_id)
+            tasks_repo.delete_child_scan_tasks(task_id)
+            tasks_repo.delete_scan_task(task_id)
             deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
             return {**response, "mode": payload.mode, "remoteFound": True}
 
@@ -652,8 +655,8 @@ def delete_scanner_task_impl(task_id: str, payload: DeleteScannerTaskRequest) ->
             put_payload=payload.put_payload,
         )
         cleanup_precheck_tasks(client=client, token=token, audit_task_id=task_id, forget_locally=True)
-        db.delete_child_scan_tasks(task_id)
-        db.delete_scan_task(task_id)
+        tasks_repo.delete_child_scan_tasks(task_id)
+        tasks_repo.delete_scan_task(task_id)
         deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
         return response
     except (MpVmApiError, requests.RequestException) as exc:
@@ -691,7 +694,7 @@ def remove_assets_after_export(
         resolution_source = "ip_resolution_pdql"
 
     if not resolved_asset_ids:
-        db.record_asset_removal(
+        assets_repo.record_asset_removal(
             import_run_id=import_run_id,
             operation_id=None,
             asset_ids=[],
@@ -708,7 +711,7 @@ def remove_assets_after_export(
         poll_seconds=poll_seconds,
     )
     status = "completed" if ok else "failed"
-    db.record_asset_removal(
+    assets_repo.record_asset_removal(
         import_run_id=import_run_id,
         operation_id=operation_id,
         asset_ids=resolved_asset_ids,

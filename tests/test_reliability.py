@@ -47,7 +47,7 @@ class ScriptedConnection:
 class SystemStatusTests(unittest.TestCase):
     def test_database_outage_is_reported_as_degraded_without_leaking_dsn(self):
         session = SimpleNamespace(client=None, access_token=None, api_url="https://fixture")
-        with patch.object(main, "SESSION", session), patch.object(main, "DATABASE_STARTUP_ERROR", None), patch.object(_pconn, "connect", side_effect=psycopg.OperationalError("secret-host failed")
+        with patch.object(main.runtime, "SESSION", session), patch.object(main.runtime.state, "DATABASE_STARTUP_ERROR", None), patch.object(_pconn, "connect", side_effect=psycopg.OperationalError("secret-host failed")
         ):
             result = main.system_status()
 
@@ -59,11 +59,11 @@ class SystemStatusTests(unittest.TestCase):
     def test_http_errors_use_the_normalized_contract(self):
         with (
             patch.object(schema, "init_db"),
-            patch.object(main.db, "interrupt_active_vulnerability_passport_detail_jobs"),
-            patch.object(main.db, "interrupt_active_asset_card_build_jobs"),
-            patch.object(main.db, "release_scan_postprocess_leases"),
-            patch.object(main.db, "sync_operations_from_sources"),
-            patch.object(main, "start_asset_search_backfill"),
+            patch("app.repositories.passports.detail_jobs.interrupt_active_vulnerability_passport_detail_jobs"),
+            patch("app.repositories.asset_cards.build_jobs.interrupt_active_asset_card_build_jobs"),
+            patch("app.repositories.scan_tasks.postprocess.release_scan_postprocess_leases"),
+            patch("app.repositories.operations.sync_operations_from_sources"),
+            patch("app.services.asset_search_backfill.start_asset_search_backfill"),
             patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": "admin"}),
         ):
             # A mapped route can still return 404. Unmapped routes are now
@@ -159,8 +159,8 @@ class OperationsApiTests(unittest.TestCase):
         }
         cancelling = {**queued, "status": "cancelling"}
         with (
-            patch.object(main.db, "get_operation", side_effect=[queued, cancelling]) as get_operation,
-            patch.object(main, "cancel_asset_card_build_job") as cancel,
+            patch("app.repositories.operations.get_operation", side_effect=[queued, cancelling]) as get_operation,
+            patch("app.api.asset_cards.cancel_asset_card_build_job") as cancel,
         ):
             result = main.cancel_operation("operation-1")
 
@@ -184,8 +184,8 @@ class OperationsApiTests(unittest.TestCase):
         }
         cancelling = {**queued, "status": "cancelling"}
         with (
-            patch.object(main.db, "get_operation", side_effect=[queued, cancelling]),
-            patch.object(main, "cancel_scan_postprocess_run") as cancel,
+            patch("app.repositories.operations.get_operation", side_effect=[queued, cancelling]),
+            patch("app.services.scan_postprocess.cancel_scan_postprocess_run") as cancel,
         ):
             result = main.cancel_operation("postprocess-1")
 
@@ -201,10 +201,10 @@ class OperationsApiTests(unittest.TestCase):
             "cancel_requested": True,
         }
         with (
-            patch.object(main.db, "request_scan_postprocess_cancel", return_value=run),
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "list_scan_postprocess_items", return_value=[]),
-            patch.object(main.db, "get_scan_postprocess_run", return_value=run),
+            patch("app.repositories.scan_tasks.postprocess.request_scan_postprocess_cancel", return_value=run),
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=[]),
+            patch("app.repositories.scan_tasks.postprocess.get_scan_postprocess_run", return_value=run),
         ):
             result = main.cancel_scan_postprocess_run("postprocess-1")
 
@@ -221,14 +221,14 @@ class OperationsApiTests(unittest.TestCase):
             "status": "completed",
             "can_cancel": False,
         }
-        with patch.object(main.db, "get_operation", return_value=operation) as get_operation:
+        with patch("app.repositories.operations.get_operation", return_value=operation) as get_operation:
             result = main.cancel_operation("operation-1")
         self.assertIs(result, operation)
         get_operation.assert_called_once_with("operation-1", sync_sources=True)
 
     def test_retry_replays_existing_idempotency_key(self):
         existing = {"operation_id": "operation-new", "kind": "asset_card_build"}
-        with patch.object(main.db, "get_operation_by_idempotency_key", return_value=existing):
+        with patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=existing):
             result = main.retry_operation(
                 "operation-old",
                 BackgroundTasks(),
@@ -238,7 +238,7 @@ class OperationsApiTests(unittest.TestCase):
         self.assertEqual(result["operation"], existing)
 
     def test_missing_operation_returns_404(self):
-        with patch.object(main.db, "get_operation", return_value=None):
+        with patch("app.repositories.operations.get_operation", return_value=None):
             with self.assertRaises(HTTPException) as raised:
                 main.operation_detail("missing")
         self.assertEqual(raised.exception.status_code, 404)

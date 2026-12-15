@@ -189,7 +189,7 @@ class DefinitionTests(unittest.TestCase):
             lambda: False,
         )
 
-        with patch("app.automations.service.db.register_operation"):
+        with patch("app.repositories.operations.register_operation"):
             automation.execute_run("run-1")
 
         self.assertEqual(received_configs, [{"delete_assets_after_export": False}])
@@ -238,7 +238,7 @@ class DefinitionTests(unittest.TestCase):
             ],
         }
         automation = service(repository)
-        with patch("app.automations.service.db.register_operation"):
+        with patch("app.repositories.operations.register_operation"):
             automation.execute_run("run-1")
         completed = [entry for entry in repository.step_statuses if entry[0][2] == "completed"]
         self.assertEqual(len(completed), 2)
@@ -277,7 +277,7 @@ class DefinitionTests(unittest.TestCase):
             handler,
             lambda: False,
         )
-        with patch("app.automations.service.db.register_operation"):
+        with patch("app.repositories.operations.register_operation"):
             automation.execute_run("run-1")
 
         child_updates = [kwargs for _args, kwargs in repository.step_statuses if kwargs.get("child_operation_id")]
@@ -313,7 +313,7 @@ class DefinitionTests(unittest.TestCase):
             lambda *_args: (_ for _ in ()).throw(RuntimeError("remote failed")),
             lambda: False,
         )
-        with patch("app.automations.service.db.register_operation"), patch("app.automations.service.time.sleep"):
+        with patch("app.repositories.operations.register_operation"), patch("app.automations.service.time.sleep"):
             automation.execute_run("run-1")
         self.assertTrue(any(entry[0][2] == "warning" for entry in repository.step_statuses))
         self.assertEqual(repository.run_statuses[-1][0][1], "completed_with_warnings")
@@ -322,7 +322,7 @@ class DefinitionTests(unittest.TestCase):
         repository = FakeRepository()
         automation = service(repository)
         with (
-            patch("app.automations.service.db.register_operation") as register,
+            patch("app.repositories.operations.register_operation") as register,
             patch.object(automation.runner, "submit") as submit,
         ):
             result = automation.start_run("runbook-1", dry_run=True, idempotency_key="manual-1")

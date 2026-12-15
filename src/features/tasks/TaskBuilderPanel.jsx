@@ -674,6 +674,8 @@ export function TaskBuilderPanel({
 }
 
 function startSuccessText(result) {
+  if (result.status === "queued")
+    return "Задание в очереди. Сканирование начнётся после восстановления обработчика.";
   const precheck = result.precheck?.successful_target_count;
   const precheckText =
     typeof precheck === "number" ? ` Доступно хостов: ${precheck}.` : "";

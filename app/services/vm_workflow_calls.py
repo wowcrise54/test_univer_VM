@@ -6,12 +6,12 @@ from typing import TYPE_CHECKING, Any
 import psycopg
 from fastapi import BackgroundTasks
 
-from .. import db
 from ..api.schemas import (
     AssetCardRefreshScanRequest,
     StartScannerTaskRequest,
 )
 from ..core.ports import Provider, ServicesVmWorkflowCallsPorts, unbound
+from ..repositories.scan_tasks import tasks as tasks_repo
 from ..services.scanner_task_launch import (
     _start_scanner_task_request,
 )
@@ -73,7 +73,7 @@ def start_team_scanner_task(
 def stop_team_scanner_task(task_id: str) -> dict[str, Any]:
     client, token = ports().require_mpvm()
     response = client.stop_scanner_task(token, task_id)
-    db.update_scan_task_status(task_id, "stop_requested", response)
+    tasks_repo.update_scan_task_status(task_id, "stop_requested", response)
     return response
 
 

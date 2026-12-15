@@ -5,8 +5,8 @@ from typing import Any
 import psycopg
 from fastapi import Header, HTTPException
 
-from .. import db
 from ..core.ports import ApiAutomationsPorts, Provider, unbound
+from ..repositories import operations as operations_repo
 from .routers import automations_router, notifications_router
 from .schemas import (
     AutomationPublishRequest,
@@ -201,7 +201,7 @@ def cancel_automation_run(run_id: str) -> dict[str, Any]:
     current = deps.AUTOMATION_REPOSITORY.get_run(run_id)
     for step in (current or {}).get("steps") or []:
         child_id = step.get("child_operation_id")
-        child = db.get_operation(child_id) if child_id else None
+        child = operations_repo.get_operation(child_id) if child_id else None
         if child and child.get("can_cancel"):
             deps.cancel_operation(child_id)
             break

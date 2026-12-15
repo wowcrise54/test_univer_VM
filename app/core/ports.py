@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Never, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Never, TypeVar
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -24,10 +24,11 @@ def unbound() -> Never:
     raise RuntimeError("Service dependencies have not been configured")
 
 
-class RuntimeState(Protocol):
-    MPVM_ENV_CONNECT_ERROR: str | None
-    MPVM_ENV_CONNECT_RETRY_AFTER: float
-    DATABASE_STARTUP_ERROR: str | None
+@dataclass(slots=True)
+class RuntimeState:
+    MPVM_ENV_CONNECT_ERROR: str | None = None
+    MPVM_ENV_CONNECT_RETRY_AFTER: float = 0.0
+    DATABASE_STARTUP_ERROR: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

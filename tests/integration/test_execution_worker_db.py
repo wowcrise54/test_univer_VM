@@ -9,7 +9,7 @@ from app import main
 from app.automations.repository import AutomationRepository
 from app.execution_worker import Consumer
 from app.mpvm_identity import Principal, current
-from app.repositories import execution
+from app.repositories import execution, passport_refresh
 from app.repositories import personal_sessions as store
 from app.repositories.scan_tasks import postprocess
 from app.services import execution_mode, scan_postprocess
@@ -17,6 +17,124 @@ from tests.integration.test_automation_repository_lifecycle_db import _published
 from tests.integration.test_personal_sessions_db import login
 
 pytest_plugins = ["tests.integration.test_personal_sessions_db"]
+
+
+@pytest.mark.parametrize("change", ["none", "configuration", "permission", "cancel"])
+def test_offline_start_recovers_only_valid_work(users, monkeypatch, tmp_path, change):
+    (owner, client), _ = users
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    monkeypatch.setattr(execution_mode, "SOCKET", str(tmp_path / "offline.sock"))
+    login(client, "alpha")
+    main.db.record_scan_task(mp_task_id="task", payload={"name": "initial"}, status="saved")
+    path = "/api/scanner-tasks/task/start"
+    headers = {"X-Idempotency-Key": "offline-test"}
+    response = client.post(path, json={}, headers=headers)
+    assert response.status_code == 202
+    result = response.json()
+    assert result["status"] == "queued"
+    key = result["workflow_id"]
+    assert client.post(path, json={}, headers=headers).json()["workflow_id"] == key
+    assert client.post(path, json={"wait_for_finish": True}, headers=headers).status_code == 409
+    service = main.CONTAINER.services.vm_workflows
+    if change == "configuration":
+        main.db.record_scan_task(mp_task_id="task", payload={"name": "changed"}, status="saved")
+    if change == "permission":
+        with main.db.connect() as conn:
+            conn.execute("DELETE FROM app_user_roles WHERE user_id=%s", (owner,))
+    if change == "cancel":
+        service.cancel(key)
+    received = []
+
+    def start(task, options, workflow):
+        received.append((current.get().user_id, task, workflow))
+        return {"status": "started", "operation_id": "simulated"}
+
+    monkeypatch.setenv("MPVM_EXECUTION_ROLE", "remote")
+    monkeypatch.setattr(service, "scan_starter", start)
+    monkeypatch.setattr(service, "_monitor", lambda *_: service.repository.update_run(key, status="completed"))
+    worker = Consumer(main.CONTAINER)
+    worker.next_cleanup = float("inf")
+    worker.remote()
+    for _ in range(100):
+        if service.get(key)["status"] in {"completed", "failed", "cancelled"}:
+            break
+        time.sleep(0.05)
+    assert service.get(key)["status"] == {"none": "completed", "cancel": "cancelled"}.get(change, "failed")
+    assert received == ([(owner, "task", key)] if change == "none" else [])
+
+
+def test_no_queue_after_uncertain_delivery(users, monkeypatch):
+    (_, client), _ = users
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    login(client, "alpha")
+    monkeypatch.setattr(execution_mode.WorkerConnection, "connect", lambda self: None)
+    def fail(*args, **kwargs):
+        raise ConnectionResetError
+    monkeypatch.setattr(execution_mode.WorkerConnection, "request", fail)
+    main.db.record_scan_task(mp_task_id="task", payload={"name": "initial"}, status="saved")
+    assert client.post("/api/scanner-tasks/task/start", json={}).status_code == 503
+    with main.db.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM vm_workflow_runs").fetchone()
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_passport_handoff_survives_api_restart(users, monkeypatch, cancel):
+    (owner, client), _ = users
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    login(client, "alpha")
+    path = "/api/vulnerability-passports/refresh-jobs"
+    response = client.post(path)
+    assert response.status_code == 202
+    key = response.json()["job"]["operation_id"]
+    assert passport_refresh.interrupt_active() == 0
+    assert passport_refresh.interrupt_active(worker=True) == 0
+    assert passport_refresh.get(key)["status"] == "queued"
+    if cancel:
+        assert client.post(f"{path}/{key}/cancel").status_code == 200
+    called = []
+
+    def refresh(identifier, payload, event):
+        called.append((identifier, current.get().user_id, main.require_mpvm()[1]))
+        passport_refresh.update(identifier, status="completed", stage="completed", percent=100, message="ok")
+
+    monkeypatch.setattr("app.execution_worker.run_vulnerability_passport_refresh_job", refresh)
+    worker = Consumer(main.CONTAINER)
+    worker.next_cleanup = float("inf")
+    worker.remote()
+    if not cancel:
+        worker.active[key].result(timeout=5)
+    assert called == ([] if cancel else [(key, owner, "synthetic-alpha")])
+    assert passport_refresh.get(key)["status"] == ("cancelled" if cancel else "completed")
+
+
+def test_external_periodic_passport_cancel_and_restart(test_db, monkeypatch):
+    from datetime import UTC, datetime
+
+    from app.services.startup import database_startup_steps
+
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    assert "passport_sync_scheduler" not in dict(database_startup_steps(main.runtime))
+    job = passport_refresh.reserve_periodic({}, now=datetime.now(UTC), interval_seconds=60, identity="service")
+    key = job["operation_id"]
+    db = main.db
+    db.create_vulnerability_passport_detail_job(
+        "external-detail", requested_count=1, eligible_count=1, skipped_fresh_count=0, execution_identity="service",
+    )
+    assert passport_refresh.interrupt_active() == 0
+    assert db.interrupt_active_vulnerability_passport_detail_jobs() == 0
+    worker = Consumer(main.CONTAINER)
+    worker.next_cleanup = float("inf")
+    event = worker.runner.cancellations.register("passport-refresh", key)
+    try:
+        passport_refresh.request_cancel(key)
+        worker.remote()
+        assert event.is_set()
+        assert not worker.active
+    finally:
+        worker.runner.cancellations.remove("passport-refresh", key)
+    assert db.interrupt_active_vulnerability_passport_detail_jobs(worker=True) == 1
+    assert passport_refresh.interrupt_active(worker=True) == 1
+    assert passport_refresh.get(key)["status"] == "interrupted"
 
 
 def test_card_dispatch(users, monkeypatch):
@@ -28,14 +146,14 @@ def test_card_dispatch(users, monkeypatch):
     assert response.status_code == 202, response.text
     key = response.json()["operation_id"]
     assert store.load(a)["binding"] not in response.text
-    worker = Consumer(main)
+    worker = Consumer(main.CONTAINER)
     worker.next_cleanup = float("inf")
     received = []
 
     def build(**kwargs):
         received.append((current.get().user_id, kwargs["token"], kwargs["request"]["asset_id"]))
 
-    monkeypatch.setattr(main, "run_asset_card_build_job", build)
+    monkeypatch.setattr("app.execution_worker.run_asset_card_build_job", build)
     execution.recover_cards()
     worker.remote()
     worker.active[key].result(timeout=5)
@@ -71,7 +189,7 @@ def test_resume_scan_as_owner(users, monkeypatch):
         raise scan_postprocess.ReconnectRequired()
 
     monkeypatch.setattr(scan_postprocess, "monitor_successful_scan_jobs", monitor)
-    worker = Consumer(main)
+    worker = Consumer(main.CONTAINER)
     worker.next_cleanup = float("inf")
     worker.remote()
     for _ in range(100):
@@ -99,12 +217,12 @@ def test_automation_handoff(test_db, monkeypatch):
     try:
         run = service.start_run(runbook["runbook_id"], idempotency_key="once")
         assert repository.get_run(run["run_id"])["status"] == "queued"
-        worker = Consumer(main)
-        worker.automation()
-        worker.automation()
+        worker = Consumer(main.CONTAINER)
+        worker.automation(service)
+        worker.automation(service)
         worker.active[run["run_id"]].result(timeout=5)
         worker.reap()
-        worker.automation()
+        worker.automation(service)
         assert calls == [None]
         assert repository.get_run(run["run_id"])["status"] == "completed"
         assert not worker.active
@@ -120,7 +238,7 @@ def test_bulk_restart_keeps_target_order_and_cancel(test_db):
     main.db.register_operation("bulk", **params, status="cancelling", stage="cancelling")
     main.db.register_operation("bulk", **params, status="running", stage="refreshing")
     assert execution.pending_cards()[0]["worker_cancel"]
-    worker = Consumer(main)
+    worker = Consumer(main.CONTAINER)
     worker.next_cleanup = float("inf")
     worker.remote()
     assert main.db.get_operation("bulk")["status"] == "cancelled"
@@ -160,7 +278,8 @@ execution_mode.SOCKET = sys.argv[1]
 from app.api import execution
 from app.execution_worker import run
 from app.mpvm_identity import current
-main.configure_session_from_env = lambda: None
+from app.services import mpvm_session
+mpvm_session.configure_session_from_env = lambda: None
 execution._start_scanner_task_request = lambda task, options, key: {
     "owner": current.get().user_id, "task": task, "key": key,
 }

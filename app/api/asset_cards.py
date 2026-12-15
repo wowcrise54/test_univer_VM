@@ -9,7 +9,6 @@ import psycopg
 import requests
 from fastapi import BackgroundTasks, Header, HTTPException
 
-from .. import db
 from ..core.ports import ApiAssetCardsPorts, Provider, unbound
 from ..diagnostics import log_event, new_trace_id
 from ..mpvm.asset_metadata import (
@@ -22,6 +21,13 @@ from ..mpvm.docker_vulnerabilities import docker_scan_group_name, validate_docke
 from ..mpvm.scanner_task_rows import remote_scanner_task_templates
 from ..mpvm_client import MpVmApiError
 from ..mpvm_identity import binding
+from ..repositories import operations as operations_repo
+from ..repositories.asset_cards import build_jobs as build_jobs_repo
+from ..repositories.asset_cards import cards as cards_repo
+from ..repositories.asset_cards import tree as tree_repo
+from ..repositories.asset_cards import vulnerabilities as vulnerabilities_repo
+from ..repositories.scan_tasks import postprocess as postprocess_repo
+from ..repositories.scan_tasks import tasks as tasks_repo
 from ..repositories.scan_tasks.postprocess import release_launch
 from ..services.asset_card_build_jobs import register_asset_card_build_job
 from ..services.asset_card_refresh import (
@@ -105,7 +111,7 @@ def build_asset_card_endpoint(payload: AssetCardBuildRequest) -> dict[str, Any]:
     except (MpVmApiError, requests.RequestException) as exc:
         raise http_error(exc) from exc
 
-    saved_card = db.upsert_asset_card(card) if payload.save_to_db else None
+    saved_card = cards_repo.upsert_asset_card(card) if payload.save_to_db else None
     if saved_card is not None:
         deps.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))
         deps.capture_vulnerability_snapshot(
@@ -128,15 +134,15 @@ def create_asset_card_build_job(
 ) -> dict[str, Any]:
     deps = ports()
     clean_idempotency_key = idempotency_key if isinstance(idempotency_key, str) else None
-    replay = db.get_operation_by_idempotency_key(clean_idempotency_key)
+    replay = operations_repo.get_operation_by_idempotency_key(clean_idempotency_key)
     if replay and replay.get("kind") == "asset_card_build":
-        replay_job = db.get_asset_card_build_job(replay["source_id"])
+        replay_job = build_jobs_repo.get_asset_card_build_job(replay["source_id"])
         return {"job": replay_job, "operation": replay, "idempotent_replay": True}
     asset_id = payload.asset_id.strip()
     if not asset_id:
         raise HTTPException(status_code=422, detail="asset_id is required")
     docker_pdql = validate_docker_vulnerability_pdql(payload.docker_vulnerability_pdql)
-    active_job = db.get_active_asset_card_build_job()
+    active_job = build_jobs_repo.get_active_asset_card_build_job()
     if active_job:
         raise HTTPException(
             status_code=409,
@@ -149,11 +155,11 @@ def create_asset_card_build_job(
     job_id = str(uuid.uuid4())
     trace_id = deps.current_trace_id() or new_trace_id()
     try:
-        job = db.create_asset_card_build_job(
+        job = build_jobs_repo.create_asset_card_build_job(
             job_id,
             trace_id=trace_id,
             asset_id=asset_id,
-            operation="refresh" if db.asset_card_exists(asset_id) else "create",
+            operation="refresh" if cards_repo.asset_card_exists(asset_id) else "create",
             request=request,
             idempotency_key=clean_idempotency_key,
             execution_identity=binding() if external() else None,
@@ -163,7 +169,7 @@ def create_asset_card_build_job(
             status_code=409,
             detail={
                 "message": "An asset card build is already running.",
-                "job": db.get_active_asset_card_build_job(),
+                "job": build_jobs_repo.get_active_asset_card_build_job(),
             },
         ) from exc
     if job is None:
@@ -171,7 +177,7 @@ def create_asset_card_build_job(
             status_code=409,
             detail={
                 "message": "An asset card build is already running.",
-                "job": db.get_active_asset_card_build_job(),
+                "job": build_jobs_repo.get_active_asset_card_build_job(),
             },
         )
     if not external():
@@ -204,10 +210,10 @@ def create_asset_card_build_jobs_batch(
 ) -> dict[str, Any]:
     deps = ports()
     clean_idempotency_key = idempotency_key if isinstance(idempotency_key, str) else None
-    replay = db.get_operation_by_idempotency_key(clean_idempotency_key)
+    replay = operations_repo.get_operation_by_idempotency_key(clean_idempotency_key)
     if replay and replay.get("kind") == "asset_card_build_batch":
         job_ids = (replay.get("result") or {}).get("job_ids") or []
-        jobs: Any = [db.get_asset_card_build_job(str(job_id)) for job_id in job_ids]
+        jobs: Any = [build_jobs_repo.get_asset_card_build_job(str(job_id)) for job_id in job_ids]
         if all(jobs):
             return {"jobs": jobs, "idempotent_replay": True}
 
@@ -228,13 +234,13 @@ def create_asset_card_build_jobs_batch(
                 "job_id": job_id,
                 "trace_id": trace_id,
                 "asset_id": asset_id,
-                "operation": "refresh" if db.asset_card_exists(asset_id) else "create",
+                "operation": "refresh" if cards_repo.asset_card_exists(asset_id) else "create",
                 "request": request,
             }
         )
 
     try:
-        jobs = db.create_asset_card_build_jobs(
+        jobs = build_jobs_repo.create_asset_card_build_jobs(
             specs,
             execution_identity=binding() if external() else None,
             batch_operation={
@@ -246,10 +252,10 @@ def create_asset_card_build_jobs_batch(
             },
         )
     except psycopg.errors.UniqueViolation as exc:
-        replay = db.get_operation_by_idempotency_key(clean_idempotency_key)
+        replay = operations_repo.get_operation_by_idempotency_key(clean_idempotency_key)
         if replay and replay.get("kind") == "asset_card_build_batch":
             job_ids = (replay.get("result") or {}).get("job_ids") or []
-            replay_jobs = [db.get_asset_card_build_job(str(job_id)) for job_id in job_ids]
+            replay_jobs = [build_jobs_repo.get_asset_card_build_job(str(job_id)) for job_id in job_ids]
             if all(replay_jobs):
                 return {"jobs": replay_jobs, "idempotent_replay": True}
         raise HTTPException(
@@ -295,14 +301,14 @@ def create_asset_card_build_jobs_batch(
 
 @asset_cards_router.get("/api/asset-cards/build-jobs/active")
 def active_asset_card_build_job() -> dict[str, Any]:
-    return {"job": db.get_active_asset_card_build_job()}
+    return {"job": build_jobs_repo.get_active_asset_card_build_job()}
 
 
 @asset_cards_router.get("/api/asset-cards/refresh-scan/templates")
 def asset_card_refresh_templates() -> dict[str, Any]:
     templates: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for task in db.list_scan_tasks():
+    for task in tasks_repo.list_scan_tasks():
         task_id = str(task.get("mp_task_id") or "")
         payload = task.get("payload")
         if task_id and not task.get("deleted_at") and isinstance(payload, dict) and payload.get("scope") and payload.get("profile"):
@@ -330,7 +336,7 @@ def refresh_asset_cards_bulk(
     """Queue bounded parallel refresh scans for all saved cards or only stale cards."""
     deps = ports()
     clean_key = idempotency_key if isinstance(idempotency_key, str) else None
-    replay = db.get_operation_by_idempotency_key(clean_key)
+    replay = operations_repo.get_operation_by_idempotency_key(clean_key)
     if replay:
         if replay.get("kind") != "asset_card_bulk_refresh":
             raise HTTPException(
@@ -350,7 +356,7 @@ def refresh_asset_cards_bulk(
     label = "Все карточки активов" if payload.selection == "all" else "Карточки старше порога свежести"
     if external():
         deps.require_mpvm()
-    operation = db.register_operation(
+    operation = operations_repo.register_operation(
         operation_id,
         execution_identity=binding() if external() else None,
         kind="asset_card_bulk_refresh",
@@ -392,9 +398,9 @@ def refresh_asset_card_by_scan(
     clean_key = idempotency_key if isinstance(idempotency_key, str) else None
     if forward():
         return invoke("refresh", payload, asset_id, clean_key)
-    replay = db.get_operation_by_idempotency_key(clean_key)
+    replay = operations_repo.get_operation_by_idempotency_key(clean_key)
     if replay and replay.get("kind") == "scan_postprocess":
-        run = db.get_scan_postprocess_run(replay["source_id"], include_items=True)
+        run = postprocess_repo.get_scan_postprocess_run(replay["source_id"], include_items=True)
         return {
             "status": "started",
             "task_id": run.get("mp_task_id") if run else None,
@@ -404,7 +410,7 @@ def refresh_asset_card_by_scan(
             "idempotent_replay": True,
         }
 
-    card = db.get_asset_card(asset_id)
+    card = cards_repo.get_asset_card(asset_id)
     if not card:
         raise HTTPException(status_code=404, detail="Asset card not found in local DB.")
     ip_text = str(card.get("ip_address") or "").strip()
@@ -419,7 +425,7 @@ def refresh_asset_card_by_scan(
             },
         ) from exc
 
-    active = db.get_active_asset_card_refresh(asset_id)
+    active = build_jobs_repo.get_active_asset_card_refresh(asset_id)
     if active:
         raise HTTPException(
             status_code=409,
@@ -458,7 +464,7 @@ def refresh_asset_card_by_scan(
         if not refresh_task_id:
             raise RuntimeError("Refresh scanner task id is unavailable.")
         if "run" not in postprocess_holder:
-            postprocess_holder["run"] = db.create_scan_postprocess_run(
+            postprocess_holder["run"] = postprocess_repo.create_scan_postprocess_run(
                 postprocess_run_id,
                 mp_task_id=refresh_task_id,
                 started_from=started_from,
@@ -470,7 +476,7 @@ def refresh_asset_card_by_scan(
 
     try:
         refresh_task_id = client.create_scanner_task(token, task_payload)
-        db.record_scan_task(
+        tasks_repo.record_scan_task(
             mp_task_id=refresh_task_id,
             payload=task_payload,
             status="asset_refresh_created",
@@ -519,7 +525,7 @@ def refresh_asset_card_by_scan(
         options["docker_dynamic_group"] = docker_group
     postprocess = ensure_refresh_postprocess_run(str(start_result["started_from"]))
     if created_before_start:
-        postprocess = db.get_scan_postprocess_run(postprocess_run_id) or postprocess
+        postprocess = postprocess_repo.get_scan_postprocess_run(postprocess_run_id) or postprocess
     if external():
         release_launch(postprocess_run_id)
     else:
@@ -547,7 +553,7 @@ def refresh_asset_card_by_scan(
 
 @asset_cards_router.get("/api/asset-cards/build-jobs/{job_id}")
 def asset_card_build_job(job_id: str) -> dict[str, Any]:
-    job = db.get_asset_card_build_job(job_id)
+    job = build_jobs_repo.get_asset_card_build_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Asset card build job not found.")
     return job
@@ -555,12 +561,12 @@ def asset_card_build_job(job_id: str) -> dict[str, Any]:
 
 @asset_cards_router.post("/api/asset-cards/build-jobs/{job_id}/cancel")
 def cancel_asset_card_build_job(job_id: str) -> dict[str, Any]:
-    current = db.get_asset_card_build_job(job_id)
+    current = build_jobs_repo.get_asset_card_build_job(job_id)
     if not current:
         raise HTTPException(status_code=404, detail="Asset card build job not found.")
     if current["status"] not in {"queued", "running", "cancelling"}:
         return current
-    job = db.request_asset_card_build_job_cancel(job_id) or current
+    job = build_jobs_repo.request_asset_card_build_job_cancel(job_id) or current
     ports().CONTAINER.operation_runner.cancellations.cancel("asset-card", job_id)
     log_event(
         "asset-card-build",
@@ -589,7 +595,7 @@ def local_asset_cards(
 
 @asset_cards_router.get("/api/asset-cards/{asset_id}/summary")
 def local_asset_card_summary(asset_id: str) -> dict[str, Any]:
-    card = db.get_asset_card_summary(asset_id)
+    card = cards_repo.get_asset_card_summary(asset_id)
     if not card:
         raise HTTPException(status_code=404, detail="Asset card not found in local DB.")
     return card
@@ -597,7 +603,7 @@ def local_asset_card_summary(asset_id: str) -> dict[str, Any]:
 
 @asset_cards_router.get("/api/asset-cards/{asset_id}/history")
 def local_asset_card_history(asset_id: str, limit: int = 20) -> dict[str, Any]:
-    return {"asset_id": asset_id, "items": db.get_asset_card_history(asset_id, limit=limit)}
+    return {"asset_id": asset_id, "items": cards_repo.get_asset_card_history(asset_id, limit=limit)}
 
 
 @asset_cards_router.get("/api/asset-cards/{asset_id}/configuration/tree")
@@ -606,7 +612,7 @@ def local_asset_card_configuration_tree(
     parent_path: str | None = None,
     limit: int = 200,
 ) -> dict[str, Any]:
-    tree = db.list_asset_card_configuration_tree(asset_id, parent_path=parent_path, limit=limit)
+    tree = tree_repo.list_asset_card_configuration_tree(asset_id, parent_path=parent_path, limit=limit)
     if tree is None:
         raise HTTPException(status_code=404, detail="Asset card not found in local DB.")
     return tree
@@ -620,7 +626,7 @@ def local_asset_card_configuration_detail(
     limit: int = 200,
     offset: int = 0,
 ) -> dict[str, Any]:
-    detail = db.get_asset_card_configuration_detail(asset_id, path=path, kind=kind, limit=limit, offset=offset)
+    detail = tree_repo.get_asset_card_configuration_detail(asset_id, path=path, kind=kind, limit=limit, offset=offset)
     if detail is None:
         raise HTTPException(status_code=404, detail="Asset card not found in local DB.")
     return detail
@@ -644,7 +650,7 @@ def local_asset_circl_matches(asset_id: str, additional_only: bool = False) -> d
 
 @asset_cards_router.get("/api/asset-cards/{asset_id}/vulnerabilities/groups")
 def local_asset_card_vulnerability_groups(asset_id: str) -> dict[str, Any]:
-    groups = db.list_asset_card_vulnerability_groups(asset_id)
+    groups = vulnerabilities_repo.list_asset_card_vulnerability_groups(asset_id)
     if groups is None:
         raise HTTPException(status_code=404, detail="Asset card not found in local DB.")
     return groups
@@ -659,7 +665,7 @@ def local_asset_card_vulnerability_findings(
     offset: int = 0,
 ) -> dict[str, Any]:
     try:
-        findings = db.list_asset_card_vulnerability_findings(
+        findings = vulnerabilities_repo.list_asset_card_vulnerability_findings(
             asset_id,
             source=source,
             collection_id=collection_id,
@@ -687,7 +693,7 @@ def local_asset_card(
 @asset_cards_router.put("/api/asset-cards/{asset_id}")
 def update_local_asset_card(asset_id: str, payload: AssetCardUpdateRequest) -> dict[str, Any]:
     deps = ports()
-    if not db.asset_card_exists(asset_id):
+    if not cards_repo.asset_card_exists(asset_id):
         raise HTTPException(status_code=404, detail="Asset card not found in local DB.")
 
     client, token = deps.require_mpvm()
@@ -706,7 +712,7 @@ def update_local_asset_card(asset_id: str, payload: AssetCardUpdateRequest) -> d
     except (MpVmApiError, requests.RequestException) as exc:
         raise http_error(exc) from exc
 
-    saved_card = db.upsert_asset_card(card)
+    saved_card = cards_repo.upsert_asset_card(card)
     if not saved_card:
         raise HTTPException(status_code=500, detail="Updated asset card could not be saved.")
     deps.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))
@@ -725,7 +731,7 @@ def update_local_asset_card(asset_id: str, payload: AssetCardUpdateRequest) -> d
 @asset_cards_router.delete("/api/asset-cards/{asset_id}")
 def delete_local_asset_card(asset_id: str) -> dict[str, Any]:
     deps = ports()
-    if not db.delete_asset_card(asset_id):
+    if not cards_repo.delete_asset_card(asset_id):
         raise HTTPException(status_code=404, detail="Asset card not found in local DB.")
     deps.capture_vulnerability_snapshot(
         "asset_card_delete",

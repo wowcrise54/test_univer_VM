@@ -8,8 +8,9 @@ from typing import Any
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
-from .. import db
 from ..core.ports import ApiAssetQueryPorts, Provider, unbound
+from ..repositories.asset_cards import presets as presets_repo
+from ..repositories.asset_cards import queries as queries_repo
 from .routers import asset_query_router
 from .schemas import AssetCardFieldQueryRequest, AssetCardPresetQueryRequest
 
@@ -26,7 +27,7 @@ def asset_card_query_fields(q: str | None = None, limit: int = 100) -> dict[str,
 @asset_query_router.get("/api/asset-card-query/presets")
 def asset_card_query_presets() -> dict[str, Any]:
     return {
-        "rows": db.list_asset_card_query_presets(),
+        "rows": presets_repo.list_asset_card_query_presets(),
         "execution": "local",
         "source": "asset_cards",
     }
@@ -39,7 +40,7 @@ def execute_asset_card_query_preset(
 ) -> dict[str, Any]:
     ports().start_asset_search_backfill()
     try:
-        return db.query_asset_card_preset(
+        return queries_repo.query_asset_card_preset(
             preset_id,
             software_name=payload.software_name,
             software_version_like=payload.software_version_like,
@@ -76,7 +77,7 @@ def execute_asset_card_query_preset_assets(
 ) -> dict[str, Any]:
     ports().start_asset_search_backfill()
     try:
-        return db.query_asset_card_preset_assets(
+        return queries_repo.query_asset_card_preset_assets(
             preset_id,
             software_name=payload.software_name,
             software_version=payload.software_version,
@@ -128,7 +129,7 @@ def asset_card_query(payload: AssetCardFieldQueryRequest) -> dict[str, Any]:
 @asset_query_router.post("/api/asset-card-query/export")
 def export_asset_card_query(payload: AssetCardFieldQueryRequest) -> Response:
     try:
-        first_page = db.query_asset_cards_by_fields(
+        first_page = queries_repo.query_asset_cards_by_fields(
             payload.query,
             sort_by=payload.sort_by,
             sort_dir=payload.sort_dir,
@@ -162,7 +163,7 @@ def export_asset_card_query(payload: AssetCardFieldQueryRequest) -> Response:
             offset += len(page["rows"])
             if not page["rows"] or offset >= page["total"]:
                 break
-            page = db.query_asset_cards_by_fields(
+            page = queries_repo.query_asset_cards_by_fields(
                 payload.query,
                 sort_by=payload.sort_by,
                 sort_dir=payload.sort_dir,

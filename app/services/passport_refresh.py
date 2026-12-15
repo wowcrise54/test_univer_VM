@@ -8,9 +8,9 @@ from typing import Any, cast
 
 from fastapi import BackgroundTasks
 
-from .. import db
 from ..core.ports import Provider, ServicesPassportRefreshPorts, unbound
 from ..repositories import passport_refresh
+from ..repositories.passports import detail_jobs as detail_jobs_repo
 
 ports: Provider[ServicesPassportRefreshPorts] = unbound
 
@@ -30,13 +30,13 @@ def _finish_pending_details(tasks: BackgroundTasks, status: str) -> None:
         job_id = task.kwargs.get("job_id")
         if not isinstance(job_id, str) or not job_id:
             continue
-        current = db.get_vulnerability_passport_detail_job(job_id)
+        current = detail_jobs_repo.get_vulnerability_passport_detail_job(job_id)
         if not current or current["status"] not in {"queued", "cancelling"}:
             continue
         event = task.kwargs.get("cancel_event")
         if isinstance(event, threading.Event):
             event.set()
-        db.finish_vulnerability_passport_detail_job(
+        detail_jobs_repo.finish_vulnerability_passport_detail_job(
             job_id, status=status, message="Parent refresh stopped before detail start.",
         )
         ports().CONTAINER.operation_runner.cancellations.remove("passport-detail", job_id)
@@ -45,7 +45,7 @@ def _finish_pending_details(tasks: BackgroundTasks, status: str) -> None:
 def _periodic_status(result: dict[str, Any], cancel_event: threading.Event) -> str:
     child = result.get("detail_job")
     if child:
-        child = db.get_vulnerability_passport_detail_job(child["job_id"])
+        child = detail_jobs_repo.get_vulnerability_passport_detail_job(child["job_id"])
         result["detail_job"] = child
     if cancel_event.is_set() or (child and child.get("status") == "cancelled"):
         return "cancelled"

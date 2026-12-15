@@ -34,19 +34,36 @@ class WorkerConnection(HTTPConnection):
         self.sock.settimeout(7200)
 
 
-def invoke(action: str, payload: BaseModel, target: str = "", key: str | None = None) -> dict[str, Any]:
+def invoke(action: str, payload: BaseModel, target: str = "", key: str | None = None,
+           *, defer_start: bool = False) -> dict[str, Any]:
     """Only validated application DTOs and a pinned identity travel over the private socket."""
     from .personal_sessions import ReconnectRequired, read
 
     principal = current.get()
     if not principal or not read(principal):
         raise ReconnectRequired()
+    if action == "start" and defer_start and key:
+        from .deferred_scan import queued_scan
+
+        existing = queued_scan(target, payload, key, create=False)
+        if existing:
+            return existing
     body = json.dumps({
         "user_id": principal.user_id, "binding": principal.binding, "trace": current_trace_id(),
         "payload": payload.model_dump(mode="json"), "target": target, "key": key,
     })
     conn = WorkerConnection("localhost")
     try:
+        try:
+            conn.connect()
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+            if action != "start" or not defer_start:
+                raise
+            from .deferred_scan import queued_scan
+
+            queued = queued_scan(target, payload, key, create=True)
+            assert queued is not None
+            return queued
         conn.request("POST", f"/{action}", body, {"Content-Type": "application/json"})
         response = conn.getresponse()
         data = json.loads(response.read())

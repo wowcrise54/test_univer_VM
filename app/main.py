@@ -12,7 +12,6 @@ import re
 import threading
 import time
 import uuid
-from sys import modules
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import asynccontextmanager
 from contextvars import copy_context
@@ -462,70 +461,71 @@ from .mpvm_client import (
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
-EXPORTS_DIR = Path(os.getenv("MPVM_EXPORTS_DIR", "exports"))
-SAMPLE_CSV = Path("host_software_vulnerabilities_10.104.103.0_24.csv")
+from .bootstrap import runtime
+from .api.imports_exports import decode_csv_bytes
+
+# Public aliases retained for existing imports.
+EXPORTS_DIR = runtime.EXPORTS_DIR
+SAMPLE_CSV = runtime.SAMPLE_CSV
+SETTINGS = runtime.SETTINGS
+BACKGROUND_REQUEST_LIMIT = runtime.BACKGROUND_REQUEST_LIMIT
+ASSET_CARD_REQUEST_WORKERS = runtime.ASSET_CARD_REQUEST_WORKERS
+SCAN_POSTPROCESS_WORKERS = runtime.SCAN_POSTPROCESS_WORKERS
+ASSET_CARD_REFRESH_WORKERS = runtime.ASSET_CARD_REFRESH_WORKERS
+SCAN_ASSET_PROCESS_WORKERS = runtime.SCAN_ASSET_PROCESS_WORKERS
+SCAN_TARGET_RESOLUTION_WORKERS = runtime.SCAN_TARGET_RESOLUTION_WORKERS
+RECONCILIATION_WORKERS = runtime.RECONCILIATION_WORKERS
+PASSPORT_DETAIL_WORKERS = runtime.PASSPORT_DETAIL_WORKERS
+PASSPORT_DETAIL_TTL_HOURS = runtime.PASSPORT_DETAIL_TTL_HOURS
+PASSPORT_DETAIL_DB_BATCH_SIZE = runtime.PASSPORT_DETAIL_DB_BATCH_SIZE
+ASSET_METADATA_TTL_SECONDS = runtime.ASSET_METADATA_TTL_SECONDS
+SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS = runtime.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
+SCAN_ASSET_RESOLUTION_POLL_SECONDS = runtime.SCAN_ASSET_RESOLUTION_POLL_SECONDS
+SCAN_ASSET_REMOVAL_TIMEOUT_SECONDS = runtime.SCAN_ASSET_REMOVAL_TIMEOUT_SECONDS
+SCAN_ASSET_REMOVAL_POLL_SECONDS = runtime.SCAN_ASSET_REMOVAL_POLL_SECONDS
+DOCKER_DYNAMIC_GROUP_ITERATIONS = runtime.DOCKER_DYNAMIC_GROUP_ITERATIONS
+DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS = runtime.DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS
+DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS = runtime.DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS
+DOCKER_DYNAMIC_GROUP_POLL_SECONDS = runtime.DOCKER_DYNAMIC_GROUP_POLL_SECONDS
+DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS = runtime.DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS
+DOCKER_DYNAMIC_GROUP_PARENT_ID = runtime.DOCKER_DYNAMIC_GROUP_PARENT_ID
+DOCKER_DYNAMIC_GROUP_PREDICATE = runtime.DOCKER_DYNAMIC_GROUP_PREDICATE
+CONTAINER = runtime.CONTAINER
+SESSION = runtime.SESSION
+AUTOMATION_REPOSITORY = runtime.AUTOMATION_REPOSITORY
+MPVM_ENV_CONNECT_LOCK = runtime.MPVM_ENV_CONNECT_LOCK
+MPVM_ENV_CONNECT_BACKOFF_SECONDS = runtime.MPVM_ENV_CONNECT_BACKOFF_SECONDS
+BACKGROUND_REQUEST_SEMAPHORE = runtime.BACKGROUND_REQUEST_SEMAPHORE
+ASSET_CARD_REFRESH_SEMAPHORE = runtime.ASSET_CARD_REFRESH_SEMAPHORE
+ASSET_CARD_BUILD_WORKERS = runtime.ASSET_CARD_BUILD_WORKERS
+ASSET_CARD_BUILD_SEMAPHORE = runtime.ASSET_CARD_BUILD_SEMAPHORE
+ASSET_METADATA_CACHE = runtime.ASSET_METADATA_CACHE
+ASSET_METADATA_INFLIGHT = runtime.ASSET_METADATA_INFLIGHT
+ASSET_METADATA_CACHE_LOCK = runtime.ASSET_METADATA_CACHE_LOCK
+PASSPORT_SYNC_SCHEDULER = runtime.PASSPORT_SYNC_SCHEDULER
+PUBLIC_API_PATHS = runtime.PUBLIC_API_PATHS
+AUDITED_PERMISSIONS = runtime.AUDITED_PERMISSIONS
+startup = runtime.startup
+shutdown = runtime.shutdown
+get_automation_service = runtime.get_automation_service
+automation_service_account_ready = runtime.automation_service_account_ready
+resume_connected_workflows = runtime.resume_connected_workflows
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"MPVM_ENV_CONNECT_ERROR", "MPVM_ENV_CONNECT_RETRY_AFTER", "DATABASE_STARTUP_ERROR"}:
+        return getattr(runtime.state, name)
+    if name == "AUTOMATION_SERVICE":
+        return runtime.AUTOMATION_SERVICE
+    raise AttributeError(name)
+
+
 def env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
     try:
         value = int(os.getenv(name, str(default)))
     except ValueError:
         value = default
     return max(minimum, min(maximum, value))
-
-
-SETTINGS = get_settings()
-BACKGROUND_REQUEST_LIMIT = min(32, SETTINGS.background_request_limit)
-ASSET_CARD_REQUEST_WORKERS = min(
-    BACKGROUND_REQUEST_LIMIT,
-    min(20, SETTINGS.asset_card_request_workers),
-)
-SCAN_POSTPROCESS_WORKERS = min(10, SETTINGS.scan_postprocess_workers)
-ASSET_CARD_REFRESH_WORKERS = min(10, SETTINGS.asset_card_refresh_workers, SCAN_POSTPROCESS_WORKERS)
-SCAN_ASSET_PROCESS_WORKERS = min(4, SETTINGS.scan_asset_process_workers)
-SCAN_TARGET_RESOLUTION_WORKERS = min(4, SETTINGS.scan_target_resolution_workers)
-RECONCILIATION_WORKERS = min(4, SETTINGS.reconciliation_workers)
-PASSPORT_DETAIL_WORKERS = min(
-    BACKGROUND_REQUEST_LIMIT,
-    min(32, SETTINGS.passport_detail_workers),
-)
-PASSPORT_DETAIL_TTL_HOURS = min(8760, SETTINGS.passport_detail_ttl_hours)
-PASSPORT_DETAIL_DB_BATCH_SIZE = 100
-ASSET_METADATA_TTL_SECONDS = min(86400, SETTINGS.asset_metadata_ttl_seconds)
-SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS = min(3600, SETTINGS.scan_asset_resolution_timeout_seconds)
-SCAN_ASSET_RESOLUTION_POLL_SECONDS = min(300, SETTINGS.scan_asset_resolution_poll_seconds)
-SCAN_ASSET_REMOVAL_TIMEOUT_SECONDS = min(7200, SETTINGS.scan_asset_removal_timeout_seconds)
-SCAN_ASSET_REMOVAL_POLL_SECONDS = min(300, SETTINGS.scan_asset_removal_poll_seconds)
-DOCKER_DYNAMIC_GROUP_ITERATIONS = min(10, SETTINGS.docker_dynamic_group_iterations)
-DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS = min(300, SETTINGS.docker_dynamic_group_settle_seconds)
-DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS = min(900, SETTINGS.docker_dynamic_group_timeout_seconds)
-DOCKER_DYNAMIC_GROUP_POLL_SECONDS = min(60, SETTINGS.docker_dynamic_group_poll_seconds)
-DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS = min(86400, SETTINGS.docker_dynamic_group_retention_seconds)
-DOCKER_DYNAMIC_GROUP_PARENT_ID = "00000000-0000-0000-0000-000000000002"
-DOCKER_DYNAMIC_GROUP_PREDICATE = "(ImageSet)"
-CONTAINER = AppContainer(SETTINGS)
-SESSION = CONTAINER.session
-AUTOMATION_REPOSITORY = AutomationRepository()
-AUTOMATION_SERVICE: AutomationService | None = None
-DATABASE_STARTUP_ERROR: str | None = None
-MPVM_ENV_CONNECT_LOCK = threading.Lock()
-MPVM_ENV_CONNECT_RETRY_AFTER = 0.0
-MPVM_ENV_CONNECT_BACKOFF_SECONDS = 30.0
-# Last reason the .env auto-connect failed; surfaced by /api/session so the UI
-# does not silently show "disconnected" while the cause is only in the logs.
-MPVM_ENV_CONNECT_ERROR: str | None = None
-BACKGROUND_REQUEST_SEMAPHORE = CONTAINER.background_request_semaphore
-ASSET_CARD_REFRESH_SEMAPHORE = CONTAINER.asset_card_refresh_semaphore
-ASSET_CARD_BUILD_WORKERS = 2
-ASSET_CARD_BUILD_SEMAPHORE = threading.BoundedSemaphore(ASSET_CARD_BUILD_WORKERS)
-ASSET_METADATA_CACHE = CONTAINER.asset_metadata_cache
-ASSET_METADATA_INFLIGHT = CONTAINER.asset_metadata_inflight
-ASSET_METADATA_CACHE_LOCK = CONTAINER.asset_metadata_cache_lock
-asset_card_builder_configure(
-    background_semaphore=BACKGROUND_REQUEST_SEMAPHORE,
-    metadata_cache=ASSET_METADATA_CACHE,
-    metadata_inflight=ASSET_METADATA_INFLIGHT,
-    metadata_cache_lock=ASSET_METADATA_CACHE_LOCK,
-    metadata_ttl_seconds=ASSET_METADATA_TTL_SECONDS,
-)
 
 
 @asynccontextmanager
@@ -537,71 +537,8 @@ async def app_lifespan(_app: FastAPI):
         shutdown()
 
 
-def automation_service_account_ready() -> bool:
-    configured = bool(
-        SETTINGS.api_url
-        and (SETTINGS.access_token or (SETTINGS.username and SETTINGS.password and SETTINGS.client_secret))
-    )
-    return configured and SESSION.client is not None and SESSION.access_token is not None
-
-
-def get_automation_service() -> AutomationService:
-    global AUTOMATION_SERVICE
-    if AUTOMATION_SERVICE is None:
-        AUTOMATION_SERVICE = AutomationService(
-            AUTOMATION_REPOSITORY,
-            CONTAINER.operation_runner,
-            SETTINGS,
-            execute_automation_step,
-            automation_service_account_ready,
-            lambda: CONTAINER.services.remediation.ensure_daily_digest(
-                webhook_enabled=bool(SETTINGS.automation_webhook_url)
-            ),
-        )
-    return AUTOMATION_SERVICE
-
-
-PASSPORT_SYNC_SCHEDULER = PassportSyncScheduler(
-    settings=SETTINGS,
-    runner=CONTAINER.operation_runner,
-    ready=mpvm_session_connected,
-    execute=run_periodic_vulnerability_passport_refresh_job,
-)
-
-
-def shutdown() -> None:
-    CONTAINER.database_recovery.stop()
-    if AUTOMATION_SERVICE is not None:
-        AUTOMATION_SERVICE.stop_scheduler()
-    PASSPORT_SYNC_SCHEDULER.stop()
-    CONTAINER.shutdown()
-    db.close_connection_pool()
-    log_event("app", "app.shutdown.completed", active_operations=CONTAINER.operation_runner.active_count())
-
-
 app = create_app(static_dir=STATIC_DIR, lifespan=app_lifespan, cors_origins=SETTINGS.cors_origins)
 app.state.container = CONTAINER
-
-
-PUBLIC_API_PATHS = {
-    "/api/auth/login",
-    "/api/auth/bootstrap-status",
-    "/api/health",
-    "/api/live",
-    "/api/ready",
-    # Authenticated by MPVM_METRICS_TOKEN inside the handler (404 when unset).
-    "/api/metrics",
-}
-AUDITED_PERMISSIONS = {
-    "security.users.manage", "security.roles.manage", "connection.manage",
-    "remediation.policy", "diagnostics.read", "operations.clear",
-    # Write permissions: who started, stopped, retried or changed what.
-    # task_presets.manage and tasks.team are audited in their own handlers.
-    "tasks.manage", "tasks.execute", "operations.cancel", "operations.retry",
-    "remediation.manage", "risk.manage", "asset_groups.manage",
-    "asset_cards.manage", "asset_cards.build", "passports.manage",
-    "automations.manage", "automations.execute", "imports_exports.manage",
-}
 
 
 app.middleware("http")(application_auth_middleware)
@@ -616,84 +553,12 @@ app.exception_handler(HTTPException)(structured_http_error)
 app.exception_handler(RequestValidationError)(structured_validation_error)
 
 
-def startup() -> None:
-    global DATABASE_STARTUP_ERROR
-    CONTAINER.start()
-    log_event("app", "app.startup.started", process_id=os.getpid())
-
-    from .services.startup import database_startup_steps
-
-    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    configure_session_from_env()
-    CONTAINER.database_recovery.configure(database_startup_steps(modules[__name__]))
-    state = CONTAINER.database_recovery.check()
-    DATABASE_STARTUP_ERROR = None if state["ready"] else state.get("reason", "RecoveryPending")
-    CONTAINER.database_recovery.start()
-    scan_log(
-        logging.INFO,
-        "worker_limits",
-        scan_postprocess_workers=SCAN_POSTPROCESS_WORKERS,
-        scan_asset_process_workers=SCAN_ASSET_PROCESS_WORKERS,
-        scan_target_resolution_workers=SCAN_TARGET_RESOLUTION_WORKERS,
-        reconciliation_workers=RECONCILIATION_WORKERS,
-        asset_card_request_workers=ASSET_CARD_REQUEST_WORKERS,
-        asset_card_refresh_workers=ASSET_CARD_REFRESH_WORKERS,
-    )
-    log_event(
-        "app",
-        "app.startup.completed",
-        database_ready=DATABASE_STARTUP_ERROR is None,
-        connected=SESSION.client is not None and SESSION.access_token is not None,
-    )
-
-
 app.exception_handler(psycopg.Error)(database_error_handler)
 
 
 @app.get("/")
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
-
-
-def resume_connected_workflows() -> None:
-    resume_scan_postprocess_runs()
-    CONTAINER.services.vm_workflows.resume()
-
-
-def decode_csv_bytes(content: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "cp1251"):
-        try:
-            return content.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return content.decode("utf-8", errors="replace")
-
-
-CONTAINER.services.task_presets.configure(
-    lookups_provider=mpvm_lookups,
-    groups_provider=lambda: _mpvm_call(lambda client, token: client.get_asset_group_hierarchy(token)),
-)
-CONTAINER.services.team_tasks.configure(
-    create_remote=lambda payload: _mpvm_call(lambda client, token: client.create_scanner_task(token, payload)),
-    update_remote=lambda task_id, payload: _mpvm_call(
-        lambda client, token: client.update_scanner_task(token, task_id, payload),
-    ),
-    start_task=start_team_scanner_task,
-    stop_task=stop_team_scanner_task,
-    delete_task=lambda task_id, key: delete_scanner_task_idempotent(
-        task_id, DeleteScannerTaskRequest(mode="auto"), key,
-    ),
-)
-
-
-CONTAINER.services.vm_workflows.configure(
-    scan_starter=start_vm_scan_child,
-    verification_starter=start_vm_verification_children,
-    operation_canceller=cancel_operation,
-    status_provider=system_status,
-    task_provider=CONTAINER.services.tasks.list,
-    operation_provider=lambda: db.list_operations(limit=200, sync_sources=True),
-)
 
 
 for api_router in API_ROUTERS:
@@ -713,7 +578,4 @@ from mcp_server.embed import install_embedded_mcp  # noqa: E402
 
 from .services.mcp_tokens import McpTokenAuthenticator  # noqa: E402
 
-from .wiring import bind_ports  # noqa: E402
-
-bind_ports(modules[__name__])
 install_embedded_mcp(app, authenticator=McpTokenAuthenticator())

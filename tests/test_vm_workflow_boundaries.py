@@ -4,7 +4,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app import db
 from app.services.vm_workflows import VmWorkflowService
 
 
@@ -210,7 +209,7 @@ def test_monitor_tolerates_missing_operation_then_reconciles_saved_terminal_resu
     state.workflow["request"] = {}
     child = {"operation_id": "child", "status": "completed", "progress_percent": 100}
     lookup = MagicMock(side_effect=[None, child])
-    monkeypatch.setattr(db, "get_operation", lookup)
+    monkeypatch.setattr("app.repositories.operations.get_operation", lookup)
     token = MagicMock()
     token.is_set.return_value = False
     state.service._monitor("wf-1", ["child"], token)
@@ -225,7 +224,7 @@ def test_monitor_waits_for_every_child_and_uses_all_children_as_progress_denomin
     state.workflow["request"] = {"options": {"reconcile": False}}
     first = {"operation_id": "one", "status": "completed", "progress_percent": 100}
     second = {"operation_id": "two", "status": "failed", "progress_percent": 100}
-    monkeypatch.setattr(db, "get_operation", MagicMock(side_effect=[first, None, first, second]))
+    monkeypatch.setattr("app.repositories.operations.get_operation", MagicMock(side_effect=[first, None, first, second]))
     token = MagicMock()
     token.is_set.return_value = False
     state.service._monitor("wf-1", ["one", "two"], token)
@@ -307,7 +306,7 @@ def test_cancellation_still_sets_the_local_token_without_an_operation_canceller(
 @pytest.mark.parametrize("wait_signaled", [False, True])
 def test_monitor_cancels_after_waiting_for_an_unknown_child(workflow_service, monkeypatch, wait_signaled):
     state = workflow_service
-    monkeypatch.setattr(db, "get_operation", MagicMock(return_value=None))
+    monkeypatch.setattr("app.repositories.operations.get_operation", MagicMock(return_value=None))
     token = MagicMock()
     token.is_set.return_value = False
 
@@ -326,7 +325,7 @@ def test_persisted_cancellation_stops_monitor_even_without_a_signaled_token(work
     state = workflow_service
     state.workflow["cancel_requested"] = True
     lookup = MagicMock()
-    monkeypatch.setattr(db, "get_operation", lookup)
+    monkeypatch.setattr("app.repositories.operations.get_operation", lookup)
     token = MagicMock(is_set=MagicMock(return_value=False))
     state.service._monitor("wf-1", ["child"], token)
     assert state.workflow["status"] == "cancelled"
@@ -357,9 +356,7 @@ def test_monitor_does_not_repeat_unchanged_progress_updates(workflow_service, mo
     state = workflow_service
     state.workflow["steps"][2]["progress_percent"] = 100
     state.workflow["request"] = {"options": {"reconcile": False}}
-    monkeypatch.setattr(
-        db,
-        "get_operation",
+    monkeypatch.setattr("app.repositories.operations.get_operation",
         MagicMock(
             return_value={
                 "operation_id": "child",

@@ -6,15 +6,18 @@ import { VmManagementPage } from "../pages/VmManagementPage.jsx";
 
 vi.mock("../api/client.js", () => ({ api: vi.fn(), createIdempotencyKey: () => "key-1" }));
 
+const showAlert = vi.fn();
+
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={client}><VmManagementPage
     session={{ connected: true }} currentUser={{ permissions: ["operations.read", "tasks.read", "tasks.execute", "remediation.read", "remediation.manage", "risk.manage"] }}
-    showAlert={vi.fn()} onNavigate={vi.fn()} /></QueryClientProvider>);
+    showAlert={showAlert} onNavigate={vi.fn()} /></QueryClientProvider>);
 }
 
 beforeEach(() => {
   api.mockReset();
+  showAlert.mockClear();
   api.mockImplementation((path, options) => {
     if (path === "/api/vm/overview") return Promise.resolve({ active_workflows: 1, open_cases: 4, overdue_cases: 2, awaiting_verification: 1, asset_count: 10, attention: [], recent_workflows: [] });
     if (path === "/api/scanner-tasks") return Promise.resolve([{ mp_task_id: "task-1", payload: { name: "Production" } }]);
@@ -42,6 +45,7 @@ describe("VM Management", () => {
     expect(await screen.findByText("Проверка пройдена")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Запустить сканирование" }));
     await waitFor(() => expect(api).toHaveBeenCalledWith("/api/vm/workflows/scan", expect.objectContaining({ method: "POST" })));
+    await waitFor(() => expect(showAlert).toHaveBeenCalledWith("Сканирование поставлено в очередь.", "success"));
     expect(await screen.findByRole("dialog", { name: "Полное сканирование" })).toBeInTheDocument();
   });
 });

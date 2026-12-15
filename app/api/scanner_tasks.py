@@ -6,10 +6,11 @@ import psycopg
 import requests
 from fastapi import BackgroundTasks, Header, HTTPException
 
-from .. import db
 from ..core.ports import ApiScannerTasksPorts, Provider, unbound
 from ..mpvm.common import http_error
 from ..mpvm_client import MpVmApiError
+from ..repositories.scan_tasks import postprocess as postprocess_repo
+from ..repositories.scan_tasks import tasks as tasks_repo
 from ..services.execution_mode import forward, invoke
 from ..services.scanner_task_launch import (
     _start_scanner_task_request,
@@ -39,7 +40,7 @@ def local_scanner_tasks() -> list[dict[str, Any]]:
 
 @tasks_router.get("/api/scanner-tasks/{task_id}/results")
 def scanner_task_results(task_id: str) -> dict[str, Any]:
-    local_task = db.get_scan_task(task_id)
+    local_task = tasks_repo.get_scan_task(task_id)
     if not local_task:
         raise HTTPException(status_code=404, detail="Local scanner task not found.")
 
@@ -92,7 +93,7 @@ def create_scanner_task(payload: ScannerTaskRequest) -> dict[str, Any]:
     task_payload = scanner_task_payload(payload)
     try:
         mp_task_id = client.create_scanner_task(token, task_payload)
-        return db.record_scan_task(
+        return tasks_repo.record_scan_task(
             mp_task_id=mp_task_id,
             payload=task_payload,
             status="created",
@@ -108,7 +109,7 @@ def update_scanner_task(task_id: str, payload: ScannerTaskRequest) -> dict[str, 
     task_payload = scanner_task_payload(payload)
     try:
         response = client.update_scanner_task(token, task_id, task_payload)
-        return db.record_scan_task(
+        return tasks_repo.record_scan_task(
             mp_task_id=task_id,
             payload=task_payload,
             status="updated",
@@ -123,7 +124,7 @@ def validate_scanner_task(task_id: str) -> dict[str, Any]:
     client, token = ports().require_mpvm()
     try:
         valid, error = client.validate_scanner_task(token, task_id)
-        db.update_scan_task_status(task_id, "valid" if valid else "validation_failed", {"error": error})
+        tasks_repo.update_scan_task_status(task_id, "valid" if valid else "validation_failed", {"error": error})
         return {"id": task_id, "valid": valid, "error": error}
     except (MpVmApiError, requests.RequestException) as exc:
         raise http_error(exc) from exc
@@ -176,7 +177,7 @@ def retry_false_precheck(
 
 @tasks_router.get("/api/scanner-tasks/{task_id}/postprocess-runs/latest")
 def latest_scanner_task_postprocess_run(task_id: str) -> dict[str, Any]:
-    run = db.get_latest_scan_postprocess_run(task_id, include_items=True)
+    run = postprocess_repo.get_latest_scan_postprocess_run(task_id, include_items=True)
     if not run:
         raise HTTPException(status_code=404, detail="Post-processing run not found.")
     return run
@@ -187,7 +188,7 @@ def stop_scanner_task(task_id: str) -> dict[str, Any]:
     client, token = ports().require_mpvm()
     try:
         response = client.stop_scanner_task(token, task_id)
-        db.update_scan_task_status(task_id, "stop_requested", response)
+        tasks_repo.update_scan_task_status(task_id, "stop_requested", response)
         return response
     except (MpVmApiError, requests.RequestException) as exc:
         raise http_error(exc) from exc

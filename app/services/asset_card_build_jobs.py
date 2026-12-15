@@ -5,7 +5,6 @@ import threading
 import time
 from typing import Any
 
-from .. import db
 from ..api.schemas import ASSET_CARD_MAX_DEPTH
 from ..core.ports import Provider, ServicesAssetCardBuildJobsPorts, unbound
 from ..diagnostics import (
@@ -20,6 +19,9 @@ from ..mpvm.docker_vulnerabilities import validate_docker_vulnerability_pdql
 from ..mpvm_client import DOCKER_VULNERABILITY_PDQL, AuthConfig
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..mpvm_lanes import background_call
+from ..repositories.asset_cards import build_jobs as build_jobs_repo
+from ..repositories.asset_cards import cards as cards_repo
+from ..repositories.scan_tasks import postprocess as postprocess_repo
 from ..services.asset_card_builder import AssetCardBuildCancelled, AssetCardRequestExecutor
 
 ports: Provider[ServicesAssetCardBuildJobsPorts] = unbound
@@ -136,7 +138,7 @@ def _run_asset_card_build_job(
                 if isinstance(card, dict) and isinstance(card.get("vulnerabilities"), dict)
                 else {}
             )
-            db.update_asset_card_build_job(
+            build_jobs_repo.update_asset_card_build_job(
                 job_id,
                 stage=stage,
                 progress_percent=progress_percent,
@@ -192,15 +194,15 @@ def _run_asset_card_build_job(
             request=redact(request),
             worker_limit=deps.ASSET_CARD_REQUEST_WORKERS,
         )
-        started = db.start_asset_card_build_job(job_id)
+        started = build_jobs_repo.start_asset_card_build_job(job_id)
         if not started:
-            current = db.get_asset_card_build_job(job_id)
+            current = build_jobs_repo.get_asset_card_build_job(job_id)
             if current and current.get("cancel_requested"):
                 cancel_event.set()
             else:
                 return
         if cancel_event.is_set():
-            db.finish_asset_card_build_job(
+            build_jobs_repo.finish_asset_card_build_job(
                 job_id,
                 status="cancelled",
                 stage="cancelled",
@@ -234,15 +236,15 @@ def _run_asset_card_build_job(
         if cancel_event.is_set():
             raise AssetCardBuildCancelled("Cancelled before saving.")
         set_stage("saving", card=card)
-        saved = db.upsert_asset_card(card)
+        saved = cards_repo.upsert_asset_card(card)
         if not saved:
             raise RuntimeError("Asset card could not be saved.")
         canonical_asset_id = str(saved["asset_id"])
         if canonical_asset_id != str(request["asset_id"]) and request.get("parent_operation_id"):
-            db.rebind_scan_postprocess_asset(job_id, canonical_asset_id)
+            postprocess_repo.rebind_scan_postprocess_asset(job_id, canonical_asset_id)
         deps.CONTAINER.services.remediation.reconcile_asset(canonical_asset_id)
         set_stage("completed", card=card)
-        db.finish_asset_card_build_job(
+        build_jobs_repo.finish_asset_card_build_job(
             job_id,
             status="completed",
             stage="completed",
@@ -258,7 +260,7 @@ def _run_asset_card_build_job(
             stats=card.get("stats"),
         )
     except AssetCardBuildCancelled as exc:
-        db.finish_asset_card_build_job(
+        build_jobs_repo.finish_asset_card_build_job(
             job_id,
             status="cancelled",
             stage="cancelled",
@@ -272,7 +274,7 @@ def _run_asset_card_build_job(
             duration_ms=round((time.perf_counter() - build_started_at) * 1000, 2),
         )
     except Exception as exc:
-        db.finish_asset_card_build_job(
+        build_jobs_repo.finish_asset_card_build_job(
             job_id,
             status="failed",
             stage="failed",

@@ -1,33 +1,44 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .. import auth
+from ..persistence import schema
+from ..repositories import operations as operations_repo
+from ..repositories import passport_refresh
+from ..repositories.asset_cards import build_jobs as build_jobs_repo
 from ..repositories.jobs import submit_singleton
+from ..repositories.passports import detail_jobs as detail_jobs_repo
+from ..repositories.scan_tasks import postprocess as postprocess_repo
+from . import asset_search_backfill, scan_postprocess
 from .execution_mode import external
 from .personal_sessions import resume_personal
 
+if TYPE_CHECKING:
+    from ..bootstrap import Application
 
-def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
+
+def database_startup_steps(runtime: Application) -> list[tuple[str, Callable[[], Any]]]:
     """Compatibility wiring for existing use cases, in dependency order.
 
     Each completed stage is checkpointed by DatabaseRecovery. Keeping scheduler
     activation last prevents it from observing partially initialized state.
     """
     steps: list[tuple[str, Callable[[], Any]]] = [
-        ("migrations", lambda: runtime.db.init_db()),
-        ("rbac", lambda: runtime.app_auth.ensure_rbac_catalog()),
-        ("bootstrap", lambda: runtime.app_auth.ensure_bootstrap_admin(
+        ("migrations", lambda: schema.init_db()),
+        ("rbac", lambda: auth.ensure_rbac_catalog()),
+        ("bootstrap", lambda: auth.ensure_bootstrap_admin(
             runtime.SETTINGS.bootstrap_admin_username,
             runtime.SETTINGS.bootstrap_admin_password,
             runtime.SETTINGS.bootstrap_admin_display_name,
         )),
-        ("passport_jobs", lambda: runtime.db.interrupt_active_vulnerability_passport_detail_jobs()),
-        ("passport_refresh", lambda: runtime.passport_refresh.interrupt_active()),
-        ("card_jobs", lambda: runtime.db.interrupt_active_asset_card_build_jobs()),
-        ("postprocess_leases", lambda: runtime.db.release_scan_postprocess_leases()),
-        ("operations", lambda: runtime.db.sync_operations_from_sources()),
-        ("stale_operations", lambda: runtime.db.interrupt_stale_operations()),
+        ("passport_jobs", lambda: detail_jobs_repo.interrupt_active_vulnerability_passport_detail_jobs()),
+        ("passport_refresh", lambda: passport_refresh.interrupt_active()),
+        ("card_jobs", lambda: build_jobs_repo.interrupt_active_asset_card_build_jobs()),
+        ("postprocess_leases", lambda: postprocess_repo.release_scan_postprocess_leases()),
+        ("operations", lambda: operations_repo.sync_operations_from_sources()),
+        ("stale_operations", lambda: operations_repo.interrupt_stale_operations()),
         ("snapshot", lambda: runtime.CONTAINER.services.vulnerabilities.ensure_baseline()),
         # Walks every asset one by one; the API does not need it to start serving.
         ("remediation", lambda: submit_singleton(
@@ -36,8 +47,8 @@ def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
         ("digest", lambda: runtime.CONTAINER.services.remediation.ensure_daily_digest(
             webhook_enabled=bool(runtime.SETTINGS.automation_webhook_url),
         )),
-        ("backfill", lambda: runtime.start_asset_search_backfill(strict=True)),
-        ("postprocess_resume", lambda: runtime.resume_scan_postprocess_runs(strict=True)),
+        ("backfill", lambda: asset_search_backfill.start_asset_search_backfill(strict=True)),
+        ("postprocess_resume", lambda: scan_postprocess.resume_scan_postprocess_runs(strict=True)),
         ("workflow_resume", lambda: runtime.CONTAINER.services.vm_workflows.resume()),
         ("personal_resume", lambda: resume_personal(runtime.resume_connected_workflows)),
         ("automation_resume", lambda: runtime.get_automation_service().resume_runs()),
@@ -47,6 +58,6 @@ def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
     ]
     if external():
         delegated = {"card_jobs", "postprocess_leases", "postprocess_resume", "workflow_resume",
-                     "personal_resume", "automation_resume", "scheduler"}
+                     "personal_resume", "automation_resume", "scheduler", "passport_sync_scheduler"}
         return [step for step in steps if step[0] not in delegated]
     return steps

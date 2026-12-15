@@ -256,7 +256,6 @@ def load_asset_assessment(
 ) -> dict[str, Any] | None:
     schema.init_db()
     with connection.connect() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         saved = wazuh_match.read_assessment(conn, asset_id)
         if saved is None:
             return None

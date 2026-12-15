@@ -121,7 +121,7 @@ export function VmManagementPage({ session, currentUser, showAlert, onNavigate }
         method: "POST", headers: { "X-Idempotency-Key": createIdempotencyKey("vm-scan") },
         body: JSON.stringify({ task_id: taskId, options }),
       });
-      showAlert("Сканирование запущено.", "success");
+      showAlert(result.status === "queued" ? "Сканирование поставлено в очередь." : "Запрос на запуск принят.", "success");
       openWorkflow(result.workflow_id); setPreflight(null); await refresh();
     } catch (error) { showAlert(error.operatorMessage || error.message, "error"); }
     finally { setStarting(false); }

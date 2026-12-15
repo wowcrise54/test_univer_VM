@@ -8,6 +8,18 @@ from ..persistence.codecs import now_utc
 from ..persistence.connection import DATABASE_URL, connect
 
 
+def may_execute(user_id: int, binding: str, permission: str) -> bool:
+    with connect() as conn:
+        return bool(conn.execute("""
+            SELECT 1 FROM mpvm_personal_sessions s
+            JOIN app_users u ON u.id=s.user_id AND u.is_active
+            JOIN app_user_roles ur ON ur.user_id=u.id
+            JOIN app_role_permissions rp ON rp.role_id=ur.role_id
+            WHERE s.user_id=%s AND s.binding=%s AND rp.permission_key=%s
+            LIMIT 1
+        """, (user_id, binding, permission)).fetchone())
+
+
 def leader(role: str) -> psycopg.Connection[Any]:
     # Never return a session lock to the shared connection pool.
     conn = psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=5)

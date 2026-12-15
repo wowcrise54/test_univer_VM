@@ -14,11 +14,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 from croniter import croniter
 
-from .. import db
 from ..core.config import Settings
 from ..core.runtime import OperationRunner
 from ..mpvm_identity import current as current_principal
 from ..persistence import codecs
+from ..repositories import operations as operations_repo
 from ..services.execution_mode import external
 from .repository import AutomationRepository
 
@@ -215,7 +215,7 @@ class AutomationService:
         runbook = self.repository.get_runbook(runbook_id)
         if not runbook:
             raise ValueError("Runbook not found.")
-        db.register_operation(
+        operations_repo.register_operation(
             run["run_id"],
             kind="automation_run",
             source_id=run["run_id"],
@@ -251,7 +251,7 @@ class AutomationService:
                 context["steps"][item["step_id"]] = item.get("output") or {}
         warnings = 0
         self.repository.set_run_status(run_id, "running", current_step=0)
-        db.register_operation(
+        operations_repo.register_operation(
             run_id, kind="automation_run", source_id=run_id, status="running", stage="running", progress_percent=0
         )
         try:
@@ -260,7 +260,7 @@ class AutomationService:
                     continue
                 current = self.repository.get_run(run_id, include_steps=False)
                 if not current:
-                    db.register_operation(
+                    operations_repo.register_operation(
                         run_id,
                         kind="automation_run",
                         source_id=run_id,
@@ -345,7 +345,7 @@ class AutomationService:
                         return
                     warnings += 1
                 progress = round((index + 1) * 100 / max(1, len(definition.get("steps") or [])))
-                db.register_operation(
+                operations_repo.register_operation(
                     run_id,
                     kind="automation_run",
                     source_id=run_id,
@@ -382,7 +382,7 @@ class AutomationService:
     def _finish_run(self, run_id: str, status: str, context: dict[str, Any], error: str | None = None) -> None:
         self.repository.set_run_status(run_id, status, result=context, error=error)
         operation_status = "completed_with_errors" if status == "completed_with_warnings" else status
-        db.register_operation(
+        operations_repo.register_operation(
             run_id,
             kind="automation_run",
             source_id=run_id,

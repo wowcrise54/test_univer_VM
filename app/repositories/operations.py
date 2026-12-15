@@ -77,7 +77,7 @@ def register_operation(
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT(kind, source_id) DO UPDATE SET
                 worker_cancel = operations.worker_cancel OR
-                    (EXCLUDED.kind = 'asset_card_bulk_refresh' AND EXCLUDED.status = 'cancelling'),
+                    (EXCLUDED.kind IN ('asset_card_bulk_refresh','passport_catalog_refresh') AND EXCLUDED.status = 'cancelling'),
                 status = EXCLUDED.status,
                 stage = EXCLUDED.stage,
                 progress_percent = GREATEST(operations.progress_percent, EXCLUDED.progress_percent),
@@ -290,6 +290,7 @@ def interrupt_stale_operations(max_age_hours: float = STALE_OPERATION_HOURS) -> 
             SET status = 'interrupted', stage = 'interrupted', message = %s,
                 finished_at = COALESCE(finished_at, %s), updated_at = %s
             WHERE status = ANY(%s) AND updated_at < %s
+              AND NOT (kind IN ('passport_catalog_refresh','passport_detail_sync') AND execution_identity IS NOT NULL)
             RETURNING *
             """,
             (message, current, current, sorted(ACTIVE_OPERATION_STATUSES), cutoff),

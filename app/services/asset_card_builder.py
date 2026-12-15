@@ -46,7 +46,7 @@ from ..mpvm_identity import binding
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 
 # Process-wide resources owned by the application container. They are bound by
-# configure() when app.main builds the container; the placeholders keep the
+# configure() during application bootstrap; the placeholders keep the
 # module importable on its own.
 BACKGROUND_REQUEST_SEMAPHORE: Any = threading.BoundedSemaphore(1)
 ASSET_METADATA_CACHE: Any = {}

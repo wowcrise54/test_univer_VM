@@ -167,6 +167,8 @@ def save_assessment(conn: psycopg.Connection[dict[str, Any]], asset_id: str, res
 
 
 def read_assessment(conn: psycopg.Connection[dict[str, Any]], asset_id: str) -> dict[str, Any] | None:
+    """Start a read-only snapshot shared with the following passport lookups."""
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
     return conn.execute(
         """
         SELECT card.os_name, card.os_version, card.last_seen, assessment.checked_at, assessment.result,
