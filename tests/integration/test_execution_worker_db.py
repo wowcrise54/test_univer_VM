@@ -265,6 +265,8 @@ def test_leader_and_launch_barrier(test_db):
 
 
 def test_separate_process(users, tmp_path, monkeypatch):
+    from app.repositories import runtime_nodes
+
     (a, first), _ = users
     login(first, "alpha")
     monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
@@ -291,10 +293,11 @@ run("remote")
     process = subprocess.Popen([sys.executable, "-c", code, path])
     try:
         for _ in range(300):
-            if os.path.exists(path) or process.poll() is not None:
+            if process.poll() is not None or (os.path.exists(path) and "remote-worker" in runtime_nodes.execution_status()):
                 break
             time.sleep(0.1)
         assert process.poll() is None
+        assert runtime_nodes.execution_status()["remote-worker"]["state"] == "ok"
         response = first.post("/api/asset-cards/build", json={"asset_id": "synthetic"})
         assert response.status_code == 200, response.text
         assert response.json() == {"owner": a, "asset": "synthetic"}
@@ -304,3 +307,4 @@ run("remote")
     finally:
         process.terminate()
         assert process.wait(timeout=10) == 0
+    assert "remote-worker" not in runtime_nodes.execution_status()

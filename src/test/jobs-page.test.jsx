@@ -1,0 +1,120 @@
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { api } from "../api/client.js";
+import { JobsPage } from "../features/jobs/JobsPage.jsx";
+
+vi.mock("../api/client.js", () => ({ api: vi.fn() }));
+const data = {
+  nodes: { workers: 0, schedulers: 1, message: "Нет обработчиков" },
+  counts: { failed: 1 },
+  rows: [
+    {
+      id: 8,
+      state: "failed",
+      kind: "assessment",
+      version: "v1",
+      attempts: 5,
+      progress: 10,
+    },
+  ],
+};
+
+it("filters jobs without granting control to readers", async () => {
+  api.mockResolvedValue(data);
+  render(<JobsPage currentUser={{ permissions: ["security.jobs.read"] }} />);
+  expect(await screen.findByText("Нет обработчиков")).toBeTruthy();
+  expect(screen.queryByText("Повторить")).toBeNull();
+  fireEvent.click(screen.getByText("С ошибкой 1"));
+  expect(await screen.findByText(/Оценка актива/)).toBeTruthy();
+  expect(api).toHaveBeenLastCalledWith("/api/system/jobs?state=failed");
+});
+
+it.each([
+  ["failed", "Повторить", "Вернуть в очередь", "retry"],
+  ["running", "Отменить", "Отменить задание", "cancel"],
+])(
+  "confirms %s with the displayed version",
+  async (state, label, confirm, action) => {
+    api.mockResolvedValue({ ...data, rows: [{ ...data.rows[0], state }] });
+    render(
+      <JobsPage currentUser={{ permissions: ["security.jobs.manage"] }} />,
+    );
+    fireEvent.click(await screen.findByText(label));
+    api.mockRejectedValueOnce(new Error("Задание изменилось"));
+    fireEvent.click(within(screen.getByRole("dialog")).getByText(confirm));
+    expect(await screen.findByText("Задание изменилось")).toBeTruthy();
+    expect(api).toHaveBeenCalledWith("/api/system/jobs/8/" + action, {
+      method: "POST",
+      body: JSON.stringify({ expected_version: "v1" }),
+    });
+  },
+);
+
+it("shows only permitted sources and keeps execution monitoring read-only", async () => {
+  api.mockResolvedValue({
+    ...data,
+    executors: {
+      "remote-worker": { state: "delayed", seen_at: "2026-01-01T00:00:00Z" },
+    },
+  });
+  render(
+    <JobsPage
+      currentUser={{
+        permissions: ["security.jobs.manage", "automations.read"],
+      }}
+    />,
+  );
+  expect(await screen.findByText("remote-worker")).toBeTruthy();
+  expect(screen.getByText(/Задержка/)).toBeTruthy();
+  expect(screen.queryByText("Операции")).toBeNull();
+  api.mockResolvedValue({
+    ...data,
+    rows: [
+      {
+        id: "run1",
+        kind: "Сверка",
+        dry_run: true,
+        status: "failed",
+        current_step: 2,
+        updated_at: "2026-01-01T00:00:00Z",
+      },
+    ],
+  });
+  fireEvent.click(screen.getByText("Автоматизации"));
+  expect(await screen.findByText(/Сверка · Пробный запуск/)).toBeTruthy();
+  expect(screen.queryByText("Повторить")).toBeNull();
+  expect(screen.getByText("3")).toBeTruthy();
+  fireEvent.click(screen.getByText("Ошибка 1"));
+  expect(await screen.findByText("run1")).toBeTruthy();
+  expect(api).toHaveBeenLastCalledWith(
+    "/api/system/jobs?source=automations&status=failed",
+  );
+});
+
+it("pages operations independently from local jobs", async () => {
+  api.mockResolvedValue(data);
+  render(<JobsPage currentUser={{ permissions: ["operations.read"] }} />);
+  await screen.findByText(/Оценка актива/);
+  api.mockResolvedValue({
+    ...data,
+    more: true,
+    rows: [
+      {
+        id: "op1",
+        kind: "import",
+        status: "failed",
+        progress: 38,
+        updated_at: "2026-01-01T00:00:00Z",
+      },
+    ],
+  });
+  fireEvent.click(screen.getByText("Операции"));
+  expect(await screen.findByText("38%")).toBeTruthy();
+  fireEvent.click(screen.getByText("Далее"));
+  await screen.findByText("Назад");
+  expect(api).toHaveBeenLastCalledWith(
+    "/api/system/jobs?source=operations&offset=50",
+  );
+  fireEvent.click(screen.getByText("Локальная очередь"));
+  expect(api).toHaveBeenLastCalledWith("/api/system/jobs");
+});

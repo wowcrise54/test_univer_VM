@@ -89,6 +89,7 @@ class Application:
             "/api/metrics",
         }
         self.AUDITED_PERMISSIONS = {
+            "security.jobs.manage",
             "security.users.manage", "security.roles.manage", "connection.manage",
             "remediation.policy", "diagnostics.read", "operations.clear",
             # Write permissions: who started, stopped, retried or changed what.

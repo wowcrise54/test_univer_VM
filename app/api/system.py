@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated, Any, Literal
 
+from fastapi import HTTPException, Query, Request
+from pydantic import BaseModel
+
+from ..auth import effective_permissions
 from ..core.ports import ApiSystemPorts, Provider, unbound
 from ..mpvm_client import (
     ASSET_CARD_PDQL,
@@ -14,12 +18,47 @@ from ..mpvm_client import (
 )
 from ..mpvm_identity import current
 from ..persistence import circuit_breaker, connection
+from ..repositories import jobs, runtime_nodes
 from ..services import personal_sessions
-from ..services.job_runtime import worker_status
+from ..services.job_runtime import job_alerts, worker_status
 from ..services.mpvm_session import mpvm_session_connected
 from .routers import system_router
 
 ports: Provider[ApiSystemPorts] = unbound
+
+
+class JobCommand(BaseModel):
+    expected_version: str
+
+
+@system_router.get("/api/system/jobs/alerts")
+def background_alerts(request: Request) -> dict[str, Any]:
+    return job_alerts(effective_permissions(getattr(request.state, "user", None) or {}))
+
+
+@system_router.get("/api/system/jobs")
+def background_jobs(
+    request: Request,
+    source: Literal["local", "operations", "automations"] = "local",
+    status: Annotated[str | None, Query(max_length=80)] = None,
+    offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+    state: Literal["queued", "running", "failed", "cancelled", "done"] | None = None,
+    before: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
+) -> dict[str, Any]:
+    if source == "local":
+        result = jobs.dashboard(state, before)
+    else:
+        if f"{source}.read" not in effective_permissions(getattr(request.state, "user", None) or {}):
+            raise HTTPException(403, "Недостаточно прав для просмотра раздела.")
+        result = jobs.activity(source, status, offset)
+    return {**result, "nodes": worker_status(True), "executors": runtime_nodes.execution_status()}
+
+
+@system_router.post("/api/system/jobs/{job_id}/{action}")
+def control_job(job_id: int, action: Literal["cancel", "retry"], command: JobCommand) -> dict[str, bool]:
+    if not 0 < job_id < 2**63 or not jobs.control(job_id, action, command.expected_version):
+        raise HTTPException(409, "Задание изменилось или действие недоступно. Обновите список.")
+    return {"ok": True}
 
 
 @system_router.get("/api/health")

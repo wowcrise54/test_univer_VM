@@ -1,7 +1,7 @@
 """Local-only queue consumers. Never serialize MP VM sessions or credentials."""
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from os import getenv
 from threading import Event, Thread
 from time import monotonic
@@ -106,6 +106,26 @@ HANDLERS: dict[str, Callable[[jobs.Row, JobControl], None]] = {
     "backfill": backfill,
     "remediation": remediation,
 }
+
+
+def job_alerts(permissions: set[str]) -> jobs.Row:
+    counts = jobs.alert_counts(
+        operations="operations.read" in permissions,
+        automations="automations.read" in permissions,
+        since=(datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds"),
+    )
+    nodes = runtime_nodes.status()
+    executors = runtime_nodes.execution_status()
+    unavailable = {
+        role: executors.get(role, {}).get("state", "down")
+        for role in ("remote-worker", "automation-worker")
+        if executors.get(role, {}).get("state") != "ok"
+    }
+    if not nodes["workers"]:
+        unavailable["worker"] = "down"
+    if not nodes["leader"]:
+        unavailable["scheduler"] = "down"
+    return {"counts": counts, "unavailable": unavailable}
 
 
 def worker_status(ready: bool) -> jobs.Row:

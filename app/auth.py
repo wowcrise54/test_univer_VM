@@ -27,6 +27,8 @@ SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
 SYSTEM_ROLE_KEYS = {"admin", "operator", "viewer", "engineer_windows", "engineer_linux"}
 
 PERMISSIONS: dict[str, tuple[str, str]] = {
+    "security.jobs.read": ("Система", "Просмотр очереди фоновых заданий"),
+    "security.jobs.manage": ("Система", "Отмена и повтор фоновых заданий"),
     "system.read": ("Система", "Просмотр состояния и общих настроек"),
     "connection.read": ("Подключение", "Просмотр состояния подключения MP VM"),
     "connection.manage": ("Подключение", "Управление личным подключением MP VM"),

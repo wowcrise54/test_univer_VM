@@ -7,14 +7,16 @@ from concurrent.futures import Future
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import ValidationError
 
 from .api.schemas import VulnerabilityPassportQueryRequest
+from .job_settings import TIMING
 from .mpvm_identity import Principal, current
 from .persistence.schema import init_db
-from .repositories import execution, operations, passport_refresh
+from .repositories import execution, operations, passport_refresh, runtime_nodes
 from .repositories.asset_cards.build_jobs import finish_asset_card_build_job
 from .repositories.passports.detail_jobs import interrupt_active_vulnerability_passport_detail_jobs
 from .repositories.scan_tasks.postprocess import release_scan_postprocess_leases
@@ -193,7 +195,8 @@ def run(role: str) -> None:
             runtime.PASSPORT_SYNC_SCHEDULER.start()
         else:
             runtime.get_automation_service().start_scheduler()
-        started = time.monotonic()
+        node = uuid4()
+        started = next_heartbeat = time.monotonic()
         while not stop.is_set():
             owner.execute("SELECT 1")
             consumer.reap()
@@ -204,10 +207,14 @@ def run(role: str) -> None:
             if listener and not listener.is_alive():
                 raise RuntimeError("Execution socket stopped")
             if not server or server.started:
+                if time.monotonic() >= next_heartbeat:
+                    runtime_nodes.heartbeat(node, f"{role}-worker")
+                    next_heartbeat = time.monotonic() + TIMING.heartbeat
                 HEARTBEAT.touch()
             elif time.monotonic() - started > 30:
                 raise RuntimeError("Execution socket did not start")
             stop.wait(2)
+        runtime_nodes.resign(node)
         # Keep the leadership lock until all process-local executors stop.
         if server:
             server.should_exit = True

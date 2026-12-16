@@ -16,6 +16,8 @@ import { useRouter } from "./router.js";
 import { useTheme } from "./theme.jsx";
 import { AuthGate } from "../features/auth/AuthGate.jsx";
 import { UsersPage } from "../features/auth/UsersPage.jsx";
+import { JobAlerts } from "../features/notifications/JobAlerts.jsx";
+import { JobsPage } from "../features/jobs/JobsPage.jsx";
 import { VmManagementPage } from "../pages/VmManagementPage.jsx";
 import { AssetGroupsPage } from "../pages/AssetGroupsPage.jsx";
 import { TeamTasksPage } from "../features/team-tasks/TeamTasksPage.jsx";
@@ -102,6 +104,9 @@ function AppShell({ navigate, path, search, route, auth }) {
           onNavigate={navigate}
           currentUser={auth.user}
         />
+        {auth.user?.permissions?.includes("security.jobs.read") && (
+          <JobAlerts key={auth.user.id} onNavigate={navigate} />
+        )}
         <AlertStack alerts={appData.alerts} onDismiss={appData.dismissAlert} />
         <ActivePage
           key={`${activeRouteId}:${search}`}
@@ -164,6 +169,9 @@ function ActivePage({ routeId, ...props }) {
   }
   if (routeId === "task-presets") {
     return <TaskPresetsPage showAlert={props.showAlert} />;
+  }
+  if (routeId === "jobs") {
+    return <JobsPage currentUser={props.currentUser} />;
   }
   if (routeId === "users") {
     return (

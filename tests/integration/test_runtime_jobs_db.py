@@ -9,6 +9,20 @@ from app.repositories import jobs
 from app.services import job_runtime
 
 
+def test_alert_window_and_manual_retry(test_db):
+    with connect() as conn:
+        key = jobs.enqueue(conn, "test", "retry", {})
+        conn.execute("""
+            UPDATE runtime_jobs SET state='failed',attempts=5,finished_at=now()-interval '25 hours',
+                errors=jsonb_build_array(jsonb_build_object('error','lease_expired')) WHERE id=%s
+        """, (key,))
+    assert not any(job_runtime.job_alerts(set())["counts"].values())
+    assert jobs.control(key, "retry", jobs.dashboard("failed", None)["rows"][0]["version"])
+    assert not any(job_runtime.job_alerts(set())["counts"].values())
+    assert jobs.claim(["test"])
+    assert not any(job_runtime.job_alerts(set())["counts"].values())
+
+
 def test_inventory_event_rollback_and_delivery(test_db):
     with pytest.raises(ValueError), connect() as conn:
         jobs.inventory_updated(conn, "rolled-back")
@@ -40,12 +54,15 @@ def test_concurrent_claim_and_recovery(test_db):
     assert jobs.renew(first, 42)
     with connect() as conn:
         conn.execute("UPDATE runtime_jobs SET lease_until=now()-interval '1 minute'")
+    assert job_runtime.job_alerts(set())["counts"] == {"failed": 0, "stalled": 1, "recovering": 0}
     assert not jobs.renew(first)
     jobs.maintain()
+    assert job_runtime.job_alerts(set())["counts"] == {"failed": 0, "stalled": 0, "recovering": 1}
     second = jobs.claim(["test"])
     assert second["attempts"] == 2
     assert not jobs.settle(first)
     assert jobs.cancel(key)
+    assert not any(job_runtime.job_alerts(set())["counts"].values())
     assert not jobs.settle(second)
 
 

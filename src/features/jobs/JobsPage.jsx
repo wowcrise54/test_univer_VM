@@ -1,0 +1,359 @@
+import { useEffect, useState } from "react";
+import { api } from "../../api/client.js";
+import { Button, ConfirmDialog } from "../../shared/ui.jsx";
+import {
+  operationKindLabel,
+  operationStatusLabel,
+} from "../../shared/labels.js";
+import "./jobs.css";
+
+const states = {
+  running: "В работе",
+  queued: "В очереди",
+  failed: "С ошибкой",
+  cancelled: "Отменены",
+  done: "Завершены",
+};
+const kinds = {
+  assessment: "Оценка актива",
+  sweep: "Поиск активов для оценки",
+  audit_retention: "Очистка журнала аудита",
+  backfill: "Обновление поискового индекса",
+  remediation: "Сверка устранения уязвимостей",
+};
+const path = "/api/system/jobs";
+
+const sources = {
+  local: "Локальная очередь",
+  operations: "Операции",
+  automations: "Автоматизации",
+};
+const health = { ok: "На связи", delayed: "Задержка", down: "Нет связи" };
+
+function activityStatus(status) {
+  return (
+    {
+      succeeded: "Завершено",
+      skipped: "Пропущено",
+      completed_with_warnings: "С предупреждениями",
+      warning: "Предупреждение",
+    }[status] ?? operationStatusLabel(status)
+  );
+}
+
+function Activity({ source, rows }) {
+  const runs = source === "automations";
+  return (
+    <div className="jobs-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>{runs ? "Сценарий" : "Операция"}</th>
+            <th>Состояние</th>
+            <th>{runs ? "Текущий шаг" : "Прогресс"}</th>
+            <th>Обновлено</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.id}>
+              <td>
+                {runs ? row.kind : operationKindLabel(row.kind)}
+                {row.dry_run && " · Пробный запуск"}
+                <small>{row.id}</small>
+              </td>
+              <td>{activityStatus(row.status)}</td>
+              <td>
+                {runs
+                  ? row.status === "queued"
+                    ? "—"
+                    : row.current_step + 1
+                  : row.progress + "%"}
+              </td>
+              <td>{new Date(row.updated_at).toLocaleString("ru-RU")}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function JobsPage({ currentUser }) {
+  const [source, setSource] = useState("local");
+  const local = source === "local";
+  const [state, setState] = useState("");
+  const [pages, setPages] = useState([]);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [pending, setPending] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const manage = currentUser?.permissions?.includes("security.jobs.manage");
+  const before = pages.at(-1);
+  const refresh = () => setRevision((n) => n + 1);
+
+  useEffect(() => {
+    let active = true;
+    let timer;
+    async function load() {
+      const params = new URLSearchParams();
+      if (!local) params.set("source", source);
+      if (state) params.set(local ? "state" : "status", state);
+      if (before) params.set(local ? "before" : "offset", before);
+      try {
+        const result = await api(path + (params.size ? "?" + params : ""));
+        if (active) {
+          setData(result);
+          setError("");
+        }
+      } catch (e) {
+        if (active) {
+          setData(null);
+          setError(e.message);
+        }
+      } finally {
+        if (active) timer = setTimeout(load, 10000);
+      }
+    }
+    load();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [source, local, state, before, revision]);
+
+  async function submit() {
+    const retry = pending.state === "failed";
+    setBusy(true);
+    try {
+      await api(path + "/" + pending.id + (retry ? "/retry" : "/cancel"), {
+        method: "POST",
+        body: JSON.stringify({ expected_version: pending.version }),
+      });
+      setNotice(
+        "Задание №" +
+          pending.id +
+          (retry ? " возвращено в очередь" : " отменено"),
+      );
+    } catch (e) {
+      setNotice(e.message);
+    } finally {
+      setPending(null);
+      setBusy(false);
+      refresh();
+    }
+  }
+
+  function navigate(filter, stack) {
+    setState(filter);
+    setPages(stack);
+    setData(null);
+    setNotice("");
+    refresh();
+  }
+
+  const retry = pending?.state === "failed";
+  return (
+    <section className="panel jobs-panel" aria-label="Фоновые задания">
+      <div className="jobs-bar">
+        <h2>Фоновые задания</h2>
+        <Button variant="secondary" onClick={refresh}>
+          Обновить
+        </Button>
+      </div>
+      <div className="jobs-bar" role="group" aria-label="Источник">
+        {Object.entries(sources).map(
+          ([key, title]) =>
+            (key === "local" ||
+              currentUser?.permissions?.includes(key + ".read")) && (
+              <Button
+                key={key}
+                aria-pressed={source === key}
+                variant={source === key ? "primary" : "secondary"}
+                onClick={() => {
+                  setSource(key);
+                  navigate("", []);
+                }}
+              >
+                {title}
+              </Button>
+            ),
+        )}
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+      {!data && !error && <p>Загрузка…</p>}
+      {data && (
+        <>
+          <div className="jobs-bar">
+            <strong>
+              Локальная очередь · <span>{data.nodes.message}</span>
+            </strong>
+            <span>Обработчики · {data.nodes.workers ?? "—"}</span>
+            <span>Планировщики · {data.nodes.schedulers ?? "—"}</span>
+            <span>Обновление каждые 10 с</span>
+          </div>
+          <div className="jobs-bar">
+            {["remote-worker", "automation-worker"].map((role) => {
+              const node = data.executors?.[role];
+              return (
+                <span key={role}>
+                  <strong>{role}</strong> ·{" "}
+                  {node ? health[node.state] : "Нет сигнала"}
+                  {node &&
+                    " · " + new Date(node.seen_at).toLocaleString("ru-RU")}
+                </span>
+              );
+            })}
+            {!local && (
+              <a href={"/" + source}>Открыть раздел «{sources[source]}»</a>
+            )}
+          </div>
+          <div className="jobs-bar" role="group" aria-label="Состояние задания">
+            {Object.entries(
+              local
+                ? { "": "Все", ...states }
+                : {
+                    "": "Все",
+                    ...Object.fromEntries(
+                      [...new Set([...Object.keys(data.counts), state])]
+                        .filter(Boolean)
+                        .map((key) => [key, activityStatus(key)]),
+                    ),
+                  },
+            ).map(([key, label]) => (
+              <Button
+                key={key}
+                variant={state === key ? "primary" : "secondary"}
+                aria-pressed={state === key}
+                onClick={() => navigate(key, [])}
+              >
+                {label}{" "}
+                {key
+                  ? (data.counts[key] ?? 0)
+                  : Object.values(data.counts).reduce((a, b) => a + b, 0)}
+              </Button>
+            ))}
+          </div>
+          {data.rows.length === 0 ? (
+            <p>{local ? "Заданий нет" : "Записей нет"}</p>
+          ) : !local ? (
+            <Activity source={source} rows={data.rows} />
+          ) : (
+            <div className="jobs-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Задание</th>
+                    <th>Состояние</th>
+                    <th>Прогресс</th>
+                    <th>Попытки</th>
+                    <th>Время</th>
+                    {manage && <th>Действие</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.rows.map((row) => {
+                    const date = row.finished_at || row.available_at;
+                    return (
+                      <tr key={row.id}>
+                        <td>
+                          №{row.id} · {kinds[row.kind] ?? row.kind}
+                          {row.depends_on && (
+                            <small>Зависит от №{row.depends_on}</small>
+                          )}
+                        </td>
+                        <td>
+                          {states[row.state]}
+                          {row.expired && <small>Ожидает восстановления</small>}
+                          {row.last_error && <small>{row.last_error}</small>}
+                        </td>
+                        <td>
+                          <progress
+                            aria-label={"Прогресс №" + row.id}
+                            max="100"
+                            value={row.progress}
+                          />{" "}
+                          {row.progress}%
+                        </td>
+                        <td>{row.attempts}</td>
+                        <td>
+                          {date ? (
+                            <>
+                              {row.finished_at ? "Окончание" : "Запуск от"}
+                              <small>
+                                {new Date(date).toLocaleString("ru-RU")}
+                              </small>
+                            </>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        {manage && (
+                          <td>
+                            {["queued", "running", "failed"].includes(
+                              row.state,
+                            ) && (
+                              <Button
+                                variant="secondary"
+                                onClick={() => setPending(row)}
+                              >
+                                {row.state === "failed"
+                                  ? "Повторить"
+                                  : "Отменить"}
+                              </Button>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="jobs-bar">
+            {before && (
+              <Button
+                variant="secondary"
+                onClick={() => navigate(state, pages.slice(0, -1))}
+              >
+                Назад
+              </Button>
+            )}
+            {data.more && (
+              <Button
+                variant="secondary"
+                onClick={() =>
+                  navigate(state, [
+                    ...pages,
+                    local ? data.rows.at(-1).id : (before ?? 0) + 50,
+                  ])
+                }
+              >
+                Далее
+              </Button>
+            )}
+          </div>
+        </>
+      )}
+      <ConfirmDialog
+        open={!!pending}
+        busy={busy}
+        title={
+          (retry ? "Повторить" : "Отменить") + " задание №" + pending?.id + "?"
+        }
+        description={
+          retry
+            ? "Счётчик попыток будет сброшен. Задание снова попадёт в очередь."
+            : "Обработчик остановится при следующей проверке. Уже выполненные изменения сохранятся."
+        }
+        confirmLabel={retry ? "Вернуть в очередь" : "Отменить задание"}
+        onConfirm={submit}
+        onClose={() => setPending(null)}
+      />
+    </section>
+  );
+}

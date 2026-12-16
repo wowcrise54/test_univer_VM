@@ -47,6 +47,19 @@ def healthy(node: UUID) -> bool:
         """, (node, TIMING.warning)).fetchone())
 
 
+def execution_status() -> dict[str, Row]:
+    with connect() as conn:
+        rows = conn.execute("""
+            SELECT role, max(seen_at) AS seen_at,
+                   CASE WHEN max(seen_at)>now()-%s*interval '1 second' THEN 'ok'
+                        WHEN max(seen_at)>now()-%s*interval '1 second' THEN 'delayed'
+                        ELSE 'down' END AS state
+            FROM runtime_nodes WHERE role IN ('remote-worker','automation-worker')
+            GROUP BY role
+        """, (TIMING.warning, TIMING.recovery)).fetchall()
+    return {row["role"]: row for row in rows}
+
+
 def status() -> Row:
     with connect() as conn:
         row = conn.execute("""
