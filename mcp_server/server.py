@@ -21,6 +21,7 @@ logger = logging.getLogger("mpvm_mcp")
 
 INSTRUCTIONS = (
     "Read-only access to vulnerability data of MP VM Client. "
+    "For a CVSS score by CVE, call get_vulnerability_cvss directly. "
     "To answer 'which hosts have vulnerability X' call find_hosts_by_vulnerability with the CVE, vulnerability id "
     "or name; the answer lists hosts and says whether MP VM describes a fix. "
     "Data is read from locally saved asset cards, so check last_seen / stale before trusting "
@@ -71,6 +72,13 @@ def build_server(
 
     def read_only_tool(fn: Any) -> Any:
         return server.tool(annotations=READ_ONLY)(_audited(fn, authenticator) if authenticator else fn)
+
+    @read_only_tool
+    async def get_vulnerability_cvss(
+        cve: Annotated[str, Field(min_length=13, max_length=64, description="Exact CVE ID, e.g. CVE-2024-3094.")],
+    ) -> str:
+        """Return maximum local CVSS for one CVE from saved findings, then passports if missing. Null means unknown."""
+        return render(await client.get("/api/vulnerabilities/cvss", cve=cve.strip().upper()), cap)
 
     @read_only_tool
     async def find_hosts_by_vulnerability(

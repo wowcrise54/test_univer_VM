@@ -1001,6 +1001,34 @@ def _has_current_wazuh_matches(conn: Any) -> bool:
 class VulnerabilityAnalyticsRepository:
     """Analytics over the latest asset cards and their retained aggregates."""
 
+    def cvss(self, cve: str) -> dict[str, Any]:
+        with connection.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT MAX(cvss_score) AS score FROM asset_card_vulnerabilities
+                WHERE upper(trim(cve_name)) = %s AND cvss_score BETWEEN 0 AND 10
+                """,
+                (cve,),
+            ).fetchone()
+            if row and row["score"] is not None:
+                return {"cve": cve, "cvss_score": decimal_to_number(row["score"]), "source": "asset_cards"}
+
+            row = conn.execute(
+                """
+                WITH ids AS (
+                    SELECT passport_internal_id FROM vulnerability_passport_cves WHERE cve_name = %s
+                    UNION SELECT internal_id FROM vulnerability_passports WHERE external_id = %s
+                    UNION SELECT %s::text
+                )
+                SELECT MAX(CASE WHEN score ~ '^(10([.]0+)?|[0-9]([.][0-9]+)?)$'
+                                THEN score::numeric END) AS score
+                FROM ids JOIN vulnerability_passports ON internal_id = passport_internal_id
+                """,
+                (cve, cve, "wazuh-cti:" + cve),
+            ).fetchone()
+            score = decimal_to_number(row["score"]) if row else None
+            return {"cve": cve, "cvss_score": score, "source": "passport" if score is not None else None}
+
     def capture_snapshot(
         self,
         *,

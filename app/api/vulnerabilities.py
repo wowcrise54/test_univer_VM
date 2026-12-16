@@ -31,6 +31,14 @@ def _service(request: Request) -> VulnerabilityAnalyticsService:
     return request.app.state.container.services.vulnerabilities
 
 
+@router.get("/cvss")
+def vulnerability_cvss(
+    request: Request,
+    cve: Annotated[str, Query(max_length=64, pattern=r"(?i)^CVE-[0-9]{4}-[0-9]{4,}$")],
+) -> dict:
+    return _service(request).cvss(cve)
+
+
 @router.get("/summary")
 def vulnerability_summary(
     request: Request,

@@ -151,6 +151,16 @@ def _call(tool: str, arguments: dict[str, Any], username: str = "mcp-viewer") ->
         current_principal.reset(marker)
 
 
+def test_direct_cvss(seeded):
+    assert _call("get_vulnerability_cvss", {"cve": "cve-2024-3094"}) == {
+        "cve": "CVE-2024-3094", "cvss_score": 8.1, "source": "asset_cards",
+    }
+    assert _call("get_vulnerability_cvss", {"cve": "CVE-2024-0000"})["cvss_score"] is None
+    with db.connect() as conn:
+        conn.execute("UPDATE vulnerability_passports SET external_id = 'CVE-2024-0000', score = '0' WHERE internal_id = 'p-9999'")
+    assert _call("get_vulnerability_cvss", {"cve": "CVE-2024-0000"})["cvss_score"] == 0
+
+
 def test_find_hosts_by_cve_lists_hosts_with_fix_and_freshness(seeded):
     payload = _call("find_hosts_by_vulnerability", {"query": "CVE-2024-3094", "include_coverage": True, "detail": "full"})
 

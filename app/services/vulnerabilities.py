@@ -44,6 +44,9 @@ class VulnerabilityAnalyticsService:
         self._repository = repository
         self._snapshots = SnapshotCache(name="vulnerability-summary", ttl_seconds=60)
 
+    def cvss(self, cve: str) -> dict[str, Any]:
+        return self._repository.cvss(cve.strip().upper())
+
     def summary(self, **filters: Any) -> dict[str, Any]:
         key = tuple(sorted((name, value) for name, value in filters.items() if value is not None))
         return self._snapshots.get(key, lambda: self._repository.summary(**filters))
