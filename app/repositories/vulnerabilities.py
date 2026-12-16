@@ -1450,9 +1450,19 @@ class VulnerabilityAnalyticsRepository:
         offset: int = 0,
         sort_by: str | None = None,
         sort_dir: str | None = None,
+        cvss_min: float | None = None,
+        cvss_max: float | None = None,
         include_total: bool = True,
     ) -> dict[str, Any]:
         limit, offset = _page_bounds(limit, offset)
+        bounds = []
+        if cvss_min is not None or cvss_max is not None:
+            low = 0.0 if cvss_min is None else cvss_min
+            high = 10.0 if cvss_max is None else cvss_max
+            if not 0 <= low <= high <= 10:
+                raise ValueError("Expected 0 <= cvss_min <= cvss_max <= 10")
+            bounds = [low, high]
+        score_filter = "WHERE cvss_score BETWEEN %s AND %s" if bounds else ""
         expression, direction = _sort_sql(
             sort_by,
             sort_dir,
@@ -1530,6 +1540,7 @@ class VulnerabilityAnalyticsRepository:
             ), paged AS (
                 SELECT fix_joined.*
                 FROM fix_joined
+                {score_filter}
                 ORDER BY {expression} {direction} NULLS LAST, fix_joined.selector ASC
                 LIMIT %s OFFSET %s
             )
@@ -1539,6 +1550,8 @@ class VulnerabilityAnalyticsRepository:
             if use_rollup and not _has_current_wazuh_matches(conn):
                 total, rows = self._rollup_page(
                     conn,
+                    score_filter=score_filter,
+                    bounds=bounds,
                     expression=expression,
                     direction=direction,
                     limit=limit,
@@ -1557,13 +1570,17 @@ class VulnerabilityAnalyticsRepository:
                         source=source,
                         has_fix=has_fix,
                         fix_q=fix_q,
-                        include_details=False,
+                        include_details=bool(bounds),
                     )
-                    count_row = conn.execute(
-                        count_cte
-                        + "SELECT COUNT(DISTINCT selector) AS count FROM filtered_findings",
-                        count_params,
-                    ).fetchone()
+                    count_sql = "SELECT COUNT(DISTINCT selector) AS count FROM filtered_findings"
+                    if bounds:
+                        count_sql = """
+                            SELECT COUNT(*) AS count FROM (
+                                SELECT selector FROM filtered_findings GROUP BY selector
+                                HAVING MAX(cvss_score) BETWEEN %s AND %s
+                            ) AS matching
+                        """
+                    count_row = conn.execute(count_cte + count_sql, [*count_params, *bounds]).fetchone()
                     total = int((count_row or {}).get("count") or 0)
                 if sort_by_fix_columns:
                     aggregate_sql = aggregate.replace(
@@ -1579,7 +1596,9 @@ class VulnerabilityAnalyticsRepository:
                     ).replace("{fix_join}", "")
                 rows = conn.execute(
                     cte
-                    + aggregate_sql.replace("{expression}", expression).replace("{direction}", direction)
+                    + aggregate_sql.replace("{score_filter}", score_filter)
+                    .replace("{expression}", expression)
+                    .replace("{direction}", direction)
                     + f"""
                     SELECT page.*
                     FROM (
@@ -1592,7 +1611,7 @@ class VulnerabilityAnalyticsRepository:
                     ) AS page
                     ORDER BY {expression} {direction} NULLS LAST, page.selector ASC
                     """,
-                    [*params, limit, offset],
+                    [*params, *bounds, limit, offset],
                 ).fetchall()
             decoded_rows = [_decode_vulnerability(dict(row)) for row in rows]
             fix_map: dict[Any, Any] = {}
@@ -1755,6 +1774,8 @@ class VulnerabilityAnalyticsRepository:
         self,
         conn: Any,
         *,
+        score_filter: str,
+        bounds: list[float],
         expression: str,
         direction: str,
         limit: int,
@@ -1764,7 +1785,7 @@ class VulnerabilityAnalyticsRepository:
         """One page of the unfiltered list, read from the exact rollup table."""
         total = 0
         if include_total:
-            count_row = conn.execute("SELECT COUNT(*) AS count FROM vulnerability_rollup").fetchone()
+            count_row = conn.execute("SELECT COUNT(*) AS count FROM vulnerability_rollup " + score_filter, bounds).fetchone()
             total = int((count_row or {}).get("count") or 0)
         rows = conn.execute(
             f"""
@@ -1798,6 +1819,7 @@ class VulnerabilityAnalyticsRepository:
                         rollup.docker_containers,
                         rollup.docker_images
                     FROM vulnerability_rollup AS rollup
+                    {score_filter}
                     ORDER BY {expression} {direction} NULLS LAST, rollup.selector ASC
                     LIMIT %s OFFSET %s
                 ) AS page_rows
@@ -1818,7 +1840,7 @@ class VulnerabilityAnalyticsRepository:
             ) AS page
             ORDER BY {expression} {direction} NULLS LAST, page.selector ASC
             """,
-            [limit, offset],
+            [*bounds, limit, offset],
         ).fetchall()
         return total, rows
 
