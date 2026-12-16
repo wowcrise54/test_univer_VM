@@ -93,7 +93,10 @@ run(sys.argv[1], Event(), UUID(sys.argv[2]), ['test'] if sys.argv[1]=='worker' e
         processes[old].kill()
         processes[nodes[2]].kill()
         wait_until(lambda: leader() in set(nodes[:2]) - {old}, warning + 4)
+        takeover = time.monotonic() - started
         wait_until(lambda: state() == "queued", recovery)
+        recovered = time.monotonic() - started
+        print(f"\nFailover {heartbeat}/{warning}/{recovery}: leader={takeover:.2f}s requeued={recovered:.2f}s")
         assert time.monotonic() - started <= recovery
         retry = jobs.claim(["test"])
         assert retry["attempts"] == 2

@@ -213,6 +213,10 @@ def run(
     *, terminate_worker: Callable[[], None] | None = None,
 ) -> None:
     node = node or uuid4()
+    # The lease leaves one heartbeat before the recovery deadline. Reserve
+    # half of it for transaction and scheduling latency even at a 1s heartbeat.
+    recovery_interval = TIMING.heartbeat / 2
+    idle_wait = min(2, recovery_interval if role == "scheduler" else TIMING.heartbeat)
     next_signal = next_recovery = 0.0
     try:
         while not stop.is_set():
@@ -221,7 +225,7 @@ def run(
                     recover = monotonic() >= next_recovery
                     count = scheduler_step(node, recover=recover)
                     if recover:
-                        next_recovery = monotonic() + max(1, TIMING.heartbeat // 2)
+                        next_recovery = monotonic() + recovery_interval
                     busy = count == 100
                 else:
                     busy = work_once(stop, node, kinds, terminate_worker=terminate_worker)
@@ -230,7 +234,7 @@ def run(
                     next_signal = monotonic() + TIMING.heartbeat
                 if busy:
                     continue
-                stop.wait(min(2, TIMING.heartbeat))
+                stop.wait(idle_wait)
             except Exception:
                 log_exception("runtime", "queue.poll.failed", role=role)
                 stop.wait(5)
