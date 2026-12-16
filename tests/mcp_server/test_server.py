@@ -10,6 +10,7 @@ from mcp_server.server import build_server
 from tests.mcp_server.fakes import FakeApi, body, host_row, make_client, make_settings, vuln_row
 
 EXPECTED_TOOLS = {
+    "get_vulnerability_cvss",
     "find_hosts_by_vulnerability",
     "get_vulnerability_fix_info",
     "search_vulnerabilities",

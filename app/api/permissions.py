@@ -88,6 +88,7 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], str] = {
     ("GET", "/api/vulnerabilities/compliance/{scope}/findings"): "assets.read",
     ("GET", "/api/vulnerabilities/compliance/{scope}/stale-assets"): "assets.read",
     ("GET", "/api/vulnerabilities/compliance/{scope}/summary"): "assets.read",
+    ("GET", "/api/vulnerabilities/cvss"): "assets.read",
     ("GET", "/api/vulnerabilities/hosts"): "assets.read",
     ("GET", "/api/vulnerabilities/summary"): "assets.read",
     ("GET", "/api/vulnerabilities/trending"): "assets.read",
