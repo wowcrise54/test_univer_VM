@@ -135,6 +135,8 @@ def vulnerability_hosts(
 @router.get("")
 def vulnerabilities(
     request: Request,
+    cvss_min: Annotated[float | None, Query(ge=0, le=10)] = None,
+    cvss_max: Annotated[float | None, Query(ge=0, le=10)] = None,
     q: Annotated[str | None, Query(max_length=500)] = None,
     host_q: Annotated[str | None, Query(max_length=500)] = None,
     os: Annotated[str | None, Query(max_length=500)] = None,
@@ -149,8 +151,12 @@ def vulnerabilities(
     sort_by: str | None = None,
     sort_dir: SortDirection | None = None,
 ) -> dict:
+    if cvss_min is not None and cvss_max is not None and cvss_min > cvss_max:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_CVSS_RANGE", "message": "cvss_min exceeds cvss_max"})
     try:
         return _service(request).list(
+            cvss_min=cvss_min,
+            cvss_max=cvss_max,
             q=q,
             host_q=host_q,
             os=os,

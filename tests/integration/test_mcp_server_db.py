@@ -151,6 +151,27 @@ def _call(tool: str, arguments: dict[str, Any], username: str = "mcp-viewer") ->
         current_principal.reset(marker)
 
 
+@pytest.mark.parametrize("filters", [{}, {"q": "CVE-2024"}])
+def test_search_cvss_range_and_order(seeded, filters):
+    with db.connect() as conn:
+        conn.execute("""
+            UPDATE asset_card_vulnerabilities SET cvss_score = CASE
+                WHEN vulnerability_id = 'V-3094' AND asset_id = 'web-2' THEN 10
+                WHEN vulnerability_id = 'V-1111' THEN 0
+                WHEN vulnerability_id = 'V-30940' THEN NULL
+                ELSE 8.1 END
+        """)
+    args = {**filters, "sort_by": "cvss_score", "cvss_min": 8.1, "limit": 1}
+    page = _call("search_vulnerabilities", args)
+    assert page["total"] == 2
+    assert page["rows"][0]["cvss_score"] == 10
+    assert page["rows"][0]["affected_hosts"] == 2
+    page = _call("search_vulnerabilities", {**args, "offset": 1})
+    assert page["rows"][0]["cvss_score"] == 8.1
+    page = _call("search_vulnerabilities", {**args, "cvss_min": 0, "cvss_max": 8.1, "sort_dir": "asc"})
+    assert page["total"] == 2
+    assert page["rows"][0]["cvss_score"] == 0
+
 def test_direct_cvss(seeded):
     assert _call("get_vulnerability_cvss", {"cve": "cve-2024-3094"}) == {
         "cve": "CVE-2024-3094", "cvss_score": 8.1, "source": "asset_cards",

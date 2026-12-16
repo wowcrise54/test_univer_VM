@@ -138,10 +138,14 @@ def build_server(
         host_q: Annotated[str | None, Field(max_length=500, description="Limit to hosts matching this text.")] = None,
         os: Annotated[str | None, Field(max_length=500, description="Limit to hosts of this OS.")] = None,
         asset_type: Annotated[str | None, Field(max_length=200, description="Limit to this asset type.")] = None,
+        cvss_min: Annotated[float | None, Field(ge=0, le=10, description="Inclusive minimum CVSS.")] = None,
+        cvss_max: Annotated[float | None, Field(ge=0, le=10, description="Inclusive maximum CVSS.")] = None,
+        sort_by: Literal["cvss_score", "max_cvss", "affected_hosts", "findings", "severity", "name", "cve"] | None = None,
+        sort_dir: Literal["asc", "desc"] | None = None,
         limit: Limit = 25,
         offset: Offset = 0,
     ) -> str:
-        """Search vulnerabilities across all saved hosts; each row has the number of affected hosts and fix info."""
+        """Search saved vulnerabilities. Filter on each row's maximum CVSS. Use sort_by='cvss_score' for highest first."""
         result = await client.get(
             "/api/vulnerabilities",
             q=q,
@@ -152,6 +156,10 @@ def build_server(
             host_q=host_q,
             os=os,
             asset_type=asset_type,
+            cvss_min=cvss_min,
+            cvss_max=cvss_max,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
             limit=limit,
             offset=offset,
         )
