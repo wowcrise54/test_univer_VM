@@ -249,6 +249,14 @@ export function ExportPanel({
           >
             Wazuh CTI
           </Button>
+          <Button
+            variant="secondary"
+            aria-label="Скачать уязвимости CIRCL"
+            busy={busy["report-circl"]}
+            onClick={() => downloadVulnerabilityReport("circl")}
+          >
+            CIRCL
+          </Button>
         </div>
       </Panel>
       {canManageExports ? (

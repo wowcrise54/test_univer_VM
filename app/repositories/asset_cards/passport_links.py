@@ -187,6 +187,7 @@ def reconcile_asset_card_vulnerability_passport_links(
                 JOIN vulnerability_passport_cves AS matched
                   ON matched.cve_name = wanted.cve_name
                 WHERE matched.passport_internal_id NOT LIKE 'wazuh-cti:%%'
+                  AND matched.passport_internal_id NOT LIKE 'circl:%%'
             ), passport_context AS (
                 SELECT
                     passport.internal_id,

@@ -11,6 +11,29 @@ from .asset_cards.cards import decode_asset_card_summary
 from .asset_cards.queries import query_asset_cards_by_fields, validate_asset_query_tree
 
 
+def _validate_parent(conn: Any, group_id: str, parent_id: str | None) -> None:
+    if parent_id is None:
+        return
+    # UNION terminates even for an already cyclic chain. A valid chain ends at NULL.
+    row = conn.execute(
+        """WITH RECURSIVE ancestors(id) AS (
+               SELECT %s::uuid
+               UNION
+               SELECT g.parent_id FROM ancestors a JOIN asset_groups g ON g.group_id=a.id
+               WHERE g.archived_at IS NULL
+           )
+           SELECT bool_or(a.id=%s::uuid) AS self_reference,
+                  bool_or(a.id IS NULL) AS rooted,
+                  bool_or(a.id IS NOT NULL AND g.group_id IS NULL) AS missing
+           FROM ancestors a LEFT JOIN asset_groups g ON g.group_id=a.id AND g.archived_at IS NULL""",
+        (parent_id, group_id),
+    ).fetchone()
+    if row["self_reference"] or (not row["rooted"] and not row["missing"]):
+        raise ValueError("An asset group hierarchy cannot contain a cycle.")
+    if row["missing"]:
+        raise ValueError("Parent asset group not found.")
+
+
 class AssetGroupRepository:
     def list(self) -> list[dict[str, Any]]:
         return list_asset_groups()
@@ -85,20 +108,7 @@ def create_local_asset_group(
     current = codecs.now_utc()
     group_id = str(uuid.uuid4())
     with connection.connect() as conn:
-        candidate_parent = parent_id
-        visited = {str(group_id)}
-        while candidate_parent is not None:
-            candidate_key = str(candidate_parent)
-            if candidate_key in visited:
-                raise ValueError("An asset group hierarchy cannot contain a cycle.")
-            visited.add(candidate_key)
-            parent = conn.execute(
-                "SELECT parent_id FROM asset_groups WHERE group_id = %s AND archived_at IS NULL",
-                (candidate_parent,),
-            ).fetchone()
-            if not parent:
-                raise ValueError("Parent asset group not found.")
-            candidate_parent = parent["parent_id"]
+        _validate_parent(conn, group_id, parent_id)
         row = conn.execute(
             """
             INSERT INTO asset_groups (
@@ -141,20 +151,7 @@ def update_local_asset_group(group_id: str, changes: dict[str, Any]) -> dict[str
     assignments.append("updated_at = %s")
     values.extend([current, group_id])
     with connection.connect() as conn:
-        candidate_parent = updates.get("parent_id")
-        visited = {str(group_id)}
-        while candidate_parent is not None:
-            candidate_key = str(candidate_parent)
-            if candidate_key in visited:
-                raise ValueError("An asset group hierarchy cannot contain a cycle.")
-            visited.add(candidate_key)
-            parent = conn.execute(
-                "SELECT parent_id FROM asset_groups WHERE group_id = %s AND archived_at IS NULL",
-                (candidate_parent,),
-            ).fetchone()
-            if not parent:
-                raise ValueError("Parent asset group not found.")
-            candidate_parent = parent["parent_id"]
+        _validate_parent(conn, group_id, updates.get("parent_id"))
         row = conn.execute(
             f"UPDATE asset_groups SET {', '.join(assignments)} WHERE group_id = %s AND archived_at IS NULL RETURNING *",
             values,
@@ -200,20 +197,22 @@ def evaluate_local_asset_group(group_id: str) -> dict[str, Any]:
         rule_rows = {str(row["asset_id"]): row for row in result["rows"]}
         with connection.connect() as conn:
             overrides = conn.execute(
-                "SELECT asset_id, action FROM asset_group_overrides WHERE group_id = %s",
+                """SELECT o.asset_id, o.action, c.id, c.display_name, c.asset_type, c.fqdn, c.hostname,
+                          c.ip_address, c.os_name, c.os_version, c.vulnerability_level, c.token_timestamp,
+                          c.stats_json, c.first_seen, c.last_seen
+                   FROM asset_group_overrides o
+                   LEFT JOIN asset_cards c ON c.asset_id=o.asset_id AND o.action <> 'exclude'
+                   WHERE o.group_id = %s""",
                 (group_id,),
             ).fetchall()
             for override in overrides:
                 asset_id = str(override["asset_id"])
                 if override["action"] == "exclude":
                     rule_rows.pop(asset_id, None)
-                elif asset_id not in rule_rows:
-                    card = conn.execute(
-                        "SELECT * FROM asset_cards WHERE asset_id = %s",
-                        (asset_id,),
-                    ).fetchone()
-                    if card:
-                        rule_rows[asset_id] = {**decode_asset_card_summary(dict(card)), "matches": [], "membership_source": "manual_include"}
+                elif asset_id not in rule_rows and override["id"] is not None:
+                    rule_rows[asset_id] = {
+                        **decode_asset_card_summary(dict(override)), "matches": [], "membership_source": "manual_include"
+                    }
             current = codecs.now_utc()
             conn.execute("DELETE FROM asset_group_members WHERE group_id = %s", (group_id,))
             if rule_rows:

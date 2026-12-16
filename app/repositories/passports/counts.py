@@ -18,28 +18,30 @@ from threading import Lock
 _MAX_ENTRIES = 512
 
 _lock = Lock()
-_totals: dict[tuple[str, str, str], int] = {}
+_totals: dict[tuple[str, str, str, int], int] = {}
 
 
 def passport_total_key(
     q: str | None,
     severity: str | None,
     pdql_token: str | None,
-) -> tuple[str, str, str]:
+    circl_revision: int = 0,
+) -> tuple[str, str, str, int]:
     """Cache key for the list filters (q and severity are matched case-insensitively)."""
     return (
         q.casefold() if q else "",
         severity.casefold() if severity else "",
         pdql_token or "",
+        circl_revision,
     )
 
 
-def cached_passport_total(key: tuple[str, str, str]) -> int | None:
+def cached_passport_total(key: tuple[str, str, str, int]) -> int | None:
     with _lock:
         return _totals.get(key)
 
 
-def remember_passport_total(key: tuple[str, str, str], total: int) -> None:
+def remember_passport_total(key: tuple[str, str, str, int], total: int) -> None:
     with _lock:
         if key not in _totals and len(_totals) >= _MAX_ENTRIES:
             _totals.clear()

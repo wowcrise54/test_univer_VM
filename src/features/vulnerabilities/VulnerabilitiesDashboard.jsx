@@ -54,6 +54,7 @@ const SOURCE_LABELS = {
   software: "Установленное ПО",
   docker: "Docker-контейнеры",
   wazuh: "Wazuh CTI",
+  circl: "CIRCL",
 };
 
 export function VulnerabilitiesDashboard({
@@ -490,7 +491,7 @@ export function VulnerabilitiesDashboard({
                   headingRef={hostHeadingRef}
                   canReadRemediation={canReadRemediation}
                   canManageRemediation={
-                    canManageRemediation && !selected.sources?.includes("wazuh")
+                    canManageRemediation && !selected.sources?.some((source) => ["wazuh", "circl"].includes(source))
                   }
                   canManageAssetGroups={canManageAssetGroups}
                   assetGroupBusy={assetGroupBusy}
@@ -536,7 +537,7 @@ export function VulnerabilitiesDashboard({
               row={hostFinding}
               canReadRemediation={canReadRemediation}
               canManageRemediation={
-                canManageRemediation && !hostFinding.sources?.includes("wazuh")
+                canManageRemediation && !hostFinding.sources?.some((source) => ["wazuh", "circl"].includes(source))
               }
               busy={remediationBusyAssetId === hostFinding.asset_id}
               onStartRemediation={startRemediation}
@@ -995,6 +996,7 @@ function VulnerabilityFilters({
               <option value="software">Установленное ПО</option>
               <option value="docker">Docker-контейнеры</option>
               <option value="wazuh">Wazuh CTI</option>
+              <option value="circl">CIRCL</option>
             </select>
           </Field>
           <Field label="Наличие исправления">

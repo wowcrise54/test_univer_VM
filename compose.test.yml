@@ -104,7 +104,7 @@ services:
       context: .
       dockerfile: Dockerfile.demo
     environment:
-      MPVM_DATABASE_URL: postgresql://test:test@scale-postgres:5432/mpvm_scale
+      MPVM_DATABASE_URL: &scale-database postgresql://test:test@scale-postgres:5432/mpvm_scale
       MPVM_BOOTSTRAP_ADMIN_USERNAME: scale-admin
       MPVM_BOOTSTRAP_ADMIN_PASSWORD: scale-only-pass
       MPVM_BOOTSTRAP_ADMIN_DISPLAY_NAME: Scale Test Administrator
@@ -113,6 +113,21 @@ services:
     depends_on:
       scale-postgres:
         condition: service_healthy
+
+  scale-advisories:
+    profiles: [archive-advisories]
+    build:
+      context: .
+      dockerfile: Dockerfile.demo
+    command: ["python", "-m", "app.services.circl_sync", "--watch-advisories"]
+    environment:
+      MPVM_DATABASE_URL: *scale-database
+      CIRCL_PROXY_ENABLED: "false"
+    depends_on:
+      scale-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 2m
 
   scale-ui-smoke:
     profiles: [scale]

@@ -3,14 +3,16 @@
 import json
 import logging
 import re
+import zlib
 from collections.abc import Callable
 from hashlib import sha256
+from io import BufferedReader
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import IO, Any
+from typing import IO, Any, cast
 from urllib.parse import urlsplit
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZipExtFile, ZipFile
 from zlib import error as ZipDecodeError
 
 import requests
@@ -29,7 +31,7 @@ from ..repositories.passports.wazuh_cti import (
     snapshot_applied,
     snapshot_targets,
 )
-from .wazuh_asset_match import PLATFORMS, PackageRule, platform_for
+from .wazuh_asset_match import PLATFORMS, platform_for
 from .wazuh_cti import summarize_record
 from .wazuh_cti_fallback import refresh_local_passports as refresh_per_cve
 from .wazuh_snapshot_download import SnapshotCancelled, SnapshotUnavailable, download_snapshot
@@ -51,7 +53,8 @@ def collect_snapshot(
     *,
     discover_installed: bool = False,
 ):
-    records: dict[str, tuple[str, dict[str, Any], list[PackageRule]]] = {}
+    # Keep only compact records until the entire ZIP has passed CRC validation.
+    records: dict[str, tuple[bool, float, str, bytes]] = {}
     failures = {}
     observed = set()
     found_schema = False
@@ -84,26 +87,24 @@ def collect_snapshot(
             records.pop(cve, None)
             continue
         detail, rules = parsed
-        if not known and (
-            not discover_installed
-            or not any((vendor, release, package) in inventory for vendor, release, package, _, _ in rules)
-        ):
+        installed = any((vendor, release, package) in inventory for vendor, release, package, _, _ in rules)
+        if not known and (not discover_installed or not installed):
             records.pop(cve, None)
             continue
         detail["rules_hash"] = sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
-        records[cve] = (passport_id, detail, rules)
+        data = zlib.compress(json.dumps((detail, rules), separators=(",", ":")).encode(), level=1)
+        records[cve] = (not installed, -(detail["score"] or 0), passport_id, data)
 
     if not found_schema:
         raise ValueError("Снимок не содержит читаемых записей CVE.")
-    ordered = sorted(
-        (row for cve, row in records.items() if cve not in failures),
-        key=lambda row: (
-            not any((vendor, release, package) in inventory for vendor, release, package, _, _ in row[2]),
-            -(row[1]["score"] or 0),
-            row[0],
-        ),
-    )
-    return ordered, len(observed), list(failures.values())
+    ordered = sorted(row for cve, row in records.items() if cve not in failures)
+    return [(pid, data) for _, _, pid, data in ordered], len(observed), list(failures.values())
+
+
+def decode_entry(entry: tuple[str, bytes]):
+    passport_id, data = entry
+    detail, rules = json.loads(zlib.decompress(data))
+    return passport_id, detail, [tuple(rule) for rule in rules]
 
 
 def snapshot_metadata(session: requests.Session) -> tuple[int, str]:
@@ -185,7 +186,8 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
         }
 
         def snapshot_scope(cves: list[str]) -> str:
-            scope_inputs: list[Any] = [sorted(cves), sorted(PLATFORMS.items())]
+            # Old snapshots did not record rule counts. Replay once to verify their index.
+            scope_inputs: list[Any] = ["rules-count-v1", sorted(cves), sorted(PLATFORMS.items())]
             if server_archives:
                 scope_inputs.append(sorted(inventory))
             return sha256(json.dumps(scope_inputs).encode()).hexdigest()
@@ -214,10 +216,12 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
                     if not check_offset(offset, scope):
                         return f"Снимок Wazuh CTI {offset} уже применён к этому набору паспортов."
                 report(40, "filter", "Отбор CVE по инвентарю Linux.", force=True)
-                with archive.open(members[0]) as stream:
+                member_stream = cast(ZipExtFile, archive.open(members[0], mode="r"))
+                with BufferedReader(member_stream, buffer_size=1024 * 1024) as stream:
                     entries, seen, failures = collect_snapshot(
                         stream, targets, inventory, cancel,
-                        lambda: report(40, "filter", "Чтение и отбор CVE из снимка Wazuh CTI."),
+                        lambda: report(40 + 19 * stream.tell() // max(1, archive.getinfo(members[0]).file_size),
+                                       "filter", "Чтение и отбор CVE из снимка Wazuh CTI."),
                         discover_installed=bool(server_archives and inventory),
                     )
         except OSError as exc:
@@ -226,7 +230,7 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
             if not server_archives:
                 archive_source.unlink(missing_ok=True)
             raise SnapshotUnavailable("ZIP Wazuh CTI повреждён или имеет неожиданный формат.") from exc
-        discovered = [cve for passport_id, _, _ in entries
+        discovered = [cve for passport_id, _ in entries
                       if (cve := passport_id.removeprefix("wazuh-cti:")) not in targets]
         counts["total"] += len(discovered)
         counts["not_in_snapshot"] = len(targets) - seen
@@ -244,7 +248,7 @@ def refresh_local_passports(operation_id: str, cancel: Event) -> None:
         for start in range(0, len(entries), BATCH_SIZE):
             if cancel.is_set():
                 raise SnapshotCancelled
-            batch_entries = entries[start : start + BATCH_SIZE]
+            batch_entries = [decode_entry(entry) for entry in entries[start : start + BATCH_SIZE]]
             changed = save_snapshot_batch(batch_entries)
             counts["updated"] += changed
             counts["unchanged"] += len(batch_entries) - changed

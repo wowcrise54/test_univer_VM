@@ -10,6 +10,8 @@ from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value
 from ...persistence.sql import validated_sort_sql
 from ..asset_cards.passport_links import reconcile_asset_card_vulnerability_passport_links
+from ..circl import for_passport
+from ..circl_osv import for_passport as osv_for_passport
 from ..passport_replacements import rebind_reissued_findings
 from .counts import cached_passport_total, invalidate_passport_totals, passport_total_key, remember_passport_total
 from .replacements import _plan_passport_id_replacements
@@ -296,7 +298,14 @@ def get_vulnerability_passport(internal_id: str) -> dict[str, Any] | None:
             "SELECT * FROM vulnerability_passports WHERE internal_id = %s",
             (internal_id,),
         ).fetchone()
-    return decode_vulnerability_passport(dict(row)) if row else None
+        if row is None:
+            return None
+        passport = decode_vulnerability_passport(dict(row))
+        passport["circl"] = for_passport(conn, internal_id)
+        notices = osv_for_passport(conn, internal_id)
+        passport["osv_advisories"] = [n for n in notices if n["source"].startswith("osv_")]
+        passport["vendor_advisories"] = [n for n in notices if not n["source"].startswith("osv_")]
+        return passport
 
 
 def delete_vulnerability_passport(internal_id: str) -> bool:
@@ -371,9 +380,12 @@ def list_vulnerability_passports(
             name NULLS LAST, internal_id
         """
 
-    counts_key = passport_total_key(q, severity, pdql_token)
-    total = cached_passport_total(counts_key)
     with connection.connect() as conn:
+        revision = conn.execute(
+            "SELECT passport_revision FROM circl_sync_state WHERE source = 'cvelistv5'",
+        ).fetchone()
+        counts_key = passport_total_key(q, severity, pdql_token, revision["passport_revision"] if revision else 0)
+        total = cached_passport_total(counts_key)
         if total is None:
             # The total only changes when the catalog changes (every write
             # path invalidates the memo), so page switches reuse it.

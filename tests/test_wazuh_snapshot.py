@@ -5,7 +5,7 @@ from threading import Event
 import pytest
 import requests
 
-from app.services.wazuh_snapshot import collect_snapshot
+from app.services.wazuh_snapshot import collect_snapshot, decode_entry
 from app.services.wazuh_snapshot_download import SnapshotUnavailable, download_snapshot
 
 
@@ -41,6 +41,9 @@ def test_snapshot_keeps_only_local_supported_rules_and_prioritizes_installed_pac
     )
     assert [row[0] for row in results] == ["wazuh-cti:CVE-2025-1001", "wazuh-cti:CVE-2025-1000"]
     assert seen == 2
+    _, detail, rules = decode_entry(results[0])
+    assert detail["rules_count"] == 1
+    assert rules[0][:3] == ("debian", "bookworm", "installed")
     assert errors == []
 
 

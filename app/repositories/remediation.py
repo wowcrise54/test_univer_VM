@@ -116,8 +116,9 @@ class RemediationRepository:
 
     def expire_risk_acceptances(self) -> int:
         with connection.connect() as conn:
-            rows = conn.execute(
-                """UPDATE remediation_cases c SET status='open', risk_reason=NULL, risk_expires_at=NULL,
+            expired = conn.execute(
+                """WITH expired AS (
+                   UPDATE remediation_cases c SET status='open', risk_reason=NULL, risk_expires_at=NULL,
                    exception_reason=NULL, exception_expires_at=NULL,
                    reopened_at=NOW(), resolved_at=NULL, due_at=NOW() + CASE c.severity
                      WHEN 'critical' THEN (p.critical_days || ' days')::interval
@@ -128,15 +129,11 @@ class RemediationRepository:
                    FROM remediation_sla_policy p
                    WHERE p.policy_id=1 AND c.status IN ('risk_accepted','false_positive')
                      AND COALESCE(c.exception_expires_at,c.risk_expires_at) <= NOW()
-                   RETURNING c.case_id"""
-            ).fetchall()
-            for item in rows:
-                conn.execute(
-                    """INSERT INTO remediation_case_events(case_id,event_type,old_status,new_status,changes_json)
-                       VALUES (%s,'exception_expired',%s,'open','{}')""",
-                    (item["case_id"], "exception"),
-                )
-        return len(rows)
+                   RETURNING c.case_id)
+                   INSERT INTO remediation_case_events(case_id,event_type,old_status,new_status,changes_json)
+                   SELECT case_id,'exception_expired','exception','open','{}' FROM expired"""
+            )
+            return expired.rowcount
 
     def list(self, **filters: Any) -> dict[str, Any]:
         self.expire_risk_acceptances()
@@ -165,16 +162,25 @@ class RemediationRepository:
         with connection.connect() as conn:
             total_row = conn.execute(f"SELECT COUNT(*) AS count FROM remediation_cases c {where}", params).fetchone()
             rows = conn.execute(
-                f"""SELECT c.*, card.display_name, card.ip_address, card.fqdn,
+                f"""WITH page AS MATERIALIZED (
+                    SELECT c.case_id,
+                     CASE WHEN c.status IN ('open','in_progress') AND c.due_at < NOW() THEN 0 ELSE 1 END AS urgency,
+                     CASE c.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3
+                     WHEN 'low' THEN 4 ELSE 5 END AS priority, c.cvss_score, c.first_seen_at
+                    FROM remediation_cases c JOIN asset_cards card ON card.asset_id=c.asset_id
+                    {where}
+                    ORDER BY urgency, priority, c.cvss_score DESC NULLS LAST, c.first_seen_at, c.case_id
+                    LIMIT %s OFFSET %s
+                )
+                SELECT c.*, card.display_name, card.ip_address, card.fqdn,
                     (c.status IN ('open','in_progress') AND c.due_at < NOW()) AS overdue,
                     (c.status IN ('open','in_progress') AND c.due_at >= NOW()
                      AND c.due_at <= NOW() + (policy.near_due_days || ' days')::interval) AS near_due
-                    FROM remediation_cases c JOIN asset_cards card ON card.asset_id=c.asset_id
-                    CROSS JOIN remediation_sla_policy policy {where}
-                    ORDER BY CASE WHEN c.status IN ('open','in_progress') AND c.due_at < NOW() THEN 0 ELSE 1 END,
-                     CASE c.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3
-                     WHEN 'low' THEN 4 ELSE 5 END, c.cvss_score DESC NULLS LAST, c.first_seen_at, c.case_id
-                    LIMIT %s OFFSET %s""",
+                    FROM page JOIN remediation_cases c ON c.case_id=page.case_id
+                    JOIN asset_cards card ON card.asset_id=c.asset_id
+                    JOIN remediation_sla_policy policy ON policy.policy_id=1
+                    ORDER BY page.urgency, page.priority, page.cvss_score DESC NULLS LAST,
+                             page.first_seen_at, page.case_id""",
                 (*params, limit, offset),
             ).fetchall()
         return {"rows": [_case(dict(row)) for row in rows], "total": int(total_row["count"] if total_row else 0)}
@@ -501,12 +507,14 @@ class RemediationRepository:
                 """SELECT COUNT(*) FILTER (WHERE status IN ('open','in_progress')) AS open,
                    COUNT(*) FILTER (WHERE status IN ('open','in_progress') AND due_at < NOW()) AS overdue,
                    COUNT(*) FILTER (WHERE status IN ('open','in_progress') AND due_at >= NOW()
-                     AND due_at <= NOW() + (p.near_due_days || ' days')::interval) AS near_due,
+                     AND due_at <= (SELECT NOW() + (near_due_days || ' days')::interval
+                                    FROM remediation_sla_policy WHERE policy_id=1)) AS near_due,
                    COUNT(*) FILTER (WHERE status='risk_accepted') AS risk_accepted,
                    COUNT(*) FILTER (WHERE status='resolved' AND resolved_at >= NOW()-INTERVAL '30 days') AS resolved_30d,
                    ROUND(AVG(EXTRACT(EPOCH FROM (resolved_at-first_seen_at))/86400)
                      FILTER (WHERE resolved_at IS NOT NULL),1) AS mean_time_to_resolve_days
-                   FROM remediation_cases CROSS JOIN remediation_sla_policy p GROUP BY p.near_due_days"""
+                   FROM remediation_cases
+                   WHERE EXISTS (SELECT 1 FROM remediation_sla_policy WHERE policy_id=1)"""
             ).fetchone()
         return (
             dict(row)
@@ -729,6 +737,7 @@ class RemediationRepository:
             current_keys: set[str] = set()
             created = reopened = resolved = 0
             existing_updates: list[tuple[Any, ...]] = []
+            new_cases: list[tuple[Any, ...]] = []
             reopened_case_ids: list[str] = []
             for finding in rows:
                 key = finding["vulnerability_key"]
@@ -762,9 +771,7 @@ class RemediationRepository:
                     assert days is not None
                     due_at += timedelta(days=days)
                 case_id = __import__("hashlib").md5(f"{asset_id}\x1f{key}".encode(), usedforsecurity=False).hexdigest()
-                conn.execute(
-                    """INSERT INTO remediation_cases(case_id,asset_id,vulnerability_key,title,cve,severity,cvss_score,
-                       passport_internal_id,due_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                new_cases.append(
                     (
                         case_id,
                         asset_id,
@@ -772,16 +779,26 @@ class RemediationRepository:
                         finding["title"],
                         finding["cve"],
                         severity,
-                        finding["cvss_score"],
+                        None if finding["cvss_score"] is None else str(finding["cvss_score"]),
                         finding["passport_internal_id"],
                         due_at,
                     ),
                 )
+            created = len(new_cases)
+            for offset in range(0, created, 5000):
+                columns = [list(column) for column in zip(*new_cases[offset : offset + 5000], strict=True)]
                 conn.execute(
-                    "INSERT INTO remediation_case_events(case_id,event_type,new_status) VALUES (%s,'finding_created','open')",
-                    (case_id,),
+                    """WITH inserted AS (
+                           INSERT INTO remediation_cases(case_id,asset_id,vulnerability_key,title,cve,severity,
+                                                         cvss_score,passport_internal_id,due_at)
+                           SELECT * FROM unnest(%s::text[],%s::text[],%s::text[],%s::text[],%s::text[],
+                                                %s::text[],%s::numeric[],%s::text[],%s::timestamptz[])
+                           RETURNING case_id
+                       )
+                       INSERT INTO remediation_case_events(case_id,event_type,new_status)
+                       SELECT case_id,'finding_created','open' FROM inserted""",
+                    columns,
                 )
-                created += 1
             # Sorted so concurrent writers lock the rows in the same order.
             existing_updates.sort(key=lambda item: item[0])
             for offset in range(0, len(existing_updates), 5000):
@@ -810,11 +827,11 @@ class RemediationRepository:
                     ),
                 )
             if reopened_case_ids:
-                with conn.cursor() as cursor:
-                    cursor.executemany(
-                        "INSERT INTO remediation_case_events(case_id,event_type,old_status,new_status) VALUES (%s,'finding_reappeared','resolved','open')",
-                        [(case_id,) for case_id in reopened_case_ids],
-                    )
+                conn.execute(
+                    """INSERT INTO remediation_case_events(case_id,event_type,old_status,new_status)
+                       SELECT unnest(%s::text[]),'finding_reappeared','resolved','open'""",
+                    (reopened_case_ids,),
+                )
             truncated = conn.execute(
                 "SELECT EXISTS(SELECT 1 FROM asset_card_vulnerability_groups WHERE asset_id=%s AND truncated) AS value",
                 (asset_id,),
@@ -825,37 +842,29 @@ class RemediationRepository:
                 and (now - last_seen.astimezone(UTC)).days < stale_days
             )
             if complete:
-                for key, old in existing.items():
-                    if key not in current_keys and old["status"] not in {"resolved", "false_positive"}:
-                        conn.execute(
-                            "UPDATE remediation_cases SET status='resolved',resolved_at=NOW(),version=version+1,updated_at=NOW() WHERE case_id=%s",
-                            (old["case_id"],),
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO remediation_case_events (
-                                case_id, event_type, old_status, new_status,
-                                changes_json
-                            )
-                            VALUES (
-                                %s, 'finding_absent', %s, 'resolved', %s::jsonb
-                            )
-                            """,
-                            (
-                                old["case_id"],
-                                old["status"],
-                                json.dumps(
-                                    {
-                                        "severity": old["severity"],
-                                        "cve": old["cve"],
-                                        "title": old["title"],
-                                        "asset_id": asset_id,
-                                    },
-                                    default=str,
-                                ),
-                            ),
-                        )
-                        resolved += 1
+                absent = [
+                    old["case_id"] for key, old in existing.items()
+                    if key not in current_keys and old["status"] not in {"resolved", "false_positive"}
+                ]
+                # The earlier SELECT FOR UPDATE holds these rows until the event snapshot is saved.
+                for offset in range(0, len(absent), 5000):
+                    result = conn.execute(
+                        """WITH previous AS MATERIALIZED (
+                               SELECT case_id,status,severity,cve,title,asset_id FROM remediation_cases
+                               WHERE case_id=ANY(%s::text[])
+                           ), closed AS (
+                               UPDATE remediation_cases c SET status='resolved',resolved_at=NOW(),
+                                      version=c.version+1,updated_at=NOW()
+                               FROM previous p WHERE c.case_id=p.case_id
+                               RETURNING c.case_id,p.status,p.severity,p.cve,p.title,p.asset_id
+                           )
+                           INSERT INTO remediation_case_events(case_id,event_type,old_status,new_status,changes_json)
+                           SELECT case_id,'finding_absent',status,'resolved',
+                                  jsonb_build_object('severity',severity,'cve',cve,'title',title,'asset_id',asset_id)
+                           FROM closed""",
+                        (absent[offset : offset + 5000],),
+                    )
+                    resolved += result.rowcount
         return {"created": created, "reopened": reopened, "resolved": resolved}
 
 

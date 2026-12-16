@@ -228,12 +228,19 @@ class AutomationRepository:
                     now,
                 ),
             ).fetchone()
-            for index, step in enumerate(steps):
+            if steps:
                 conn.execute(
                     """INSERT INTO automation_run_steps
                        (run_id, step_index, step_id, step_type, status, input_json, updated_at)
-                       VALUES (%s,%s,%s,%s,'pending',%s,%s)""",
-                    (run_id, index, step.get("step_id") or f"step-{index + 1}", step.get("type"), _dump(step), now),
+                       SELECT %s, position-1, step_id, step_type, 'pending', input_json, %s
+                       FROM unnest(%s::text[],%s::text[],%s::text[]) WITH ORDINALITY
+                       AS items(step_id, step_type, input_json, position)""",
+                    (
+                        run_id, now,
+                        [step.get("step_id") or f"step-{i + 1}" for i, step in enumerate(steps)],
+                        [step.get("type") for step in steps],
+                        [_dump(step) for step in steps],
+                    ),
                 )
         assert row is not None
         return self._decode_run(dict(row))

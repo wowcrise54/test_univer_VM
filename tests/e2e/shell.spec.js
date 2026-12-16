@@ -379,6 +379,90 @@ async function installApiMock(page, overrides = {}) {
   });
 }
 
+test("CIRCL and MP VM share the passport layout with CIRCL source details", async ({
+  page,
+}) => {
+  const mpvm = {
+    internal_id: "mpvm-example",
+    name: "MP VM example",
+    has_detail: true,
+  };
+  const raw = {
+    source: "circl",
+    description: "CIRCL example description",
+    updatedAt: "2026-01-02T00:00:00Z",
+    references: ["https://example.com/advisory"],
+    cvss: [{ version: "3.1", baseScore: 0, vectorString: "CVSS:3.1/AV:L" }],
+    affected: [
+      {
+        vendor: "Example vendor",
+        product: "Example product",
+        versions: [{ version: "1.0", lessThan: "2.0", status: "affected" }],
+      },
+    ],
+    workarounds: ["Example workaround"],
+  };
+  const circl = {
+    internal_id: "circl:CVE-2026-1234",
+    name: "CIRCL example",
+    has_detail: true,
+    raw_detail: raw,
+  };
+  await installApiMock(page, {
+    "/api/vulnerability-passports/local": (route) =>
+      route.fulfill({ json: { rows: [mpvm, circl], total: 2 } }),
+    "/api/vulnerability-passports/mpvm-example": (route) =>
+      route.fulfill({
+        json: {
+          passport: mpvm,
+          raw: { description: "MP VM example description" },
+        },
+      }),
+    "/api/vulnerability-passports/circl%3ACVE-2026-1234": (route) =>
+      route.fulfill({ json: { passport: circl, raw } }),
+  });
+  await page.goto("/passports");
+  await page.getByRole("button", { name: "Найти", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "Карточка паспорта уязвимости",
+  });
+  for (const passport of [mpvm, circl]) {
+    await page
+      .getByRole("row")
+      .filter({ hasText: passport.name })
+      .getByRole("button", { name: "Открыть", exact: true })
+      .click();
+    for (const heading of [
+      "Основная информация",
+      "Описание",
+      "Как исправить",
+      "CVE",
+      "Ссылки",
+      "Идентификаторы",
+    ]) {
+      await expect(
+        dialog.getByRole("heading", { name: heading, exact: true }),
+      ).toBeVisible();
+    }
+    if (passport === mpvm) {
+      await expect(dialog.getByText("MP VM example description")).toBeVisible();
+      await dialog.getByRole("button", { name: "Закрыть" }).click();
+    }
+  }
+  await expect(dialog.getByText("Дата обновления")).toBeVisible();
+  await expect(
+    dialog.getByRole("link", { name: "https://example.com/advisory" }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("CVSS:3.1/AV:L", { exact: false }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("Example product", { exact: false }),
+  ).toBeVisible();
+  await expect(dialog.getByText("1.0 < 2.0", { exact: false })).toBeVisible();
+  await expect(dialog.getByText("Example workaround")).toBeVisible();
+});
+
 test("passport refresh disappears on completion and stays hidden after reload", async ({
   page,
 }) => {

@@ -26,6 +26,29 @@ def connect():
     return diagnostics.DiagnosticConnection.connect(db.DATABASE_URL, cursor_factory=diagnostics.DiagnosticCursor)
 
 
+def test_info_skips_sql_description_until_failure(transaction_logs, monkeypatch):
+    from dataclasses import replace
+
+    diagnostics.configure_diagnostics(replace(transaction_logs, level="INFO"), force=True)
+    original = diagnostics._describe_statement
+    descriptions = []
+
+    def describe(text):
+        descriptions.append(original(text))
+        return descriptions[-1]
+
+    monkeypatch.setattr(diagnostics, "_describe_statement", describe)
+    with pytest.raises(psycopg.errors.SyntaxError), connect() as connection, connection.cursor() as cursor:
+        cursor.execute("CREATE TEMP TABLE info_test(value int)")
+        cursor.executemany("INSERT INTO info_test VALUES (%s)", [(1,), (2,)])
+        assert cursor.execute("SELECT COUNT(*) FROM info_test").fetchone() == (2,)
+        assert not descriptions
+        cursor.execute("SELECT FROM")
+    assert len(descriptions) == 1
+    error = next(item for item in read_events(transaction_logs) if item["event"] == "db.query.failed")
+    assert error["sql_hash"] == descriptions[0]["sql_hash"]
+
+
 @pytest.mark.parametrize("generator", [False, True])
 def test_batch_commit_preserves_data_and_omits_parameter_values(transaction_logs, generator):
     with connect() as connection:

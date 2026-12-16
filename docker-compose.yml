@@ -32,6 +32,22 @@ services:
       - ./output:/app/output
     restart: unless-stopped
 
+  circl-sync:
+    build: .
+    profiles: ["circl"]
+    command: ["python", "-m", "app.services.circl_sync"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
+    depends_on:
+      mpvm-client:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
   postgres:
     # The persistent project volume was initialized by PostgreSQL 16.
     # A major-version upgrade requires pg_upgrade and must not happen implicitly.

@@ -256,17 +256,27 @@ export function AssetVulnerabilitiesTabPaged({ assetId, onOpenPassport }) {
         >
           Уязвимости, найденные Wazuh
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={vulnerabilityView === "circl"}
+          className={vulnerabilityView === "circl" ? "is-active" : ""}
+          onClick={() => setVulnerabilityView("circl")}
+        >
+          Уязвимости, найденные CIRCL
+        </button>
       </div>
-      {vulnerabilityView === "wazuh" ? (
+      {["wazuh", "circl"].includes(vulnerabilityView) ? (
         <AssetWazuhMatches
-          key={assetId}
+          key={`${assetId}:${vulnerabilityView}`}
           assetId={assetId}
           onOpenPassport={onOpenPassport}
+          source={vulnerabilityView === "circl" ? "circl" : "wazuh-cti"}
         />
       ) : null}
       <div
         className="asset-vulnerability-mpvm"
-        hidden={vulnerabilityView === "wazuh"}
+        hidden={["wazuh", "circl"].includes(vulnerabilityView)}
       >
         <div className="asset-vulnerability-toolbar">
           {sources.map((source, index) => (

@@ -107,20 +107,15 @@ def list_asset_findings(
             a.ip_address, s.name, vf.cve
         """
 
+    # Text search needs both joins. Share that scan with the page; otherwise
+    # count only the findings table, whose asset FK is non-null.
+    joins = "JOIN assets a ON a.id = vf.asset_id LEFT JOIN software s ON s.id = vf.software_id"
+    count_column = "COUNT(*) OVER () AS match_count," if q else ""
     with connection.connect() as conn:
-        total_row = conn.execute(
-            f"""
-            SELECT COUNT(*) AS count
-            FROM vulnerability_findings vf
-            JOIN assets a ON a.id = vf.asset_id
-            LEFT JOIN software s ON s.id = vf.software_id
-            {where}
-            """,
-            params,
-        ).fetchone()
         rows = conn.execute(
             f"""
             SELECT
+                {count_column}
                 vf.id,
                 vf.import_run_id,
                 vf.kind,
@@ -133,16 +128,26 @@ def list_asset_findings(
                 vf.severity,
                 vf.created_at
             FROM vulnerability_findings vf
-            JOIN assets a ON a.id = vf.asset_id
-            LEFT JOIN software s ON s.id = vf.software_id
+            {joins}
             {where}
             ORDER BY {order_sql}
             LIMIT %s OFFSET %s
             """,
             [*params, limit, offset],
         ).fetchall()
-    assert total_row is not None
-    return {"total": int(total_row["count"]), "rows": rows_to_dicts(rows), "limit": limit, "offset": offset}
+        if q and rows:
+            total = int(rows[0]["match_count"])
+            for row in rows:
+                del row["match_count"]
+        elif q and not offset:
+            total = 0
+        else:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS count FROM vulnerability_findings vf {joins if q else ''} {where}", params
+            ).fetchone()
+            assert total_row is not None
+            total = int(total_row["count"])
+    return {"total": total, "rows": rows_to_dicts(rows), "limit": limit, "offset": offset}
 
 
 def get_summary() -> dict[str, Any]:

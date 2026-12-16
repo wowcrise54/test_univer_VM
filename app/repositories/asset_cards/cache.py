@@ -254,6 +254,32 @@ def load_asset_card_cache(
     }
 
 
+def paging_card(
+    conn: psycopg.Connection[dict[str, Any]], asset_id: str, *, include_vulnerabilities: bool = False
+) -> dict[str, Any] | None:
+    """Avoid transferring the full legacy JSON on each normalized page."""
+    row = conn.execute(
+        """SELECT c.asset_id,c.display_name,c.asset_type,c.fqdn,c.hostname,c.ip_address,
+                  c.os_name,c.os_version,c.vulnerability_level,c.root_json,
+                  CASE WHEN %s THEN c.vulnerabilities_json END AS vulnerabilities_json,
+                  (NOT EXISTS (
+                       SELECT 1 FROM asset_card_nodes WHERE asset_id=c.asset_id
+                       UNION ALL SELECT 1 FROM asset_card_collections WHERE asset_id=c.asset_id
+                       UNION ALL SELECT 1 FROM asset_card_table_rows WHERE asset_id=c.asset_id
+                   ) AND (c.nodes_json <> '[]' OR c.collections_json <> '[]' OR c.table_rows_json <> '[]'))
+                   OR (NOT EXISTS (
+                       SELECT 1 FROM asset_card_vulnerability_groups WHERE asset_id=c.asset_id
+                   ) AND c.vulnerabilities_json <> '{}') AS check_legacy
+           FROM asset_cards c WHERE c.asset_id=%s""",
+        (include_vulnerabilities, asset_id),
+    ).fetchone()
+    if row and row.get("check_legacy"):
+        row = conn.execute("SELECT * FROM asset_cards WHERE asset_id=%s", (asset_id,)).fetchone()
+        if row:
+            _hydrate_legacy_asset_card_cache(conn, asset_id, dict(row))
+    return row
+
+
 def _hydrate_legacy_asset_card_cache(
     conn: psycopg.Connection[dict[str, Any]],
     asset_id: str,
@@ -347,12 +373,16 @@ def asset_card_search_index_coverage() -> dict[str, int]:
 
 
 def asset_card_software_inventory_coverage() -> dict[str, int]:
-    coverage = asset_card_search_index_coverage()
+    schema.init_db()
+    with connection.connect() as conn:
+        coverage = conn.execute(
+            """SELECT COUNT(*) AS total, COUNT(software_inventory_updated_at) AS indexed
+               FROM asset_cards"""
+        ).fetchone()
+    assert coverage is not None
     return {
-        "software_inventory_total_cards": coverage["software_inventory_total_cards"],
-        "software_inventory_indexed_cards": coverage[
-            "software_inventory_indexed_cards"
-        ],
+        "software_inventory_total_cards": int(coverage["total"]),
+        "software_inventory_indexed_cards": int(coverage["indexed"]),
     }
 
 

@@ -1667,6 +1667,7 @@ class AssetCardDatabaseTests(unittest.TestCase):
                 }]
                 findings_result = MagicMock()
                 findings_result.fetchall.return_value = [{
+                    "group_id": 7,
                     "vulnerability_json": "{}",
                     "severity": "high",
                     "name": "Finding",
@@ -1685,6 +1686,7 @@ class AssetCardDatabaseTests(unittest.TestCase):
                 result = db.load_asset_card_vulnerabilities(connection, "asset-1")
                 finding = result["sources"][0]["groups"][0]["items"][0]
 
+                self.assertEqual(connection.execute.call_args.args[1], ([7],))
                 self.assertEqual(finding["passports"], passports)
                 self.assertEqual(finding["passport_ids"], [item["internal_id"] for item in passports])
 
