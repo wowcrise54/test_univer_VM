@@ -31,6 +31,22 @@ EXPECTED_TOOLS = {
     "list_host_vulnerability_groups",
     "list_host_vulnerability_findings",
     "get_vulnerability_trends",
+    "search_software",
+    "find_hosts_by_software",
+    "list_host_packages",
+    "list_host_software",
+    "aggregate_inventory",
+    "software_inventory_summary",
+    "list_asset_query_fields",
+    "query_assets",
+    "list_assets",
+    "asset_summary",
+    "search_vulnerability_passports",
+    "get_vulnerability_passport",
+    "get_vulnerability_advisories",
+    "get_passport_asset_links",
+    "get_host_wazuh_findings",
+    "get_host_circl_findings",
 }
 
 
@@ -262,3 +278,25 @@ def test_external_vulnerability_sources_are_accepted():
 
     assert all(not result.is_error for result in _with_client(api, scenario))
     assert [api.params(request)["source"] for request in api.data_requests()] == ["wazuh", "circl"]
+
+
+def test_inventory_and_passport_tools_use_local_read_paths():
+    api = FakeApi()
+    api.json("/api/mcp-read/inventory", {"rows": [{"name": "curl"}], "total": 1, "offset": 0, "limit": 50})
+    api.json("/api/mcp-read/passports/p1", {"source": "local_saved_data", "passport": {"internal_id": "p1", "has_detail": False}})
+    api.json("/api/mcp-read/assets/query", {"rows": [], "total": 0, "offset": 0, "limit": 50})
+
+    async def scenario(client: Client):
+        return [
+            await client.call_tool("list_host_packages", {"asset_id": "a"}),
+            await client.call_tool("find_hosts_by_software", {"name": "curl"}),
+            await client.call_tool("get_vulnerability_passport", {"passport_id": "p1"}),
+            await client.call_tool("query_assets", {"query": {"field_path": "asset.ipAddress", "operator": "in_cidr", "value": "10.0.0.0/24"}}),
+        ]
+
+    results = _with_client(api, scenario)
+    assert all(not result.is_error for result in results)
+    assert body(results[2])["has_detail"] is False
+    assert {request.method for request in api.data_requests()} == {"GET"}
+    assert api.params(api.data_requests()[0])["kind"] == "package"
+    assert api.params(api.data_requests()[1])["distinct_hosts"] == "true"

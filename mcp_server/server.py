@@ -17,6 +17,7 @@ from .client import AppClient
 from .config import McpSettings
 from .principal import TokenAuthenticator, current_principal
 from .shaping import render
+from .tools import intelligence, inventory
 
 logger = logging.getLogger("mpvm_mcp")
 
@@ -430,4 +431,6 @@ def build_server(
             cap,
         )
 
+    inventory.register(read_only_tool, client, cap)
+    intelligence.register(read_only_tool, client, cap)
     return server

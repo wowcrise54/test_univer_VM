@@ -117,7 +117,7 @@ def test_mcp_is_served_on_the_application_port_behind_a_token():
         assert tools.status_code == 200
         names = {tool["name"] for tool in tools.json()["result"]["tools"]}
         assert {"find_hosts_by_vulnerability", "get_vulnerability_cvss"} <= names
-        assert len(names) == 15
+        assert len(names) == 37
 
         # the application keeps serving everything else, including its SPA fallback
         assert client.get("/api/vulnerabilities/summary").status_code == 200
