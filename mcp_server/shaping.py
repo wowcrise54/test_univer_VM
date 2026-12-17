@@ -42,6 +42,14 @@ def fit_response(data: Any, max_chars: int, *, paged: bool = True) -> dict[str, 
     or a misleading partial row.
     """
     result: dict[str, Any] = data if isinstance(data, dict) else {"rows": data}
+    result = dict(result)
+    initial_key = _page_key(result) if paged else None
+    if initial_key:
+        _mark_page(result, initial_key)
+    for name in ("operations", "assets"):
+        if paged and isinstance(result.get(name), dict) and (nested_page := _page_key(result[name])):
+            result[name] = dict(result[name])
+            _mark_page(result[name], nested_page)
     if _size(result) <= max_chars:
         return result
 

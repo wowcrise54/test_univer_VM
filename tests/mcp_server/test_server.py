@@ -47,6 +47,14 @@ EXPECTED_TOOLS = {
     "get_passport_asset_links",
     "get_host_wazuh_findings",
     "get_host_circl_findings",
+    "generate_vulnerability_report",
+    "generate_asset_inventory_report",
+    "generate_remediation_report",
+    "compare_host_snapshots",
+    "compare_vulnerability_snapshots",
+    "get_remediation_case",
+    "get_remediation_policy",
+    "get_remediation_efficiency",
 }
 
 
@@ -300,3 +308,26 @@ def test_inventory_and_passport_tools_use_local_read_paths():
     assert {request.method for request in api.data_requests()} == {"GET"}
     assert api.params(api.data_requests()[0])["kind"] == "package"
     assert api.params(api.data_requests()[1])["distinct_hosts"] == "true"
+
+
+def test_report_csv_and_snapshot_comparison():
+    api = FakeApi()
+    api.json("/api/mcp-read/report/vulnerabilities", {"rows": [{"name": "=test"}], "total": 2, "offset": 0, "limit": 1})
+    api.json("/api/asset-cards/a/history", {"items": [
+        {"captured_at": "2026-01-02", "summary": {"os_version": "2"}},
+        {"captured_at": "2026-01-01", "summary": {"os_version": "1"}},
+    ]})
+
+    async def scenario(client: Client):
+        return [
+            await client.call_tool("generate_vulnerability_report", {"format": "csv", "limit": 1}),
+            await client.call_tool("compare_host_snapshots", {"asset_id": "a"}),
+        ]
+
+    results = _with_client(api, scenario)
+    assert all(not result.is_error for result in results)
+    report = body(results[0])
+    assert "'=test" in report["csv"]
+    assert report["next_offset"] == 1
+    assert body(results[1])["changes"] == [{"field": "os_version", "before": "1", "after": "2"}]
+    assert {request.method for request in api.data_requests()} == {"GET"}

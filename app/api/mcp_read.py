@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from ..repositories.asset_cards.queries import query_asset_cards_by_fields
 from ..repositories.asset_cards.search_index import list_asset_card_search_fields
 from ..repositories.mcp_inventory import inventory
+from ..repositories.mcp_reports import vulnerability_report
 from ..repositories.passports.catalog import get_vulnerability_passport
 
 router = APIRouter(prefix="/api/mcp-read", tags=["mcp-read"])
@@ -54,3 +55,13 @@ def read_passport(passport_id: str) -> dict[str, Any]:
     if passport is None:
         raise HTTPException(404, detail={"code": "PASSPORT_NOT_FOUND", "message": "No saved passport"})
     return {"source": "local_saved_data", "passport": passport}
+
+
+@router.get("/report/vulnerabilities")
+def read_vulnerability_report(
+    source: Literal["os", "software", "docker", "wazuh", "circl"] | None = None,
+    severity: Literal["critical", "high", "medium", "low", "unknown"] | None = None,
+    asset_id: Filter = None, q: Filter = None, limit: Limit = 50, offset: Offset = 0,
+) -> dict[str, Any]:
+    return vulnerability_report(source=source, severity=severity, asset_id=asset_id, q=q,
+                                limit=limit, offset=offset)

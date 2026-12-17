@@ -60,6 +60,7 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], str] = {
     ("GET", "/api/mcp-read/fields"): "asset_cards.read",
     ("GET", "/api/mcp-read/inventory"): "asset_cards.read",
     ("GET", "/api/mcp-read/passports/{passport_id}"): "passports.read",
+    ("GET", "/api/mcp-read/report/vulnerabilities"): "assets.read",
     ("GET", "/api/mpvm/lookups"): "connection.read",
     ("GET", "/api/mpvm/scanner-tasks/remote"): "connection.read",
     ("GET", "/api/notifications"): "notifications.read",
