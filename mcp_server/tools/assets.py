@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
+
+from pydantic import Field
+
+from ..shaping import render
+from .common import Limit, Offset
+
+
+def register(read_only_tool: Any, client: Any, cap: int) -> None:
+    @read_only_tool
+    async def find_hosts(
+        q: Annotated[str | None, Field(max_length=500, description="Name, FQDN, IP or asset id fragment.")] = None,
+        limit: Limit = 25,
+        offset: Offset = 0,
+    ) -> str:
+        """Find hosts among the saved asset cards."""
+        return render(await client.get("/api/asset-cards/local", q=q, limit=limit, offset=offset), cap)
+
+    @read_only_tool
+    async def get_host(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500, description="MP VM asset id of the host.")],
+        section: Annotated[
+            Literal["summary", "configuration", "vulnerabilities"], Field(description="Which part of the card.")
+        ] = "summary",
+    ) -> str:
+        """Get a saved host card (summary by default)."""
+        return render(await client.get(f"/api/asset-cards/{quote(asset_id, safe='')}", section=section), cap)
+
+    @read_only_tool
+    async def list_host_configuration_tree(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500, description="Saved asset ID.")],
+        parent_path: Annotated[str | None, Field(max_length=2000, description="Parent path from the tree.")] = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+    ) -> str:
+        """Discover configuration nodes and collections (including software and packages when collected)."""
+        return render(
+            await client.get(
+                f"/api/asset-cards/{quote(asset_id, safe='')}/configuration/tree", parent_path=parent_path, limit=limit
+            ),
+            cap,
+            paged=False,
+        )
+
+    @read_only_tool
+    async def get_host_configuration_detail(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+        path: Annotated[str, Field(min_length=1, max_length=2000, description="Path returned by list_host_configuration_tree.")],
+        kind: Annotated[Literal["root", "node", "collection"], Field(description="Kind returned by the tree.")] = "node",
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ) -> str:
+        """Read a saved configuration node or a page of collection items, without refreshing the card."""
+        return render(
+            await client.get(
+                f"/api/asset-cards/{quote(asset_id, safe='')}/configuration/detail",
+                path=path, kind=kind, limit=limit, offset=offset,
+            ),
+            cap,
+        )
+
+    @read_only_tool
+    async def get_host_history(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+        limit: Limit = 20,
+    ) -> str:
+        """Read the saved history of an asset card; no scan or refresh is started."""
+        return render(await client.get(f"/api/asset-cards/{quote(asset_id, safe='')}/history", limit=limit), cap)
+
+    @read_only_tool
+    async def list_host_vulnerability_groups(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+    ) -> str:
+        """Discover saved vulnerability groups and their collection IDs on an asset."""
+        return render(await client.get(f"/api/asset-cards/{quote(asset_id, safe='')}/vulnerabilities/groups"), cap)
+
+    @read_only_tool
+    async def list_host_vulnerability_findings(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+        source: Annotated[str, Field(min_length=1, max_length=100, description="Source returned by list_host_vulnerability_groups.")],
+        collection_id: Annotated[str, Field(min_length=1, max_length=2000, description="Collection ID returned by the groups tool.")],
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ) -> str:
+        """Page through detailed saved findings in one vulnerability group."""
+        return render(
+            await client.get(
+                f"/api/asset-cards/{quote(asset_id, safe='')}/vulnerabilities/findings",
+                source=source, collection_id=collection_id, limit=limit, offset=offset,
+            ),
+            cap,
+        )

@@ -272,3 +272,29 @@ def test_a_revoked_token_is_reported_without_leaking_secrets(seeded):
         current_principal.reset(marker)
     assert error.status == 401 and error.code == "AUTH_REQUIRED"
     assert PASSWORD not in str(error)
+
+
+def test_mcp_inventory_and_reports_use_real_postgres(seeded):
+    with db.connect() as conn:
+        for asset_id, version in (("web-1", "8.0"), ("web-2", "8.0"), ("db-1", "7.0")):
+            conn.execute(
+                """INSERT INTO asset_card_software_inventory(
+                    asset_id, entity_path, soft_name, soft_name_normalized,
+                    soft_version, soft_version_normalized, updated_at)
+                    VALUES(%s,'asset.software[0]','curl','curl',%s,%s,%s)""",
+                (asset_id, version, version, db.now_utc()),
+            )
+        conn.execute("UPDATE asset_cards SET software_inventory_updated_at=%s", (db.now_utc(),))
+    first = _call("find_hosts_by_software", {"name": "curl", "version": "8.0", "kind": "software", "limit": 1})
+    assert first["total"] == 2 and first["next_offset"] == 1
+    second = _call("find_hosts_by_software", {"name": "curl", "version": "8.0", "kind": "software", "offset": 1, "limit": 1})
+    assert first["rows"][0]["asset_id"] != second["rows"][0]["asset_id"]
+    assert second["next_offset"] is None
+    aggregated = _call("aggregate_inventory", {"name": "curl", "kind": "software"})
+    assert aggregated["rows"][0]["asset_count"] == 2
+    assert aggregated["coverage"]["software_indexed_cards"] == 3
+    report = _call("generate_vulnerability_report", {"source": "software", "asset_id": "web-1", "limit": 1})
+    assert report["total"] == 2 and report["next_offset"] == 1
+    passport = _call("get_vulnerability_passport", {"passport_id": "p-3094", "section": "detail"})
+    assert passport["raw_detail"]["howToFix"] == "Upgrade xz to 5.6.2"
+    assert passport["source"] == "local_saved_data"

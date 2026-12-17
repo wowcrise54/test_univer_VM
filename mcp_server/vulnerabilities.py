@@ -44,7 +44,7 @@ DATA_SOURCE_NOTE = (
 
 
 class Getter(Protocol):
-    async def get(self, path: str, **params: Any) -> Any: ...
+    async def get(self, path: str, /, **params: Any) -> Any: ...
 
 
 def _text(value: Any) -> str:
