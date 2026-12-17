@@ -4,6 +4,7 @@ import functools
 import logging
 import time
 from typing import Annotated, Any, Literal
+from datetime import datetime
 from urllib.parse import quote
 
 from mcp.server.mcpserver import MCPServer
@@ -31,7 +32,7 @@ INSTRUCTIONS = (
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
 Severity = Literal["critical", "high", "medium", "low", "unknown"]
-Source = Literal["os", "software", "docker"]
+Source = Literal["os", "software", "docker", "wazuh", "circl"]
 Limit = Annotated[int, Field(ge=1, le=200, description="Maximum number of rows to return.")]
 Offset = Annotated[int, Field(ge=0, description="Rows to skip, for paging.")]
 
@@ -84,7 +85,7 @@ def build_server(
     async def find_hosts_by_vulnerability(
         query: Annotated[str, Field(min_length=2, max_length=500, description="CVE id (CVE-2024-3094), vulnerability id or name.")],
         severity: Annotated[Severity | None, Field(description="Only findings of this severity.")] = None,
-        source: Annotated[Source | None, Field(description="Only OS, software or docker findings.")] = None,
+        source: Annotated[Source | None, Field(description="Only OS, software, Docker, Wazuh CTI or CIRCL findings.")] = None,
         host_q: Annotated[str | None, Field(max_length=500, description="Only hosts whose name, FQDN or IP contains this text.")] = None,
         limit: Limit = 50,
         offset: Offset = 0,
@@ -123,7 +124,7 @@ def build_server(
     async def get_vulnerability_fix_info(
         query: Annotated[str, Field(min_length=2, max_length=500, description="CVE id, vulnerability id or name.")],
         severity: Annotated[Severity | None, Field(description="Only findings of this severity.")] = None,
-        source: Annotated[Source | None, Field(description="Only OS, software or docker findings.")] = None,
+        source: Annotated[Source | None, Field(description="Only OS, software, Docker, Wazuh CTI or CIRCL findings.")] = None,
     ) -> str:
         """Tell whether a vulnerability can be fixed according to its MP VM passport (information only, nothing is applied)."""
         return render(await vuln.get_fix_info(client, query=query, severity=severity, source=source), cap)
@@ -132,7 +133,7 @@ def build_server(
     async def search_vulnerabilities(
         q: Annotated[str | None, Field(max_length=500, description="Substring of CVE, id, name or affected object.")] = None,
         severity: Annotated[Severity | None, Field(description="Severity filter.")] = None,
-        source: Annotated[Source | None, Field(description="OS, software or docker.")] = None,
+        source: Annotated[Source | None, Field(description="OS, software, Docker, Wazuh CTI or CIRCL.")] = None,
         has_fix: Annotated[Literal["yes", "no", "any"] | None, Field(description="Filter by fix described in the passport.")] = None,
         fix_q: Annotated[str | None, Field(max_length=500, description="Text to find inside the fix description.")] = None,
         host_q: Annotated[str | None, Field(max_length=500, description="Limit to hosts matching this text.")] = None,
@@ -177,7 +178,7 @@ def build_server(
     async def list_host_vulnerabilities(
         asset_id: Annotated[str, Field(min_length=1, max_length=500, description="MP VM asset id of the host.")],
         severity: Annotated[Severity | None, Field(description="Severity filter.")] = None,
-        source: Annotated[Source | None, Field(description="OS, software or docker.")] = None,
+        source: Annotated[Source | None, Field(description="OS, software, Docker, Wazuh CTI or CIRCL.")] = None,
         limit: Limit = 50,
         offset: Offset = 0,
     ) -> str:
@@ -346,6 +347,85 @@ def build_server(
                 tag=tag,
                 limit=limit,
                 offset=offset,
+            ),
+            cap,
+        )
+
+    @read_only_tool
+    async def list_host_configuration_tree(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500, description="Saved asset ID.")],
+        parent_path: Annotated[str | None, Field(max_length=2000, description="Parent path from the tree.")] = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+    ) -> str:
+        """Discover configuration nodes and collections (including software and packages when collected)."""
+        return render(
+            await client.get(
+                f"/api/asset-cards/{quote(asset_id, safe='')}/configuration/tree", parent_path=parent_path, limit=limit
+            ),
+            cap,
+            paged=False,
+        )
+
+    @read_only_tool
+    async def get_host_configuration_detail(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+        path: Annotated[str, Field(min_length=1, max_length=2000, description="Path returned by list_host_configuration_tree.")],
+        kind: Annotated[Literal["root", "node", "collection"], Field(description="Kind returned by the tree.")] = "node",
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ) -> str:
+        """Read a saved configuration node or a page of collection items, without refreshing the card."""
+        return render(
+            await client.get(
+                f"/api/asset-cards/{quote(asset_id, safe='')}/configuration/detail",
+                path=path, kind=kind, limit=limit, offset=offset,
+            ),
+            cap,
+        )
+
+    @read_only_tool
+    async def get_host_history(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+        limit: Limit = 20,
+    ) -> str:
+        """Read the saved history of an asset card; no scan or refresh is started."""
+        return render(await client.get(f"/api/asset-cards/{quote(asset_id, safe='')}/history", limit=limit), cap)
+
+    @read_only_tool
+    async def list_host_vulnerability_groups(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+    ) -> str:
+        """Discover saved vulnerability groups and their collection IDs on an asset."""
+        return render(await client.get(f"/api/asset-cards/{quote(asset_id, safe='')}/vulnerabilities/groups"), cap)
+
+    @read_only_tool
+    async def list_host_vulnerability_findings(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+        source: Annotated[str, Field(min_length=1, max_length=100, description="Source returned by list_host_vulnerability_groups.")],
+        collection_id: Annotated[str, Field(min_length=1, max_length=2000, description="Collection ID returned by the groups tool.")],
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ) -> str:
+        """Page through detailed saved findings in one vulnerability group."""
+        return render(
+            await client.get(
+                f"/api/asset-cards/{quote(asset_id, safe='')}/vulnerabilities/findings",
+                source=source, collection_id=collection_id, limit=limit, offset=offset,
+            ),
+            cap,
+        )
+
+    @read_only_tool
+    async def get_vulnerability_trends(
+        from_at: Annotated[datetime | None, Field(description="Start of the historical period (ISO 8601).")] = None,
+        to_at: Annotated[datetime | None, Field(description="End of the historical period (ISO 8601).")] = None,
+        bucket: Literal["day", "week"] = "day",
+    ) -> str:
+        """Read historical vulnerability statistics, not the current trending-CVE ranking."""
+        return render(
+            await client.get(
+                "/api/vulnerabilities/trends",
+                **{"from": from_at.isoformat() if from_at else None, "to": to_at.isoformat() if to_at else None, "bucket": bucket},
             ),
             cap,
         )

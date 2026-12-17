@@ -25,6 +25,12 @@ EXPECTED_TOOLS = {
     "list_scan_tasks",
     "list_operations",
     "risk_queue",
+    "list_host_configuration_tree",
+    "get_host_configuration_detail",
+    "get_host_history",
+    "list_host_vulnerability_groups",
+    "list_host_vulnerability_findings",
+    "get_vulnerability_trends",
 }
 
 
@@ -205,3 +211,54 @@ def test_get_host_quotes_the_asset_id():
     request = api.data_requests()[-1]
     assert request.url.raw_path.split(b"?")[0] == b"/api/asset-cards/win%2F1"
     assert not result.is_error or "NOT_FOUND" in result.content[0].text
+
+
+def test_new_inventory_and_history_tools_use_only_get():
+    api = FakeApi()
+    root = "/api/asset-cards/asset-1"
+    for path in (
+        root + "/configuration/tree",
+        root + "/configuration/detail",
+        root + "/history",
+        root + "/vulnerabilities/groups",
+        root + "/vulnerabilities/findings",
+        "/api/vulnerabilities/trends",
+    ):
+        api.json(path, {"rows": []})
+    calls = [
+        ("list_host_configuration_tree", {"asset_id": "asset-1", "parent_path": "asset", "limit": 20}),
+        ("get_host_configuration_detail", {"asset_id": "asset-1", "path": "asset.software", "kind": "collection", "limit": 10, "offset": 20}),
+        ("get_host_history", {"asset_id": "asset-1", "limit": 7}),
+        ("list_host_vulnerability_groups", {"asset_id": "asset-1"}),
+        ("list_host_vulnerability_findings", {"asset_id": "asset-1", "source": "software", "collection_id": "c1", "offset": 5}),
+        ("get_vulnerability_trends", {"from_at": "2026-01-01T00:00:00Z", "bucket": "week"}),
+    ]
+
+    async def scenario(client: Client):
+        return [await client.call_tool(name, args) for name, args in calls]
+
+    for result in _with_client(api, scenario):
+        assert not result.is_error, result.content
+    requests = api.data_requests()
+    assert {request.method for request in requests} == {"GET"}
+    assert [request.url.path for request in requests] == [
+        root + "/configuration/tree", root + "/configuration/detail", root + "/history",
+        root + "/vulnerabilities/groups", root + "/vulnerabilities/findings", "/api/vulnerabilities/trends",
+    ]
+    assert api.params(requests[1]) == {"path": "asset.software", "kind": "collection", "limit": "10", "offset": "20"}
+    assert api.params(requests[4])["collection_id"] == "c1"
+    assert api.params(requests[4])["offset"] == "5"
+    assert api.params(requests[5]) == {"from": "2026-01-01T00:00:00+00:00", "bucket": "week"}
+
+
+def test_external_vulnerability_sources_are_accepted():
+    api = _api()
+
+    async def scenario(client: Client):
+        return [
+            await client.call_tool("search_vulnerabilities", {"source": "wazuh"}),
+            await client.call_tool("list_host_vulnerabilities", {"asset_id": "a", "source": "circl"}),
+        ]
+
+    assert all(not result.is_error for result in _with_client(api, scenario))
+    assert [api.params(request)["source"] for request in api.data_requests()] == ["wazuh", "circl"]
