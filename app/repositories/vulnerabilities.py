@@ -1990,7 +1990,7 @@ class VulnerabilityAnalyticsRepository:
         conn: Any,
         *,
         score_filter: str,
-        bounds: list[float],
+        bounds: builtins.list[float],
         expression: str,
         direction: str,
         limit: int,

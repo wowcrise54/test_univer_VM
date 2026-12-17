@@ -5,11 +5,11 @@ from typing import Any
 
 from ..persistence import connection
 from .mcp_inventory import read_page
-from .vulnerabilities import _filtered_findings_cte
+from .vulnerabilities import VulnerabilitySource, _filtered_findings_cte
 
 
 def vulnerability_report(
-    *, source: str | None = None, severity: str | None = None,
+    *, source: VulnerabilitySource | None = None, severity: str | None = None,
     asset_id: str | None = None, q: str | None = None,
     limit: int = 50, offset: int = 0,
 ) -> dict[str, Any]:

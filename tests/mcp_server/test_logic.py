@@ -269,3 +269,42 @@ def test_get_fix_info_reports_status_per_vulnerability():
     result = asyncio.run(run())
     assert [v["fix"]["status"] for v in result["vulnerabilities"]] == ["available", "unknown"]
     assert "no fix is applied" in result["note"]
+
+
+def test_collect_hosts_can_page_beyond_previous_hard_limit():
+    api = FakeApi()
+
+    def hosts(request: httpx2.Request) -> httpx2.Response:
+        offset = int(request.url.params["offset"])
+        rows = [host_row(f"h{i}") for i in range(offset, min(offset + 500, 2201))]
+        return httpx2.Response(200, json={"total": 2201, "rows": rows})
+
+    api.routes["/api/vulnerabilities/hosts"] = hosts
+
+    async def run():
+        client = make_client(api.transport())
+        try:
+            return await vuln.collect_hosts(client, "id:1")
+        finally:
+            await client.aclose()
+
+    rows, total, truncated = asyncio.run(run())
+    assert len(rows) == total == 2201
+    assert not truncated
+
+
+def test_search_collects_hosts_for_more_than_ten_selectors():
+    api = FakeApi()
+    api.json("/api/vulnerabilities", {"total": 12, "rows": [
+        vuln_row(f"id:{i}", cve="CVE-2024-3094") for i in range(12)
+    ]})
+
+    def hosts(request: httpx2.Request) -> httpx2.Response:
+        selector = request.url.params["selector"]
+        return httpx2.Response(200, json={"total": 1, "rows": [host_row(selector)]})
+
+    api.routes["/api/vulnerabilities/hosts"] = hosts
+    result = _find(api, query="CVE-2024-3094")
+    assert result["total_hosts"] == result["matched_vulnerability_count"] == 12
+    assert result["vulnerability_details_truncated"] is True
+    assert result["truncated"] is False

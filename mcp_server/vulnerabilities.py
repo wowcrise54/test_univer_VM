@@ -18,7 +18,6 @@ FIX_UNKNOWN = "unknown"
 
 PAGE_SIZE = 500
 MAX_SELECTORS = 10
-MAX_HOSTS_PER_SELECTOR = 2000
 MAX_FIX_TEXT_CHARS = 2000
 MAX_PASSPORTS = 5
 MAX_LISTED_OBJECTS = 5
@@ -250,10 +249,20 @@ async def resolve_vulnerabilities(
     severity: str | None = None,
     source: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, int]:
-    result = await client.get("/api/vulnerabilities", q=query, severity=severity, source=source, limit=PAGE_SIZE)
-    rows = [row for row in result.get("rows", []) if isinstance(row, dict)]
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    total = 0
+    while True:
+        result = await client.get("/api/vulnerabilities", q=query, severity=severity, source=source,
+                                  limit=PAGE_SIZE, **({"offset": offset} if offset else {}))
+        page = [row for row in result.get("rows", []) if isinstance(row, dict)]
+        total = int(result.get("total") or len(page))
+        rows.extend(page)
+        if not page or offset + len(page) >= total:
+            break
+        offset += len(page)
     matched, kind = match_rows(rows, query)
-    return matched, kind, int(result.get("total") or len(rows))
+    return matched, kind, max(0, total - len(rows))
 
 
 async def collect_hosts(
@@ -267,7 +276,7 @@ async def collect_hosts(
     hosts: list[dict[str, Any]] = []
     total = 0
     offset = 0
-    while offset < MAX_HOSTS_PER_SELECTOR:
+    while True:
         page = await client.get(
             "/api/vulnerabilities/hosts",
             selector=selector,
@@ -280,7 +289,7 @@ async def collect_hosts(
         rows = [row for row in page.get("rows", []) if isinstance(row, dict)]
         total = int(page.get("total") or 0)
         hosts.extend(rows)
-        offset += PAGE_SIZE
+        offset += len(rows)
         if not rows or offset >= total:
             break
     return hosts, total, total > len(hosts)
@@ -319,7 +328,7 @@ def _merge_hosts(per_selector: list[tuple[str, list[dict[str, Any]]]], *, stale_
                 )
     hosts = sorted(
         merged.values(),
-        key=lambda h: (severity_rank(h.get("severity")), -(h.get("cvss_score") or 0), _text(h.get("display_name")).lower()),
+        key=lambda h: (severity_rank(h.get("severity")), -(h.get("cvss_score") or 0), _text(h.get("display_name")).lower(), _text(h.get("asset_id"))),
     )
     for host in hosts:
         if not host["remediation"]:
@@ -395,11 +404,8 @@ async def _search(
     source: str | None,
     host_q: str | None,
 ) -> dict[str, Any]:
-    matched, match_kind, rows_total = await resolve_vulnerabilities(client, query, severity=severity, source=source)
-    selectors_truncated = len(matched) > MAX_SELECTORS or rows_total > PAGE_SIZE
-    matched = matched[:MAX_SELECTORS]
-
-    selectors = [_text(row.get("selector")) for row in matched if _text(row.get("selector"))]
+    matched, match_kind, missing_rows = await resolve_vulnerabilities(client, query, severity=severity, source=source)
+    selectors = list(dict.fromkeys(_text(row.get("selector")) for row in matched if _text(row.get("selector"))))
     gate = asyncio.Semaphore(HOST_FETCH_CONCURRENCY)
 
     async def fetch(selector: str) -> tuple[str, list[dict[str, Any]], bool]:
@@ -407,12 +413,14 @@ async def _search(
             hosts, _total, cut = await collect_hosts(client, selector, severity=severity, source=source, host_q=host_q)
         return selector, hosts, cut
 
-    fetched = await asyncio.gather(*(fetch(selector) for selector in selectors))
+    fetched: list[tuple[str, list[dict[str, Any]], bool]] = []
+    for start in range(0, len(selectors), HOST_FETCH_CONCURRENCY):
+        fetched.extend(await asyncio.gather(*(fetch(selector) for selector in selectors[start:start + HOST_FETCH_CONCURRENCY])))
     return {
         "matched": matched,
         "match": match_kind,
         "hosts": _merge_hosts([(selector, hosts) for selector, hosts, _cut in fetched], stale_days=stale_days),
-        "truncated": selectors_truncated or any(cut for _selector, _hosts, cut in fetched),
+        "truncated": bool(missing_rows) or any(cut for _selector, _hosts, cut in fetched),
     }
 
 
@@ -461,7 +469,9 @@ async def find_hosts_by_vulnerability(
     result: dict[str, Any] = {
         "query": query,
         "match": found["match"],
-        "vulnerabilities": [slim_vulnerability(row, brief=brief) for row in found["matched"]],
+        "vulnerabilities": [slim_vulnerability(row, brief=brief) for row in found["matched"][:MAX_SELECTORS]],
+        "matched_vulnerability_count": len(found["matched"]),
+        "vulnerability_details_truncated": len(found["matched"]) > MAX_SELECTORS,
         "total_hosts": len(merged),
         "stale_hosts": sum(1 for host in merged if host.get("stale")),
         "hosts_by_severity": dict(Counter(_text(host.get("severity")) or "unknown" for host in merged)),
@@ -486,12 +496,12 @@ async def get_fix_info(
     severity: str | None = None,
     source: str | None = None,
 ) -> dict[str, Any]:
-    matched, match_kind, rows_total = await resolve_vulnerabilities(client, query.strip(), severity=severity, source=source)
+    matched, match_kind, missing_rows = await resolve_vulnerabilities(client, query.strip(), severity=severity, source=source)
     return {
         "query": query.strip(),
         "match": match_kind,
         "vulnerabilities": [slim_vulnerability(row) for row in matched[:MAX_SELECTORS]],
-        "truncated": len(matched) > MAX_SELECTORS or rows_total > PAGE_SIZE,
+        "truncated": len(matched) > MAX_SELECTORS or bool(missing_rows),
         "note": (
             "fix.status: available = the MP VM passport describes a fix; not_described = the passport has no fix "
             "text; unknown = no passport detail is available, so nothing can be said. "

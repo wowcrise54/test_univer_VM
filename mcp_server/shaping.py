@@ -77,8 +77,9 @@ def fit_response(data: Any, max_chars: int, *, paged: bool = True) -> dict[str, 
             target, list_key = result, key
         elif nested_key:
             target = result[nested_key]
-            list_key = _page_key(target)
-            assert list_key is not None
+            nested_list_key = _page_key(target)
+            assert nested_list_key is not None
+            list_key = nested_list_key
         else:
             target = result
             candidates = [

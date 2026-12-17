@@ -30,6 +30,7 @@ def register(tool: Any, client: Any, cap: int) -> None:
         saved = result["passport"]
         sections = {"detail": ("raw_detail",), "record": ("raw_record",),
                     "advisories": ("osv_advisories", "vendor_advisories", "circl")}
+        fields: tuple[str, ...]
         if section == "summary":
             fields = ("internal_id", "external_id", "name", "severity", "score", "cves", "metrics",
                       "has_detail", "first_seen", "last_seen", "detail_updated_at", "package_id", "package_version")

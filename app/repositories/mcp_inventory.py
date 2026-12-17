@@ -105,6 +105,7 @@ def inventory(
                    )) AS cards_with_truncated_packages
             FROM asset_cards a
         """).fetchone()
+    assert coverage is not None
     result["coverage"] = dict(coverage)
     result["note"] = "Saved inventory only; missing or truncated collections do not prove absence. Counts are observed records."
     return result
