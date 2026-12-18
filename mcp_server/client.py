@@ -90,7 +90,7 @@ class AppClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    async def get(self, path: str, **params: Any) -> Any:
+    async def get(self, path: str, /, **params: Any) -> Any:
         query = _clean_params(params)
         principal = current_principal.get()
         if principal is None:

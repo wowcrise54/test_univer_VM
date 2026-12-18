@@ -136,7 +136,7 @@ claude mcp add --transport http mpvm https://<хост>/mcp --header "Authorizat
 | Инструмент | Что делает |
 | --- | --- |
 | `get_vulnerability_cvss` | Принимает точный идентификатор `cve`. Возвращает максимальный `cvss_score` из карточек активов, при отсутствии оценки — из локальных паспортов. Поле `source` указывает источник. Если оценки нет, оба поля равны `null`. |
-| `find_hosts_by_vulnerability` | **Главный.** По CVE, id или названию возвращает хосты с уязвимостью, найденные селекторы, `fix`, число устаревших хостов и блок `data_source`. Фильтры: `severity`, `source` (`os`/`software`/`docker`), `host_q`, `limit`, `offset`; `detail` (`brief` по умолчанию или `full`); `include_coverage` добавляет глобальную полноту данных, но это медленно (на большой БД минуты), поэтому по умолчанию выключено. |
+| `find_hosts_by_vulnerability` | **Главный.** По CVE, id или названию возвращает хосты с уязвимостью, найденные селекторы, `fix`, число устаревших хостов и блок `data_source`. Фильтры: `severity`, `source` (`os`/`software`/`docker`/`wazuh`/`circl`), `host_q`, `limit`, `offset`; `detail` (`brief` по умолчанию или `full`); `include_coverage` добавляет глобальную полноту данных, но это медленно (на большой БД минуты), поэтому по умолчанию выключено. |
 | `get_vulnerability_fix_info` | Можно ли исправить уязвимость по паспорту MP VM (только информация). |
 | `search_vulnerabilities` | Поиск по критичности, источнику, наличию исправления и максимальному CVSS среди подходящих находок. Границы `cvss_min` и `cvss_max` от 0 до 10 включительно. При заданной границе строки без оценки исключаются. Для сортировки по CVSS укажите `sort_by="cvss_score"` и `sort_dir="desc"` (по убыванию) или `"asc"` (по возрастанию). |
 | `list_host_vulnerabilities` | Уязвимости одного хоста с признаком исправления. |
@@ -147,6 +147,19 @@ claude mcp add --transport http mpvm https://<хост>/mcp --header "Authorizat
 | `data_freshness` | Покрытие данных: хосты без карточки, устаревшие, усечённые, с ошибкой. |
 | `list_scan_tasks`, `list_operations` | Задачи сканирования и фоновые операции с прогрессом. |
 | `risk_queue` | Хосты по приоритету риска. |
+| `list_host_configuration_tree` | Дерево сохранённой конфигурации. Передайте `parent_path` для просмотра дочерних узлов. |
+| `get_host_configuration_detail` | Детали узла или постраничные элементы коллекции (`path`, `kind`, `limit`, `offset`), в том числе ПО и пакеты, если они были собраны. |
+| `get_host_history` | История сохранённых карточек актива. |
+| `list_host_vulnerability_groups` | Группы находок с источниками и идентификаторами коллекций. |
+| `list_host_vulnerability_findings` | Страница детальных находок в выбранной группе. |
+| `get_vulnerability_trends` | Историческая динамика за период (`from_at`, `to_at`, `bucket` = day/week). |
+
+Фильтр `source` в поиске уязвимостей теперь принимает также `wazuh` и `circl`.
+Все новые инструменты доступны в области `vulnerabilities:read` и используют только существующие GET-маршруты; они не запускают сканирование и не обновляют карточки.
+
+Для просмотра ПО и пакетов конкретного актива сначала получите дерево конфигурации, затем вызовите `get_host_configuration_detail` с точными `path` и `kind` найденной коллекции. Поиск ПО по всей инфраструктуре пока не предоставляется MCP.
+
+При сокращении постраничного ответа из-за ограничения размера продолжайте с `next_offset`, а не с исходным `limit`. Поле `returned` содержит фактическое число строк. Если даже одна строка или обязательные метаданные не помещаются, возвращается ошибка `RESPONSE_TOO_LARGE`. В дереве конфигурации выбирайте более узкий `parent_path` или увеличивайте допустимый `limit` при необходимости (offset для дерева не предусмотрен).
 
 ### Как читать ответ `find_hosts_by_vulnerability`
 
@@ -188,3 +201,41 @@ docker compose -p mpvm-ui-tests -f compose.test.yml run --rm tests python -m pyt
 - `tests/mcp_server/` — модульные тесты (подменённый API): выбор селекторов, три статуса исправления, устаревшие хосты, пагинация, повторное открытие сессии, проверка токена (в том числе отказ без токена, `Origin`, `X-API-Key`), раздельные сессии и кэши токенов, аудит вызовов, схема инструментов и `readOnlyHint`, а также встроенный режим на порту приложения (путь, `/mcp/` без редиректа, SPA и `/api` не затронуты, неверная конфигурация не ломает запуск).
 - `tests/integration/test_mcp_server_db.py` — сквозные тесты на реальной PostgreSQL и реальном RBAC: список хостов, `fix.status`, и то, что токен даже у владельца-администратора получает `403` на создание заявки, запуск сканирования и удаление карточки.
 - `tests/integration/test_mcp_tokens_db.py` — токены на реальной PostgreSQL: выпуск и хранение хеша, права администратора, отказы (просрочен, отозван, владелец отключён, чужой адрес), лимит попыток, потолок прав сессии даже у администратора, немедленное закрытие сессий, замена с периодом совместимости, аудит и сквозной вызов через `/mcp`.
+
+
+## Расширенная инвентаризация, аналитика и отчётность
+
+Новые инструменты не запускают обновления, сканирование, backfill или управляющие операции.
+Для инвентаризации, паспортов и отчётов по находкам используется существующая область
+`vulnerabilities:read`; для отчёта по устранению и чтения политики — `remediation:read`.
+
+| Инструмент | Назначение |
+| --- | --- |
+| `search_software`, `find_hosts_by_software` | Глобальный поиск ПО и пакетов, включая уникальные активы |
+| `list_host_software`, `list_host_packages` | Постраничное чтение ПО и коллекций пакетов |
+| `aggregate_inventory`, `software_inventory_summary` | Серверные агрегации, число записей и уникальных активов |
+| `list_asset_query_fields`, `query_assets` | Индексированные поля и типизированное дерево условий (в том числе in_cidr) |
+| `list_assets`, `asset_summary` | Локальные импортированные находки и сводка |
+| `search_vulnerability_passports`, `get_vulnerability_passport` | Локальные паспорта без обновления, выбор раздела |
+| `get_vulnerability_advisories`, `get_passport_asset_links` | Бюллетени OSV/производителей и связи |
+| `get_host_wazuh_findings`, `get_host_circl_findings` | Сохранённые сопоставления |
+| `compare_host_snapshots`, `compare_vulnerability_snapshots` | Сравнение компактной истории и агрегатных снимков |
+| `get_remediation_case`, `get_remediation_policy`, `get_remediation_efficiency` | Детали устранения и статистика |
+| `generate_vulnerability_report`, `generate_asset_inventory_report`, `generate_remediation_report` | Постраничная отчётность JSON или CSV-текст |
+
+Отчёты не сохраняют файлы на сервере. Клиент собирает страницы по `next_offset`.
+Сравнение версий поддерживает точное совпадение и LIKE-маску, но не универсальный
+порядок версий разных пакетных менеджеров. Отсутствие записи не означает отсутствие
+ПО при неполном покрытии; смотрите coverage и last_seen. Сравнение исторических
+снимков не устанавливает факт устранения конкретной CVE.
+
+Поиск хостов по уязвимости теперь листает все доступные страницы селекторов и хостов
+без прежнего потолка 2000/10. Объединение выполняется в MCP с ограниченной параллельностью.
+Для экономии контекста детали паспортов в этом ответе остаются ограничены первыми
+10 селекторами (`matched_vulnerability_count`, `vulnerability_details_truncated`);
+для полной выборки деталей используйте постраничный `search_vulnerabilities`.
+Широкий поиск может быть медленным; используйте точный CVE и фильтры.
+
+## Docker vulnerability findings
+
+Use `get_container_vulnerabilities`, `get_asset_containers`, `find_affected_containers`, `get_container_vulnerability_summary` and `generate_docker_vulnerability_report` for Docker-only saved findings. The GET `/api/mcp-read/report/docker` endpoint supports server-side filtering and pagination. Container identity comes from stored metadata, not image labels. Container lists and package groups cover vulnerable observed records only, not full inventory. Existing vulnerability tools support `source=docker`, `source=os` and `source=software` separately. No refresh or mutation is performed.

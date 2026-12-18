@@ -5,6 +5,7 @@ from .attention import router as attention_router
 from .compliance import dashboard_router as compliance_dashboard_router
 from .compliance import report_router as compliance_report_router
 from .health import router as health_router
+from .mcp_read import router as mcp_read_router
 from .mcp_tokens import router as mcp_tokens_router
 from .remediation import coverage_router
 from .remediation import router as remediation_router
@@ -34,6 +35,7 @@ auth_router = APIRouter(prefix="/api/auth", tags=["application-auth"])
 API_ROUTERS = (
     auth_router,
     mcp_tokens_router,
+    mcp_read_router,
     system_router,
     health_router,
     session_router,
