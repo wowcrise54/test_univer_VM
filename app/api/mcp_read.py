@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from ..repositories.asset_cards.queries import query_asset_cards_by_fields
 from ..repositories.asset_cards.search_index import list_asset_card_search_fields
 from ..repositories.mcp_inventory import inventory
-from ..repositories.mcp_reports import vulnerability_report
+from ..repositories.mcp_reports import docker_report, vulnerability_report
 from ..repositories.passports.catalog import get_vulnerability_passport
 
 router = APIRouter(prefix="/api/mcp-read", tags=["mcp-read"])
@@ -65,3 +65,18 @@ def read_vulnerability_report(
 ) -> dict[str, Any]:
     return vulnerability_report(source=source, severity=severity, asset_id=asset_id, q=q,
                                 limit=limit, offset=offset)
+
+
+@router.get("/report/docker")
+def read_docker_report(
+    asset_id: Filter = None, q: Filter = None,
+    severity: Literal["critical", "high", "medium", "low", "unknown"] | None = None,
+    container_id: Filter = None, container_name: Filter = None,
+    image_name: Filter = None, package_name: Filter = None,
+    group_by: Literal["container", "image", "severity", "package"] | None = None,
+    limit: Limit = 50, offset: Offset = 0,
+) -> dict[str, Any]:
+    return docker_report(asset_id=asset_id, q=q, severity=severity,
+                         container_id=container_id, container_name=container_name,
+                         image_name=image_name, package_name=package_name,
+                         group_by=group_by, limit=limit, offset=offset)

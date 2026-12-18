@@ -66,3 +66,53 @@ def register(tool: Any, client: Any, cap: int) -> None:
         """Return a page of saved remediation cases as JSON or CSV text. Requires remediation:read."""
         data = await client.get("/api/remediation/cases", status=status, overdue=overdue, limit=limit, offset=offset)
         return _format_page(data, format, cap)
+
+
+    @tool
+    async def get_container_vulnerabilities(
+        asset_id: TextFilter = None, container_id: TextFilter = None,
+        container_name: TextFilter = None, image_name: TextFilter = None,
+        package_name: TextFilter = None, q: TextFilter = None,
+        severity: Severity | None = None, limit: Limit = 50, offset: Offset = 0,
+    ) -> str:
+        """Search saved Docker findings, not host OS findings. Includes container/image identity and affected package."""
+        return render(await client.get("/api/mcp-read/report/docker", asset_id=asset_id,
+                      container_id=container_id, container_name=container_name, image_name=image_name,
+                      package_name=package_name, q=q, severity=severity, limit=limit, offset=offset), cap)
+
+    @tool
+    async def get_asset_containers(asset_id: TextFilter = None, limit: Limit = 50, offset: Offset = 0) -> str:
+        """List identified containers with saved vulnerability findings; not a complete Docker inventory."""
+        return render(await client.get("/api/mcp-read/report/docker", asset_id=asset_id,
+                      group_by="container", limit=limit, offset=offset), cap)
+
+    @tool
+    async def find_affected_containers(q: TextFilter, severity: Severity | None = None,
+                                       asset_id: TextFilter = None, limit: Limit = 50, offset: Offset = 0) -> str:
+        """Find identified containers affected by a saved CVE, vulnerability ID or name."""
+        return render(await client.get("/api/mcp-read/report/docker", q=q, severity=severity,
+                      asset_id=asset_id, group_by="container", limit=limit, offset=offset), cap)
+
+    @tool
+    async def get_container_vulnerability_summary(
+        group_by: Literal["container", "image", "severity", "package"] = "severity",
+        asset_id: TextFilter = None, severity: Severity | None = None,
+        limit: Limit = 50, offset: Offset = 0,
+    ) -> str:
+        """Aggregate saved Docker findings by container, image, severity or affected package."""
+        return render(await client.get("/api/mcp-read/report/docker", group_by=group_by,
+                      asset_id=asset_id, severity=severity, limit=limit, offset=offset), cap)
+
+    @tool
+    async def generate_docker_vulnerability_report(
+        asset_id: TextFilter = None, container_id: TextFilter = None,
+        container_name: TextFilter = None, image_name: TextFilter = None,
+        package_name: TextFilter = None, q: TextFilter = None, severity: Severity | None = None,
+        format: Literal["json", "csv"] = "json", limit: Limit = 50, offset: Offset = 0,
+    ) -> str:
+        """Return a paginated Docker-only vulnerability report as JSON or CSV, without writing files."""
+        data = await client.get("/api/mcp-read/report/docker", asset_id=asset_id,
+                                container_id=container_id, container_name=container_name,
+                                image_name=image_name, package_name=package_name, q=q,
+                                severity=severity, limit=limit, offset=offset)
+        return _format_page(data, format, cap)

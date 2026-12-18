@@ -235,3 +235,7 @@ docker compose -p mpvm-ui-tests -f compose.test.yml run --rm tests python -m pyt
 10 селекторами (`matched_vulnerability_count`, `vulnerability_details_truncated`);
 для полной выборки деталей используйте постраничный `search_vulnerabilities`.
 Широкий поиск может быть медленным; используйте точный CVE и фильтры.
+
+## Docker vulnerability findings
+
+Use `get_container_vulnerabilities`, `get_asset_containers`, `find_affected_containers`, `get_container_vulnerability_summary` and `generate_docker_vulnerability_report` for Docker-only saved findings. The GET `/api/mcp-read/report/docker` endpoint supports server-side filtering and pagination. Container identity comes from stored metadata, not image labels. Container lists and package groups cover vulnerable observed records only, not full inventory. Existing vulnerability tools support `source=docker`, `source=os` and `source=software` separately. No refresh or mutation is performed.
