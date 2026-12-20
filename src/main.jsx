@@ -1,16 +1,11 @@
-import { createRoot } from "react-dom/client";
-import { App } from "./app/App.jsx";
-import { AppProviders } from "./app/providers.jsx";
-import { initializeTheme } from "./app/theme.jsx";
 import { installGlobalDiagnostics } from "./diagnostics.js";
+import { startDashboardSession } from "./features/vulnerabilities/dashboardStartup.js";
 import "./styles/index.css";
 import "./styles/team-tasks.css";
 
 installGlobalDiagnostics();
-const initialTheme = initializeTheme();
-
-createRoot(document.getElementById("root")).render(
-  <AppProviders initialTheme={initialTheme}>
-    <App />
-  </AppProviders>,
-);
+const ui = import("./app/render.jsx");
+const session = /^\/dashboards\/*$/.test(window.location.pathname)
+  ? startDashboardSession()
+  : undefined;
+ui.then(({ renderApp }) => renderApp(session));

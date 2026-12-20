@@ -105,6 +105,7 @@ export function VulnerabilitiesDashboard({
   const drilldownTriggerRef = useRef(null);
   const restoreDrilldownFocusRef = useRef(false);
   const {
+    primarySummary,
     trendsQuery,
     trendingPassportsQuery,
     summaryQuery,
@@ -113,6 +114,7 @@ export function VulnerabilitiesDashboard({
     hostsQuery,
     resolutionQuery,
   } = useVulnerabilityDashboard({
+    currentUser,
     filters,
     mode,
     applied,
@@ -389,7 +391,22 @@ export function VulnerabilitiesDashboard({
           ) : null}
           {isDashboards || applied ? (
             <>
-              {summaryQuery.isPending ? (
+              {summaryQuery.isPending && primarySummary ? (
+                <>
+                  {primarySummary.coverage?.complete === false ? (
+                    <div className="vulnerability-coverage-warning" role="note">
+                      <strong>Данные неполные</strong>{" "}
+                      <span>— значения занижены.</span>
+                    </div>
+                  ) : null}
+                  <KpiGrid totals={primarySummary.totals} primaryOnly />
+                  <p role="status">
+                    {primarySummary.snapshot.stale
+                      ? `Сохранённые показатели на ${new Date(primarySummary.snapshot.generated_at).toLocaleString("ru-RU")}. Обновляем сводку…`
+                      : "Загружаем распределение по критичности и приоритеты…"}
+                  </p>
+                </>
+              ) : summaryQuery.isPending ? (
                 <LoadingState label="Загрузка…" />
               ) : summaryQuery.isError ? (
                 <QueryError
@@ -491,7 +508,10 @@ export function VulnerabilitiesDashboard({
                   headingRef={hostHeadingRef}
                   canReadRemediation={canReadRemediation}
                   canManageRemediation={
-                    canManageRemediation && !selected.sources?.some((source) => ["wazuh", "circl"].includes(source))
+                    canManageRemediation &&
+                    !selected.sources?.some((source) =>
+                      ["wazuh", "circl"].includes(source),
+                    )
                   }
                   canManageAssetGroups={canManageAssetGroups}
                   assetGroupBusy={assetGroupBusy}
@@ -537,7 +557,10 @@ export function VulnerabilitiesDashboard({
               row={hostFinding}
               canReadRemediation={canReadRemediation}
               canManageRemediation={
-                canManageRemediation && !hostFinding.sources?.some((source) => ["wazuh", "circl"].includes(source))
+                canManageRemediation &&
+                !hostFinding.sources?.some((source) =>
+                  ["wazuh", "circl"].includes(source),
+                )
               }
               busy={remediationBusyAssetId === hostFinding.asset_id}
               onStartRemediation={startRemediation}
@@ -1410,7 +1433,7 @@ function DashboardContext({ summary }) {
   );
 }
 
-function KpiGrid({ totals }) {
+function KpiGrid({ totals, primaryOnly = false }) {
   const primaryCards = [
     {
       label: "Хосты с уязвимостями",
@@ -1452,16 +1475,18 @@ function KpiGrid({ totals }) {
           <VulnerabilityKpi key={card.label} {...card} />
         ))}
       </section>
-      <Disclosure
-        className="vulnerability-kpi-more"
-        title="Дополнительные показатели"
-      >
-        <section className="vulnerability-kpi-grid">
-          {secondaryCards.map((card) => (
-            <VulnerabilityKpi key={card.label} {...card} />
-          ))}
-        </section>
-      </Disclosure>
+      {!primaryOnly && (
+        <Disclosure
+          className="vulnerability-kpi-more"
+          title="Дополнительные показатели"
+        >
+          <section className="vulnerability-kpi-grid">
+            {secondaryCards.map((card) => (
+              <VulnerabilityKpi key={card.label} {...card} />
+            ))}
+          </section>
+        </Disclosure>
+      )}
     </>
   );
 }

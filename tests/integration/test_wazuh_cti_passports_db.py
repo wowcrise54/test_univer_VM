@@ -19,6 +19,7 @@ from app.persistence import locks
 from app.repositories import passport_refresh
 from app.repositories.passports.wazuh_cti import create_passports, iter_refresh_failures, save_snapshot_batch
 from app.repositories.vulnerabilities import VulnerabilityAnalyticsRepository
+from app.repositories.vulnerability_dashboard import refresh_dashboard, refresh_primary
 from app.services import wazuh_cti, wazuh_snapshot
 from app.services.wazuh_asset_match import assess_asset
 from app.services.wazuh_asset_scheduler import reconcile_due_assets
@@ -50,6 +51,22 @@ def _check_mixed_dashboard(analytics, passport_id):
             assert actual == expected
             assert actual["totals"]["findings"] == 2
             assert actual["totals"]["unique_vulnerabilities"] == (1 if vid == passport_id else 2)
+            assert refresh_primary()
+            assert analytics.summary() == expected
+            pages = [analytics.list(severity=value) for value in (None, "medium", "critical")]
+            search = analytics.list(q=passport_id)
+            host_page = analytics.hosts(selector="id:" + passport_id)
+            filtered = analytics.summary(source="wazuh")
+            source_pages = [analytics.list(source=value) for value in ("wazuh", "software")]
+            by_fix = [(analytics.list(has_fix=f), analytics.summary(has_fix=f)) for f in ("yes", "no")]
+            assert refresh_dashboard()
+            assert analytics.summary() == expected
+            assert [analytics.list(severity=value) for value in (None, "medium", "critical")] == pages
+            assert analytics.list(q=passport_id) == search
+            assert analytics.hosts(selector="id:" + passport_id) == host_page
+            assert analytics.summary(source="wazuh") == filtered
+            assert [analytics.list(source=value) for value in ("wazuh", "software")] == source_pages
+            assert [(analytics.list(has_fix=f), analytics.summary(has_fix=f)) for f in ("yes", "no")] == by_fix
     finally:
         with db.connect() as conn:
             conn.execute("DELETE FROM asset_card_vulnerability_groups WHERE id = %s", (group_id,))

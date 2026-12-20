@@ -114,15 +114,6 @@ def reconcile_asset_card_vulnerability_passport_links(
     scopes = _passport_link_scopes(conn, passport_ids, asset_id)
     for done, (scope_sql, scope_params) in enumerate(scopes, start=1):
         chunk_started = time.perf_counter()
-        conn.execute(
-            f"""
-            DELETE FROM asset_card_vulnerability_passports AS link
-            USING asset_card_vulnerabilities AS finding
-            WHERE finding.id = link.asset_vulnerability_id
-              AND {scope_sql}
-            """,
-            scope_params,
-        )
         inserted = conn.execute(
             f"""
             WITH scoped_finding AS MATERIALIZED (
@@ -260,13 +251,21 @@ def reconcile_asset_card_vulnerability_passport_links(
                                  issue_time DESC NULLS LAST, internal_id
                     ) AS candidate_rank
                 FROM candidates
+            ), winners AS MATERIALIZED (
+                SELECT finding_id, internal_id, match_method FROM ranked WHERE candidate_rank = 1
+            ), removed AS (
+                -- Do not delete and recreate unchanged winners: that invalidates
+                -- the whole dashboard even for a wording-only passport update.
+                DELETE FROM asset_card_vulnerability_passports AS link
+                USING scoped_finding AS finding
+                WHERE link.asset_vulnerability_id = finding.id
+                  AND NOT EXISTS (SELECT FROM winners WHERE finding_id = finding.id)
             )
             INSERT INTO asset_card_vulnerability_passports (
                 asset_vulnerability_id, passport_internal_id, match_method, linked_at
             )
             SELECT finding_id, internal_id, match_method, %s
-            FROM ranked
-            WHERE candidate_rank = 1
+            FROM winners
             ON CONFLICT(asset_vulnerability_id) DO UPDATE SET
                 passport_internal_id = EXCLUDED.passport_internal_id,
                 match_method = EXCLUDED.match_method,

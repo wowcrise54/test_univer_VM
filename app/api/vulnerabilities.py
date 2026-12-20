@@ -42,6 +42,7 @@ def vulnerability_cvss(
 @router.get("/summary")
 def vulnerability_summary(
     request: Request,
+    initial: bool = False,
     q: Annotated[str | None, Query(max_length=500)] = None,
     host_q: Annotated[str | None, Query(max_length=500)] = None,
     os: Annotated[str | None, Query(max_length=500)] = None,
@@ -63,6 +64,7 @@ def vulnerability_summary(
             source=source,
             has_fix=has_fix,
             fix_q=fix_q,
+            **({"initial": True} if initial else {}),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "INVALID_FILTER", "message": str(exc)}) from exc

@@ -8,6 +8,10 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client.js";
+import {
+  initialSummary,
+  startDashboardSession,
+} from "../features/vulnerabilities/dashboardStartup.js";
 import { VulnerabilitiesDashboard } from "../features/vulnerabilities/index.jsx";
 
 vi.mock("../api/client.js", () => ({ api: vi.fn() }));
@@ -297,10 +301,67 @@ function renderDashboard(
 }
 
 describe("vulnerability dashboard", () => {
+  it("starts the dashboard request only for permitted sessions and consumes it once", async () => {
+    const user = { permissions: ["assets.read"] };
+    api.mockResolvedValueOnce({ user: { permissions: [] } });
+    await startDashboardSession();
+    expect(api).toHaveBeenCalledTimes(1);
+    api.mockResolvedValueOnce({ user }).mockResolvedValueOnce(SUMMARY);
+    await startDashboardSession();
+    expect(api).toHaveBeenCalledTimes(3);
+    await initialSummary({ ...user });
+    expect(api).toHaveBeenCalledTimes(4);
+    expect(await initialSummary(user)).toBe(SUMMARY);
+    expect(api).toHaveBeenCalledTimes(4);
+    await initialSummary(user);
+    expect(api).toHaveBeenCalledTimes(5);
+  });
+
   beforeEach(() => {
     window.history.replaceState({}, "", "/vulnerabilities");
     api.mockReset();
     api.mockImplementation((path) => Promise.resolve(responseFor(path)));
+  });
+
+  it("shows real primary counts while the complete dashboard is being prepared", async () => {
+    let resolveDetails;
+    const details = new Promise((resolve) => {
+      resolveDetails = resolve;
+    });
+    api.mockImplementation((path) => {
+      const url = new URL(path, "http://localhost");
+      if (url.pathname !== "/api/vulnerabilities/summary")
+        return Promise.resolve(responseFor(path));
+      if (!url.searchParams.has("initial")) return details;
+      return Promise.resolve({
+        details_pending: true,
+        totals: {
+          affected_hosts: 142,
+          hosts_total: 201,
+          high_risk_hosts: 45,
+          findings: 512,
+        },
+        coverage: { complete: false },
+        snapshot: { stale: true, generated_at: "2026-12-20T08:00:00Z" },
+      });
+    });
+    renderDashboard(undefined, "dashboards");
+    const hosts = await screen.findByText("Хосты с уязвимостями");
+    expect(hosts.closest("article")).toHaveTextContent("142");
+    expect(screen.getByText(/Сохранённые показатели на/)).toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent("Данные неполные");
+    expect(screen.queryByText("Дополнительные показатели")).toBeNull();
+    expect(api.mock.calls[0][0]).toBe(
+      "/api/vulnerabilities/summary?initial=true",
+    );
+    resolveDetails(SUMMARY);
+    await waitFor(() =>
+      expect(
+        screen.getByText("Хосты с уязвимостями").closest("article"),
+      ).toHaveTextContent("143"),
+    );
+    expect(screen.queryByText(/Сохранённые показатели на/)).toBeNull();
+    expect(screen.getByText("Дополнительные показатели")).toBeInTheDocument();
   });
 
   it("renders source-backed KPIs and opens the host drill-down", async () => {

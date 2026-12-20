@@ -5,7 +5,7 @@ against a **throwaway** scratch database (so a downgrade never touches the
 shared ``mpvm_test`` schema) and asserts, against the *observed* behaviour of
 the real migrations:
 
-* the migration graph has a single, expected head (``20261106_0037``);
+* the migration graph has a single, expected head (``EXPECTED_HEAD``);
 * a full ``base -> head`` upgrade materialises the migration-created tables,
   the 0011/0018/0022 columns and the 0023 index, and seeds the SLA policy;
 * ``downgrade base`` empties ``alembic_version`` and drops the 0011/0006/0008
@@ -36,12 +36,24 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20261213_0055"
+EXPECTED_HEAD = "20261220_0060"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
 # downgrade to base must drop (verified: all absent at base, restored on re-upgrade).
 DROPPED_AT_BASE = {
+    "vulnerability_dashboard_edits",
+    "vulnerability_dashboard_population_hosts",
+    "vulnerability_dashboard_changes",
+    "vulnerability_dashboard_compact",
+    "vulnerability_dashboard_hosts",
+    "vulnerability_dashboard_selectors",
+    "vulnerability_dashboard_inventory",
+    "vulnerability_dashboard_primary",
+    "vulnerability_dashboard_rows",
+    "vulnerability_dashboard_summary",
+    "vulnerability_dashboard_dirty",
+    "vulnerability_dashboard_cti",
     "vm_workflow_runs",       # 0011
     "vm_workflow_steps",      # 0011
     "remediation_cases",      # 0006

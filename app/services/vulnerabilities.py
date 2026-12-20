@@ -48,7 +48,15 @@ class VulnerabilityAnalyticsService:
         return self._repository.cvss(cve.strip().upper())
 
     def summary(self, **filters: Any) -> dict[str, Any]:
+        initial = filters.pop("initial", False)
         key = tuple(sorted((name, value) for name, value in filters.items() if value is not None))
+        if initial and not any(filters.values()):
+            primary = self._repository.dashboard_primary()
+            # An earlier request may have cached the exact snapshot now marked
+            # stale by PostgreSQL. Do not return it again as the fresh follow-up.
+            self._snapshots.invalidate(key)
+            if primary:
+                return primary
         return self._snapshots.get(key, lambda: self._repository.summary(**filters))
 
     def trending(self, *, limit: int = 20, context: str = "all") -> dict[str, Any]:
