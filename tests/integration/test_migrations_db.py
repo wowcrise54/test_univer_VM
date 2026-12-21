@@ -36,7 +36,7 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20261220_0060"
+EXPECTED_HEAD = "20261222_0062"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
@@ -51,6 +51,9 @@ DROPPED_AT_BASE = {
     "vulnerability_dashboard_inventory",
     "vulnerability_dashboard_primary",
     "vulnerability_dashboard_rows",
+    "vulnerability_dashboard_details",
+    "vulnerability_dashboard_parts",
+    "vulnerability_dashboard_refs",
     "vulnerability_dashboard_summary",
     "vulnerability_dashboard_dirty",
     "vulnerability_dashboard_cti",

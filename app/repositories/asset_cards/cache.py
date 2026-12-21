@@ -14,6 +14,47 @@ from ...persistence.sql import copy_rows
 from .passport_links import reconcile_asset_card_vulnerability_passport_links
 
 
+def _merge_structure(
+    cur: psycopg.Cursor[Any], asset_id: str, table: str, columns: tuple[str, ...], rows: list[tuple[Any, ...]],
+) -> None:
+    """Preserve unchanged paths. Table rows use their position because paths can repeat."""
+    key = {
+        "asset_card_nodes": "path",
+        "asset_card_collections": "path",
+        "asset_card_collection_items": "item_path",
+        "asset_card_table_rows": "row_order",
+    }[table]
+    if not rows:
+        cur.execute(f"DELETE FROM {table} WHERE asset_id = %s", (asset_id,))
+        return
+    stage = f"incoming_{table}"
+    cur.execute(f"CREATE TEMP TABLE IF NOT EXISTS {stage} ON COMMIT DROP AS SELECT * FROM {table} WITH NO DATA")
+    cur.execute(f"TRUNCATE pg_temp.{stage}")
+    copy_rows(cur, f"pg_temp.{stage}", columns, rows)
+    names = ", ".join(columns)
+    values = [c for c in columns if c not in ("asset_id", key, "updated_at")]
+    updates = ", ".join(f"{c} = i.{c}" for c in values)
+    old = ", ".join(f"t.{c}" for c in values)
+    new = ", ".join(f"i.{c}" for c in values)
+    # Only row_order lacks a database uniqueness constraint. Retain one old
+    # row per position even when hydrating a legacy cache with duplicates.
+    cur.execute(f"""
+        WITH previous AS MATERIALIZED (
+            SELECT {key}, min(id) AS id FROM {table} WHERE asset_id = %s GROUP BY {key}
+        ), incoming AS MATERIALIZED (
+            SELECT p.id, {", ".join(f"s.{c}" for c in columns)}
+            FROM pg_temp.{stage} s LEFT JOIN previous p USING ({key})
+        ), removed AS (
+            DELETE FROM {table} t WHERE t.asset_id = %s
+            AND NOT EXISTS (SELECT FROM incoming i WHERE i.id = t.id)
+        ), changed AS (
+            UPDATE {table} t SET {updates}, updated_at = i.updated_at
+            FROM incoming i WHERE t.id = i.id AND ({old}) IS DISTINCT FROM ({new})
+        )
+        INSERT INTO {table} ({names}) SELECT {names} FROM incoming WHERE id IS NULL
+    """, (asset_id, asset_id))
+
+
 def replace_asset_card_cache(
     conn: psycopg.Connection[dict[str, Any]],
     asset_id: str,
@@ -24,19 +65,14 @@ def replace_asset_card_cache(
     from .vulnerabilities import deduplicate_asset_card_vulnerability_findings, iter_asset_card_vulnerability_groups
 
     locks._lock_vulnerability_passport_writes(conn)
-    conn.execute("DELETE FROM asset_card_table_rows WHERE asset_id = %s", (asset_id,))
-    conn.execute("DELETE FROM asset_card_collection_items WHERE asset_id = %s", (asset_id,))
-    conn.execute("DELETE FROM asset_card_collections WHERE asset_id = %s", (asset_id,))
-    conn.execute("DELETE FROM asset_card_nodes WHERE asset_id = %s", (asset_id,))
-    conn.execute("DELETE FROM asset_card_vulnerability_groups WHERE asset_id = %s", (asset_id,))
 
     nodes = [item for item in card.get("nodes") or [] if isinstance(item, dict)]
     collections = [item for item in card.get("collections") or [] if isinstance(item, dict)]
     table_rows = [item for item in card.get("table_rows") or [] if isinstance(item, dict)]
 
     with conn.cursor() as cur:
-        copy_rows(
-            cur,
+        _merge_structure(
+            cur, asset_id,
             "asset_card_nodes",
             (
                 "asset_id", "path", "title", "display_name", "object_id", "object_type",
@@ -60,8 +96,8 @@ def replace_asset_card_cache(
             ],
         )
 
-        copy_rows(
-            cur,
+        _merge_structure(
+            cur, asset_id,
             "asset_card_collections",
             (
                 "asset_id", "path", "name", "title", "value_type", "kind", "parent_type",
@@ -115,8 +151,8 @@ def replace_asset_card_cache(
                         updated_at,
                     )
                 )
-        copy_rows(
-            cur,
+        _merge_structure(
+            cur, asset_id,
             "asset_card_collection_items",
             (
                 "asset_id", "collection_path", "item_index", "item_path", "display_name",
@@ -126,8 +162,8 @@ def replace_asset_card_cache(
             item_rows,
         )
 
-        copy_rows(
-            cur,
+        _merge_structure(
+            cur, asset_id,
             "asset_card_table_rows",
             (
                 "asset_id", "row_order", "path", "name", "title", "value_text", "value_type",
@@ -172,15 +208,38 @@ def replace_asset_card_cache(
         for group in vulnerability_groups
     ]
     with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TEMP TABLE IF NOT EXISTS incoming_groups ON COMMIT DROP AS
+            SELECT * FROM asset_card_vulnerability_groups WITH NO DATA
+        """)
+        cur.execute("TRUNCATE pg_temp.incoming_groups")
         copy_rows(
             cur,
-            "asset_card_vulnerability_groups",
+            "pg_temp.incoming_groups",
             (
                 "asset_id", "source_type", "collection_type", "collection_id", "name", "severity",
                 "vulnerability_count", "cvss_score", "group_order", "truncated", "group_json", "updated_at",
             ),
             group_rows,
         )
+        cur.execute("""
+            INSERT INTO asset_card_vulnerability_groups AS g
+                (asset_id, source_type, collection_type, collection_id, name, severity,
+                 vulnerability_count, cvss_score, group_order, truncated, group_json, updated_at)
+            SELECT asset_id, source_type, collection_type, collection_id, name, severity,
+                   vulnerability_count, cvss_score, group_order, truncated, group_json, updated_at
+            FROM pg_temp.incoming_groups
+            ON CONFLICT (asset_id, source_type, collection_id) DO UPDATE SET
+                collection_type = excluded.collection_type, name = excluded.name, severity = excluded.severity,
+                vulnerability_count = excluded.vulnerability_count, cvss_score = excluded.cvss_score,
+                group_order = excluded.group_order, truncated = excluded.truncated,
+                group_json = excluded.group_json, updated_at = excluded.updated_at
+            WHERE (g.collection_type, g.name, g.severity, g.vulnerability_count, g.cvss_score,
+                   g.group_order, g.truncated, g.group_json)
+              IS DISTINCT FROM (excluded.collection_type, excluded.name, excluded.severity,
+                   excluded.vulnerability_count, excluded.cvss_score, excluded.group_order,
+                   excluded.truncated, excluded.group_json)
+        """)
 
     stored_groups = conn.execute(
         """
@@ -228,9 +287,14 @@ def replace_asset_card_cache(
             retained_count=len(finding_rows),
         )
     with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TEMP TABLE IF NOT EXISTS incoming_findings ON COMMIT DROP AS
+            SELECT * FROM asset_card_vulnerabilities WITH NO DATA
+        """)
+        cur.execute("TRUNCATE pg_temp.incoming_findings")
         copy_rows(
             cur,
-            "asset_card_vulnerabilities",
+            "pg_temp.incoming_findings",
             (
                 "asset_id", "group_id", "vulnerability_instance_id", "vulnerability_id",
                 "object_id", "cve_name", "name", "severity", "cvss_score", "description_key",
@@ -238,8 +302,63 @@ def replace_asset_card_cache(
             ),
             finding_rows,
         )
+        _merge_findings(cur, asset_id)
+        # Move retained instances before removing obsolete groups (ON DELETE CASCADE).
+        cur.execute("""
+            DELETE FROM asset_card_vulnerability_groups g WHERE g.asset_id = %s
+            AND NOT EXISTS (SELECT FROM pg_temp.incoming_groups i
+                            WHERE (i.source_type, i.collection_id) = (g.source_type, g.collection_id))
+        """, (asset_id,))
 
     reconcile_asset_card_vulnerability_passport_links(conn, None, updated_at, asset_id=asset_id)
+
+
+def _merge_findings(cur: psycopg.Cursor[Any], asset_id: str) -> None:
+    """Match stable instances across moves and anonymous rows as a multiset within a group."""
+    cur.execute("""
+        UPDATE pg_temp.incoming_findings i SET id = f.id
+        FROM asset_card_vulnerabilities f
+        WHERE f.asset_id = %s AND f.vulnerability_instance_id = i.vulnerability_instance_id
+    """, (asset_id,))
+    cur.execute("""
+        WITH existing AS (
+            SELECT id, group_id, vulnerability_json,
+                   row_number() OVER (PARTITION BY group_id, vulnerability_json ORDER BY id) AS occurrence
+            FROM asset_card_vulnerabilities WHERE asset_id = %s AND vulnerability_instance_id IS NULL
+        ), incoming AS (
+            SELECT ctid, group_id, vulnerability_json,
+                   row_number() OVER (PARTITION BY group_id, vulnerability_json ORDER BY ctid) AS occurrence
+            FROM pg_temp.incoming_findings WHERE vulnerability_instance_id IS NULL
+        )
+        UPDATE pg_temp.incoming_findings i SET id = e.id
+        FROM incoming n JOIN existing e USING (group_id, vulnerability_json, occurrence)
+        WHERE i.ctid = n.ctid
+    """, (asset_id,))
+    cur.execute("""
+        DELETE FROM asset_card_vulnerabilities f WHERE f.asset_id = %s
+        AND NOT EXISTS (SELECT FROM pg_temp.incoming_findings i WHERE i.id = f.id)
+    """, (asset_id,))
+    cur.execute("""
+        UPDATE asset_card_vulnerabilities f SET
+            group_id = i.group_id, vulnerability_id = i.vulnerability_id, object_id = i.object_id,
+            cve_name = i.cve_name, name = i.name, severity = i.severity, cvss_score = i.cvss_score,
+            description_key = i.description_key, vulnerability_json = i.vulnerability_json,
+            updated_at = i.updated_at
+        FROM pg_temp.incoming_findings i
+        WHERE f.id = i.id AND f.asset_id = %s
+          AND (f.group_id, f.vulnerability_id, f.object_id, f.cve_name, f.name, f.severity,
+               f.cvss_score, f.description_key, f.vulnerability_json)
+          IS DISTINCT FROM (i.group_id, i.vulnerability_id, i.object_id, i.cve_name, i.name, i.severity,
+                            i.cvss_score, i.description_key, i.vulnerability_json)
+    """, (asset_id,))
+    cur.execute("""
+        INSERT INTO asset_card_vulnerabilities
+            (asset_id, group_id, vulnerability_instance_id, vulnerability_id, object_id, cve_name,
+             name, severity, cvss_score, description_key, vulnerability_json, updated_at)
+        SELECT asset_id, group_id, vulnerability_instance_id, vulnerability_id, object_id, cve_name,
+               name, severity, cvss_score, description_key, vulnerability_json, updated_at
+        FROM pg_temp.incoming_findings WHERE id IS NULL
+    """)
 
 
 def load_asset_card_cache(

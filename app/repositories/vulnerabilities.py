@@ -280,7 +280,7 @@ def _fix_lookup(selector_filter: str, cti_ids: str = "", *, dashboard: bool = Fa
         # Fixes are selector-wide, including for source/severity-filtered lists.
         native = f"""
             SELECT selector, unnest(native_passports) AS passport_internal_id
-            FROM vulnerability_dashboard_rows
+            FROM vulnerability_dashboard_details
             WHERE origin = '' AND scope = '' AND selector IN ({selector_filter})
         """
     return f"""
@@ -487,7 +487,7 @@ def _filtered_findings_cte(
     dashboard_page: bool = False,
     primary_build: bool = False,
     dashboard_build: bool = False,
-    dashboard_edits: tuple[list[str], list[str]] | None = None,
+    dashboard_edits: list[str] | None = None,
     compact_asset: bool = False,
 ) -> tuple[str, list[Any]]:
     native_filters = [
@@ -503,11 +503,10 @@ def _filtered_findings_cte(
     wazuh_filters: list[str] = []
     wazuh_params: list[Any] = []
     if dashboard_edits:
-        assets, selectors = dashboard_edits
-        native_filters.append("(finding.asset_id = ANY(%s) OR finding.selector = ANY(%s))")
-        native_params.extend([assets, selectors])
-        wazuh_filters.append("(finding.asset_id = ANY(%s) OR finding.passport_id = ANY(%s))")
-        wazuh_params.extend([assets, [s[3:] for s in selectors if s.startswith("id:")]])
+        native_filters.append("finding.asset_id = ANY(%s)")
+        native_params.append(dashboard_edits)
+        wazuh_filters.append("finding.asset_id = ANY(%s)")
+        wazuh_params.append(dashboard_edits)
     if q:
         like = f"%{q.strip()}%"
         # One UNION branch per searched column: an OR that spans finding and
@@ -1504,10 +1503,14 @@ class VulnerabilityAnalyticsRepository:
                 # The page index can stop after the eighth host count. Retain all
                 # peers there so findings and selector resolve ties exactly.
                 top_vulnerability_rows = conn.execute("""
-                    SELECT * FROM (
-                        SELECT * FROM vulnerability_dashboard_rows WHERE origin = %s AND scope = %s
-                        ORDER BY affected_hosts DESC NULLS LAST FETCH FIRST 8 ROWS WITH TIES
-                    ) candidates
+                    WITH leaders AS MATERIALIZED (
+                        SELECT * FROM (
+                            SELECT * FROM vulnerability_dashboard_rows WHERE origin = %s AND scope = %s
+                            ORDER BY affected_hosts DESC NULLS LAST FETCH FIRST 8 ROWS WITH TIES
+                        ) candidates
+                        ORDER BY affected_hosts DESC, findings DESC, selector LIMIT 8
+                    )
+                    SELECT * FROM leaders JOIN vulnerability_dashboard_details USING (selector,origin,scope)
                     ORDER BY affected_hosts DESC, findings DESC, selector LIMIT 8
                 """, (origin, totals_row["scope"])).fetchall()
                 fix_map = self._top_fix_map(conn, top_vulnerability_rows, dashboard=True)
@@ -2139,11 +2142,13 @@ class VulnerabilityAnalyticsRepository:
     ) -> Sequence[dict[str, Any]]:
         score = "AND cvss_score BETWEEN %s AND %s" if bounds else ""
         return conn.execute(f"""
-            WITH paged AS MATERIALIZED (
+            WITH ranked AS MATERIALIZED (
                 SELECT * FROM vulnerability_dashboard_rows
                 WHERE origin = %s AND scope = %s {score}
                 ORDER BY {expression} {direction} NULLS LAST, selector
                 LIMIT %s OFFSET %s
+            ), paged AS MATERIALIZED (
+                SELECT * FROM ranked JOIN vulnerability_dashboard_details USING (selector,origin,scope)
             ), page_links AS (
                 SELECT DISTINCT p.selector, link.passport_id,
                        CASE WHEN link.passport_id = ANY(p.direct_passports) THEN 0 ELSE 1 END AS match_priority

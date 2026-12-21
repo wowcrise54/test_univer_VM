@@ -1598,10 +1598,7 @@ class AssetCardDatabaseTests(unittest.TestCase):
 
     def test_passport_link_reconciliation_ranks_one_os_aware_match(self):
         connection = MagicMock()
-        connection.execute.side_effect = [
-            SimpleNamespace(rowcount=3),
-            SimpleNamespace(rowcount=2),
-        ]
+        connection.execute.return_value = SimpleNamespace(rowcount=2)
         with patch.object(locks, "_lock_vulnerability_passport_writes") as lock:
             created = db.reconcile_asset_card_vulnerability_passport_links(
                 connection,
@@ -1612,10 +1609,11 @@ class AssetCardDatabaseTests(unittest.TestCase):
 
         self.assertEqual(created, 2)
         lock.assert_called_once_with(connection)
-        self.assertEqual(connection.execute.call_count, 2)
-        delete_sql = connection.execute.call_args_list[0].args[0]
-        ranking_sql = connection.execute.call_args_list[1].args[0]
-        self.assertIn("DELETE FROM asset_card_vulnerability_passports", delete_sql)
+        connection.execute.assert_called_once()
+        ranking_sql = connection.execute.call_args.args[0]
+        self.assertIn("DELETE FROM asset_card_vulnerability_passports", ranking_sql)
+        self.assertIn("NOT EXISTS (SELECT FROM winners WHERE finding_id = finding.id)", ranking_sql)
+        self.assertIn("ON CONFLICT(asset_vulnerability_id) DO UPDATE", ranking_sql)
         self.assertIn("ROW_NUMBER() OVER", ranking_sql)
         self.assertIn("PARTITION BY finding_id", ranking_sql)
         self.assertIn("passport.os_family = finding.os_family", ranking_sql)
