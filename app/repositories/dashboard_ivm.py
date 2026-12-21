@@ -5,12 +5,15 @@ from typing import Any
 PART_KEYS = "asset_id selector source_type severity fix_scope"
 PART_FIELDS = (
     "findings severity_rank cvss_score vulnerability_id cve name passport_id "
-    "objects components containers images native_passports direct_passports cves"
+    "objects components containers images native_passports direct_passports cves "
+    "single_object single_component same_direct id_from_selector passport_from_selector"
 )
 DETAILS = "components sources docker_containers docker_images native_passports direct_passports cves"
 METRICS = "vulnerability_id cve name severity severity_rank cvss_score affected_hosts findings affected_objects last_seen passport_id"
 
-PARTS = """
+# Preserve general multi-value sets. Singleton components and group IDs avoid
+# array headers. Reconstruct only values proven identical at encoding time.
+_PART_AGGREGATE = """
     SELECT asset_id, selector, source_type, severity, fix_scope,
            count(*) AS findings, min(severity_rank)::smallint AS severity_rank, max(cvss_score) AS cvss_score,
            max(nullif(vulnerability_id,'')) AS vulnerability_id, max(nullif(cve,'')) AS cve,
@@ -22,8 +25,31 @@ PARTS = """
            array_agg(DISTINCT passport_internal_id) FILTER (WHERE passport_internal_id IS NOT NULL) AS native_passports,
            array_agg(DISTINCT passport_internal_id) FILTER (WHERE match_method='vulner_id') AS direct_passports,
            array_agg(DISTINCT upper(trim(cve))) FILTER (WHERE nullif(trim(cve),'') IS NOT NULL) AS cves
-    FROM dashboard_input GROUP BY asset_id, selector, source_type, severity, fix_scope
+    FROM dashboard_input {restriction} GROUP BY asset_id, selector, source_type, severity, fix_scope
 """
+
+def parts_sql(restriction: str = "") -> str:
+    return f"""
+        SELECT asset_id, selector, source_type, severity, fix_scope, findings, severity_rank, cvss_score,
+            CASE WHEN NOT from_id THEN vulnerability_id END, cve, name,
+            CASE WHEN NOT from_passport THEN passport_id END,
+            CASE WHEN cardinality(objects)<>1 THEN objects END,
+            CASE WHEN cardinality(components)<>1 THEN components END, containers, images,
+            native_passports, CASE WHEN NOT same THEN direct_passports END,
+            CASE WHEN cves IS DISTINCT FROM ARRAY[upper(trim(cve))] THEN cves END,
+            CASE WHEN cardinality(objects)=1 THEN objects[1] END,
+            CASE WHEN cardinality(components)=1 THEN components[1] END,
+            same, from_id, from_passport
+        FROM (
+            SELECT a.*, direct_passports IS NOT DISTINCT FROM native_passports AS same,
+                ('id:' || vulnerability_id) IS NOT DISTINCT FROM selector AS from_id,
+                ('id:' || passport_id) IS NOT DISTINCT FROM selector AS from_passport
+            FROM ({_PART_AGGREGATE.format(restriction=restriction)}) a
+        ) encoded
+    """
+
+
+PARTS = parts_sql()
 
 # Collapse all buckets of one asset before subtracting. A host appearing in
 # two sources or severities contributes one reference to the unfiltered total.
@@ -40,7 +66,7 @@ DELTA = f"""
         FROM (
             SELECT *, -1 AS sign FROM dashboard_old_parts
             UNION ALL SELECT *, 1 FROM dashboard_new_parts
-        ) p JOIN dashboard_keys USING (selector)
+        ) p JOIN (SELECT selector FROM dashboard_keys WHERE metric_changed) k USING (selector)
         {_EXPAND}
         GROUP BY p.selector, p.asset_id, origin, scope, sign
     )
@@ -57,12 +83,24 @@ INCREMENTAL_ROWS = """
     WITH parts AS MATERIALIZED (
         -- A merge join on widely spaced selectors can walk most of the index.
         -- Keep each lookup bounded by one key, including in a multi-key batch.
-        SELECT part.*
+        SELECT part.*, k.detail_changed
         FROM dashboard_keys k CROSS JOIN LATERAL (
             SELECT * FROM vulnerability_dashboard_parts WHERE selector=k.selector OFFSET 0
         ) part
     ), selected AS MATERIALIZED (
-        SELECT p.*, c.last_seen FROM parts p JOIN asset_cards c USING (asset_id)
+        SELECT p.asset_id, selector, source_type, severity, fix_scope, severity_rank, cvss_score,
+            CASE WHEN id_from_selector THEN substr(selector,4) ELSE vulnerability_id END AS vulnerability_id,
+            CASE WHEN passport_from_selector THEN substr(selector,4) ELSE passport_id END AS passport_id,
+            cve, name, c.last_seen, detail_changed, coalesce(objects, ARRAY[single_object]) AS objects,
+            CASE WHEN detail_changed THEN coalesce(components, ARRAY[single_component]) END AS components,
+            CASE WHEN detail_changed THEN containers END AS containers,
+            CASE WHEN detail_changed THEN images END AS images,
+            CASE WHEN detail_changed THEN native_passports END AS native_passports,
+            CASE WHEN detail_changed THEN
+                CASE WHEN same_direct THEN native_passports ELSE direct_passports END END AS direct_passports,
+            CASE WHEN detail_changed THEN coalesce(cves,
+                CASE WHEN nullif(trim(cve),'') IS NOT NULL THEN ARRAY[upper(trim(cve))] END) END AS cves
+        FROM parts p JOIN asset_cards c USING (asset_id)
     ), common AS (
         SELECT selector,
             CASE WHEN min(source_type)=max(source_type) THEN min(source_type) END AS src,
@@ -81,7 +119,7 @@ INCREMENTAL_ROWS = """
             max(last_seen) AS last_seen, max(passport_id) AS passport_id,
             count(DISTINCT obj) AS affected_objects,
             array_agg(DISTINCT comp) FILTER (WHERE comp IS NOT NULL) AS components,
-            array_agg(DISTINCT source_type) AS sources,
+            array_agg(DISTINCT source_type) FILTER (WHERE detail_changed) AS sources,
             array_agg(DISTINCT ctr) FILTER (WHERE ctr IS NOT NULL) AS docker_containers,
             array_agg(DISTINCT img) FILTER (WHERE img IS NOT NULL) AS docker_images,
             array_agg(DISTINCT nat) FILTER (WHERE nat IS NOT NULL) AS native_passports,
@@ -100,11 +138,11 @@ INCREMENTAL_ROWS = """
         CROSS JOIN LATERAL (VALUES (m.scope), (CASE WHEN m.scope='' THEN sev END)) s(scope)
         WHERE o.origin IS NOT NULL AND s.scope IS NOT NULL
     )
-    SELECT m.*, CASE m.severity_rank WHEN 1 THEN 'critical' WHEN 2 THEN 'high'
+    SELECT m.*, k.metric_changed, k.detail_changed, CASE m.severity_rank WHEN 1 THEN 'critical' WHEN 2 THEN 'high'
         WHEN 3 THEN 'medium' WHEN 4 THEN 'low' ELSE 'unknown' END AS severity,
         COALESCE(w.affected_hosts,r.affected_hosts) AS affected_hosts,
         COALESCE(w.findings,r.findings) AS findings
-    FROM expanded m LEFT JOIN dashboard_weights w USING (selector,origin,scope)
+    FROM expanded m JOIN dashboard_keys k USING (selector) LEFT JOIN dashboard_weights w USING (selector,origin,scope)
     LEFT JOIN LATERAL (
         SELECT affected_hosts,findings FROM vulnerability_dashboard_rows
         WHERE (selector,origin,scope)=(m.selector,m.origin,m.scope) AND w.selector IS NULL OFFSET 0
@@ -112,28 +150,48 @@ INCREMENTAL_ROWS = """
 """
 
 
-def stage(conn: Any, assets: list[str], expanded: list[str]) -> None:
+def stage(conn: Any, assets: list[str], expanded: list[str], hints: list[str] | None) -> None:
+    # Both sides must cover the same selector set, including deleted keys.
+    restriction = "WHERE selector=ANY(%s)" if hints is not None else ""
+    args = [hints] if hints is not None else []
     conn.execute("""
         CREATE TEMP TABLE dashboard_old_parts ON COMMIT DROP AS
         SELECT * FROM vulnerability_dashboard_parts WHERE asset_id=ANY(%s)
-    """, (assets,))
-    conn.execute("CREATE TEMP TABLE dashboard_new_parts ON COMMIT DROP AS " + PARTS)
-    conn.execute("""
-        CREATE TEMP TABLE dashboard_keys ON COMMIT DROP AS
-        SELECT DISTINCT selector FROM (
-            (TABLE dashboard_new_parts EXCEPT TABLE dashboard_old_parts)
-            UNION ALL (TABLE dashboard_old_parts EXCEPT TABLE dashboard_new_parts)
-        ) d
-        UNION SELECT selector FROM dashboard_old_parts WHERE asset_id=ANY(%s)
-    """, (expanded,))
-    conn.execute("ANALYZE dashboard_keys")
+    """ + (" AND selector=ANY(%s)" if args else ""), [assets, *args])
+    names = ", ".join((PART_KEYS + " " + PART_FIELDS).split())
+    conn.execute(f"CREATE TEMP TABLE dashboard_new_parts ({names}) ON COMMIT DROP AS "
+                 + parts_sql(restriction), args)
     conn.execute("ANALYZE dashboard_new_parts")
+    conn.execute("ANALYZE dashboard_old_parts")
+    # Source/severity/fix moves affect detail membership even when values match.
+    # CVE encoding falls back to the scalar CVE, so compare both representations.
+    details = ("components single_component containers images native_passports "
+               "direct_passports same_direct cves cve").split()
+    metrics = ("findings severity_rank cvss_score vulnerability_id cve name passport_id "
+               "objects single_object id_from_selector passport_from_selector").split()
+
+    def changed(fields: list[str]) -> str:
+        old = ",".join("o." + field for field in fields)
+        new = ",".join("n." + field for field in fields)
+        return f"o.asset_id IS NULL OR n.asset_id IS NULL OR ({old}) IS DISTINCT FROM ({new})"
+
+    conn.execute(f"""
+        CREATE TEMP TABLE dashboard_keys ON COMMIT DROP AS
+        SELECT selector, bool_or({changed(details)}) AS detail_changed,
+               bool_or({changed(metrics)} OR o.asset_id=ANY(%s)) AS metric_changed
+        FROM dashboard_old_parts o FULL JOIN dashboard_new_parts n
+        USING (asset_id,selector,source_type,severity,fix_scope)
+        WHERE o.* IS DISTINCT FROM n.* OR o.asset_id=ANY(%s)
+        GROUP BY selector
+    """, (expanded, expanded))
+    conn.execute("ANALYZE dashboard_keys")
     conn.execute(DELTA)
     conn.execute("""
         CREATE TEMP TABLE dashboard_previous ON COMMIT DROP AS
-        SELECT origin, scope, severity_rank, cves FROM vulnerability_dashboard_rows
-        JOIN vulnerability_dashboard_details USING (selector,origin,scope)
-        JOIN dashboard_keys USING (selector)
+        SELECT r.origin, r.scope, r.severity_rank, d.cves FROM dashboard_keys k
+        JOIN vulnerability_dashboard_rows r USING (selector)
+        LEFT JOIN vulnerability_dashboard_details d
+          ON k.detail_changed AND (d.selector,d.origin,d.scope)=(r.selector,r.origin,r.scope)
     """)
 
 
