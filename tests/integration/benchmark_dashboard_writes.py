@@ -26,6 +26,43 @@ def _lsn():
         return int(conn.execute("SELECT pg_current_wal_insert_lsn() - '0/0' AS n").fetchone()["n"])
 
 
+@pytest.mark.integration
+def test_population_plans(test_db):
+    """Compare host access and ranking costs on the same six populations per asset."""
+    with db.connect() as conn:
+        conn.execute("""
+            INSERT INTO asset_cards(asset_id, display_name, asset_type, first_seen, last_seen)
+            SELECT 'a'||i, 'web', 'host', '2026-01-01', '2026-01-01'
+            FROM generate_series(1,25000) i
+        """)
+        conn.execute("""
+            INSERT INTO vulnerability_dashboard_population_hosts
+                (origin, scope, asset_id, severity_rank, cvss_score, finding_count,
+                 unique_vulnerabilities, high_risk_vulnerabilities, sources)
+            SELECT o, s, asset_id, 2, 8, 1001 + hashtext(asset_id) % 1000, 10, 5, ARRAY['software']
+            FROM asset_cards CROSS JOIN unnest(ARRAY['','software','fix:no']) o
+            CROSS JOIN unnest(ARRAY['','high']) s
+        """)
+        conn.execute("ANALYZE asset_cards")
+        conn.execute("ANALYZE vulnerability_dashboard_population_hosts")
+        queries = {
+            "assets": """SELECT * FROM vulnerability_dashboard_population_hosts
+                         WHERE asset_id=ANY(ARRAY['a1','a24101'])""",
+            "top": """SELECT dh.*, c.display_name FROM vulnerability_dashboard_population_hosts dh
+                      JOIN asset_cards c USING(asset_id) WHERE origin='' AND scope=''
+                      ORDER BY finding_count DESC, high_risk_vulnerabilities DESC,
+                               unique_vulnerabilities DESC, asset_id LIMIT 8""",
+            "write": """UPDATE vulnerability_dashboard_population_hosts
+                        SET finding_count=finding_count+1 WHERE asset_id='a24101'""",
+        }
+        for label, query in queries.items():
+            plan = conn.execute("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + query).fetchone()["QUERY PLAN"][0]
+            root = plan["Plan"]
+            print(label, plan["Execution Time"], "ms", root["Shared Hit Blocks"], "hits",
+                  root["Shared Read Blocks"], "reads", root["WAL Bytes"], "WAL bytes")
+        conn.rollback()
+
+
 @pytest.mark.timeout(1200)
 @pytest.mark.integration
 def test_large_cve_changes(test_db):

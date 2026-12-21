@@ -36,7 +36,7 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20261223_0063"
+EXPECTED_HEAD = "20261224_0064"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
@@ -238,6 +238,11 @@ def test_migration_roundtrip_base_to_head_and_back(migrated_db):
             assert _has_index(url, index_name), f"0035 {index_name} missing after upgrade"
         assert _has_index(url, INDEX_0036), "0036 selector index missing after upgrade"
         assert _has_index(url, INDEX_0053)
+        for name in ("dashboard_population_asset_idx", "dashboard_population_top_idx",
+                     "vulnerability_dashboard_hosts_pkey", "vulnerability_dashboard_selectors_pkey"):
+            assert _has_index(url, name)
+        for name in ("dashboard_delta_hosts", "dashboard_delta_selectors"):
+            assert not _has_index(url, name)
         assert _has_index(url, "idx_search_field_catalog_order")
         assert _has_index(url, "idx_remediation_case_history")
         assert _has_index(url, "circl_osv_cves_idx")
