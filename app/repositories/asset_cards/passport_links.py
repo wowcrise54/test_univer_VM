@@ -110,6 +110,17 @@ def reconcile_asset_card_vulnerability_passport_links(
     """
 
     locks._lock_vulnerability_passport_writes(conn)
+    return _reconcile_locked(conn, passport_ids, linked_at, asset_id, progress)
+
+
+def _reconcile_locked(
+    conn: psycopg.Connection[dict[str, Any]],
+    passport_ids: list[str] | None,
+    linked_at: str,
+    asset_id: str | None,
+    progress: Callable[[int, int], None] | None = None,
+) -> int:
+    """Caller holds either exclusive catalog access or shared access plus the scoped card row."""
     inserted_total = 0
     scopes = _passport_link_scopes(conn, passport_ids, asset_id)
     for done, (scope_sql, scope_params) in enumerate(scopes, start=1):

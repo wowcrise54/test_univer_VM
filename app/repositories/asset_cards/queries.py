@@ -72,6 +72,16 @@ def canonical_asset_card_id(
     *, remote_asset_id: str, fqdn: str | None, hostname: str | None, ip_address: str | None,
 ) -> str:
     """Keep one local card when MP VM recreates the same host with a new object id."""
+    # A row lock cannot guard a missing identity. Serialize only overlapping
+    # identities before the lookup, including writers using a fallback field.
+    conn.execute("""
+        SELECT pg_advisory_xact_lock(1297106510, k) FROM (
+            SELECT DISTINCT hashtext(identity) AS k FROM (VALUES
+                ('id:' || %s::text), ('fqdn:' || lower(%s::text)),
+                ('ip:' || %s::text), ('hostname:' || lower(%s::text))
+            ) AS names(identity) WHERE identity IS NOT NULL ORDER BY k
+        ) ordered
+    """, (remote_asset_id, fqdn, ip_address, hostname))
     row = conn.execute(
         """
         SELECT asset_id
@@ -85,6 +95,7 @@ def canonical_asset_card_id(
           )
         ORDER BY last_seen DESC, id DESC
         LIMIT 1
+        FOR UPDATE
         """,
         (
             remote_asset_id,

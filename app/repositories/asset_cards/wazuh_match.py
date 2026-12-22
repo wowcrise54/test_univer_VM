@@ -147,6 +147,7 @@ def claim_due_asset(conn: psycopg.Connection[dict[str, Any]], asset_id: str, cut
           AND lower(trim(card.os_name)) IN ('ubuntu', 'debian', 'almalinux', 'centos')
           AND (assessment.inventory_at IS DISTINCT FROM card.last_seen
                OR assessment.checked_at < %s)
+        FOR SHARE OF card SKIP LOCKED
         """,
         (asset_id, cutoff),
     ).fetchone() is not None

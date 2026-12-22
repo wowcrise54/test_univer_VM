@@ -5,9 +5,9 @@ from unittest.mock import patch
 
 import pytest
 
-from app.persistence import connection
 from app import db
 from app.diagnostics import DiagnosticConnection
+from app.persistence import connection
 
 
 @pytest.mark.parametrize("refresh", ["snapshot", "detail_links"])
@@ -34,8 +34,8 @@ def test_passport_refresh_and_card_writes_do_not_deadlock(test_db, refresh, writ
 
     def connect():
         conn = original_connect()
-        conn.execute("SET statement_timeout = '10s'")
-        conn.execute("SET deadlock_timeout = '100ms'")
+        conn.execute("SET LOCAL statement_timeout = '10s'")
+        conn.execute("SET LOCAL deadlock_timeout = '100ms'")
         if current_thread().name.startswith("card-writer"):
             writer_pid.append(conn.info.backend_pid)
             writer_connected.set()
@@ -111,7 +111,7 @@ def test_passport_lock_wait_is_not_cut_short_by_statement_timeout(test_db):
         try:
             assert holder_has_lock.wait(5)
             with db.connect() as conn:
-                conn.execute("SET statement_timeout = '300ms'")
+                conn.execute("SET LOCAL statement_timeout = '300ms'")
                 # A plain advisory lock would be cancelled after 300 ms; the
                 # wait has its own limit, so it outlasts the server timeout.
                 waiter_started = monotonic()

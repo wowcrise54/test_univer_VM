@@ -11,7 +11,7 @@ from ...diagnostics import log_event
 from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value, json_loads, safe_decimal, safe_int
 from ...persistence.sql import copy_rows
-from .passport_links import reconcile_asset_card_vulnerability_passport_links
+from .passport_links import _reconcile_locked
 
 
 def _merge_structure(
@@ -64,7 +64,8 @@ def replace_asset_card_cache(
     from .cards import strip_asset_card_raw
     from .vulnerabilities import deduplicate_asset_card_vulnerability_findings, iter_asset_card_vulnerability_groups
 
-    locks._lock_vulnerability_passport_writes(conn)
+    locks._lock_vulnerability_passport_writes(conn, shared=True)
+    conn.execute("SELECT asset_id FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,))
 
     nodes = [item for item in card.get("nodes") or [] if isinstance(item, dict)]
     collections = [item for item in card.get("collections") or [] if isinstance(item, dict)]
@@ -310,7 +311,7 @@ def replace_asset_card_cache(
                             WHERE (i.source_type, i.collection_id) = (g.source_type, g.collection_id))
         """, (asset_id,))
 
-    reconcile_asset_card_vulnerability_passport_links(conn, None, updated_at, asset_id=asset_id)
+    _reconcile_locked(conn, None, updated_at, asset_id=asset_id)
 
 
 def _merge_findings(cur: psycopg.Cursor[Any], asset_id: str) -> None:
