@@ -14,7 +14,7 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool, PoolTimeout
+from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 
 from app.diagnostics import DiagnosticConnection, DiagnosticCursor, log_event, log_exception
 
@@ -34,6 +34,9 @@ DATABASE_POOL_MAX_SIZE = max(0, min(200, int(os.getenv("MPVM_DATABASE_POOL_MAX_S
 DATABASE_POOL_MIN_SIZE = max(0, int(os.getenv("MPVM_DATABASE_POOL_MIN_SIZE", "2")))
 
 DATABASE_POOL_TIMEOUT_SECONDS = max(1.0, float(os.getenv("MPVM_DATABASE_POOL_TIMEOUT_SECONDS", "10")))
+
+DATABASE_POOL_MAX_WAITING = max(0, int(os.getenv("MPVM_DATABASE_POOL_MAX_WAITING", "0")))
+DATABASE_POOL_CHECK_IDLE_SECONDS = max(0.0, float(os.getenv("MPVM_DATABASE_POOL_CHECK_IDLE_SECONDS", "0")))
 
 _DB_POOL: ConnectionPool | None = None
 
@@ -55,6 +58,13 @@ def _pool_connection_kwargs() -> dict[str, Any]:
         "connect_timeout": DATABASE_CONNECT_TIMEOUT_SECONDS,
     }
 
+def _check_connection(conn: PooledConnection) -> None:
+    # Only skip a round trip after a successful transaction on this backend.
+    returned = conn._mpvm_last_success
+    if not returned or conn.closed or time.monotonic() - returned >= DATABASE_POOL_CHECK_IDLE_SECONDS:
+        ConnectionPool.check_connection(conn)
+
+
 def _get_connection_pool() -> ConnectionPool | None:
     """Return the shared pool for the current DATABASE_URL (None when disabled)."""
     global _DB_POOL, _DB_POOL_URL
@@ -71,7 +81,8 @@ def _get_connection_pool() -> ConnectionPool | None:
             min_size=max(0, min(DATABASE_POOL_MIN_SIZE, DATABASE_POOL_MAX_SIZE)),
             max_size=DATABASE_POOL_MAX_SIZE,
             timeout=DATABASE_POOL_TIMEOUT_SECONDS,
-            check=ConnectionPool.check_connection,
+            max_waiting=DATABASE_POOL_MAX_WAITING,
+            check=_check_connection,
             open=False,
             name="mpvm-db",
         )
@@ -95,6 +106,9 @@ def _checkout_pooled_connection(pool: ConnectionPool) -> psycopg.Connection[dict
     errors_before = pool.get_stats().get("connections_errors", 0)
     try:
         connection = pool.getconn()
+    except TooManyRequests as exc:
+        # Local backpressure must not trip the database circuit breaker.
+        raise psycopg.OperationalError("Database connection pool queue full") from exc
     except PoolTimeout as exc:
         # New connection errors while waiting mean the database is unreachable
         # (the pool's workers cannot connect); a plain timeout is only

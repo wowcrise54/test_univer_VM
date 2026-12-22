@@ -81,6 +81,51 @@ def test_pool_can_be_disabled(test_db, monkeypatch):
     assert conn.closed
 
 
+def test_full_wait_queue_does_not_open_circuit(pooled, monkeypatch):
+    monkeypatch.setattr(db_conn, "DATABASE_POOL_MAX_SIZE", 1)
+    monkeypatch.setattr(db_conn, "DATABASE_POOL_MAX_WAITING", 1)
+
+    def waiter():
+        with db.connect() as conn:
+            return conn.execute("SELECT 1 AS n").fetchone()["n"]
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with db.connect():
+            pending = executor.submit(waiter)
+            pool = db_conn._get_connection_pool()
+            deadline = time.monotonic() + 0.8
+            while not pool.get_stats()["requests_waiting"] and time.monotonic() < deadline:
+                time.sleep(0.005)
+            with pytest.raises(psycopg.OperationalError, match="queue full"):
+                db.connect()
+            assert not db.database_circuit_status()["open"]
+        assert pending.result() == 1
+
+
+def test_idle_check_only_skips_recent_success(pooled, monkeypatch):
+    monkeypatch.setattr(db_conn, "DATABASE_POOL_MAX_SIZE", 1)
+    monkeypatch.setattr(db_conn, "DATABASE_POOL_CHECK_IDLE_SECONDS", 30)
+    checks = []
+    original = db_conn.ConnectionPool.check_connection
+
+    def check(conn):
+        checks.append(conn.info.backend_pid)
+        original(conn)
+
+    monkeypatch.setattr(db_conn.ConnectionPool, "check_connection", staticmethod(check))
+    with db.connect() as conn:
+        conn.execute("SELECT 1")
+    with pytest.raises(RuntimeError), db.connect():
+        raise RuntimeError
+    assert len(checks) == 1
+    with db.connect() as conn:
+        conn.execute("SELECT 1")
+    assert len(checks) == 2
+    conn._mpvm_last_success -= 31
+    with db.connect():
+        assert len(checks) == 3
+
+
 def test_unreachable_database_opens_the_circuit_breaker_through_the_pool(test_db, monkeypatch):
     monkeypatch.setattr(db_conn, "DATABASE_URL", "postgresql://nobody:***@127.0.0.1:1/none")
     monkeypatch.setattr(db_conn, "DATABASE_POOL_MAX_SIZE", 2)

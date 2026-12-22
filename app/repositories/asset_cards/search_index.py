@@ -146,7 +146,7 @@ def replace_asset_card_search_index(
     names = ", ".join(columns)
     with conn.cursor() as cur:
         cur.execute(f"""
-            CREATE TEMP TABLE IF NOT EXISTS incoming_search_fields ON COMMIT DROP AS
+            CREATE TEMP TABLE IF NOT EXISTS incoming_search_fields ON COMMIT DELETE ROWS AS
             SELECT {names} FROM asset_card_search_fields WITH NO DATA
         """)
         cur.execute("TRUNCATE pg_temp.incoming_search_fields")
@@ -181,7 +181,7 @@ def replace_asset_card_search_index(
             entry[1] = value_text
     with conn.cursor() as cur:
         cur.execute("""
-            CREATE TEMP TABLE IF NOT EXISTS incoming_field_catalog ON COMMIT DROP AS
+            CREATE TEMP TABLE IF NOT EXISTS incoming_field_catalog ON COMMIT DELETE ROWS AS
             SELECT * FROM asset_card_search_field_catalog WITH NO DATA
         """)
         cur.execute("TRUNCATE pg_temp.incoming_field_catalog")

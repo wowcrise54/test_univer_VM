@@ -148,6 +148,8 @@ def replace_asset_card_software_inventory(
     card: dict[str, Any],
     updated_at: str,
     search_rows: list[tuple[Any, ...]] | None = None,
+    *,
+    mark_updated: bool = True,
 ) -> int:
     rows = build_asset_card_software_inventory_rows(card, search_rows)
     conn.execute("SELECT id FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,))
@@ -171,12 +173,9 @@ def replace_asset_card_software_inventory(
             ),
             [(asset_id, *row[1:], updated_at) for row in rows],
         )
-    conn.execute(
-        """
-        UPDATE asset_cards
-        SET software_inventory_updated_at = %s
-        WHERE asset_id = %s
-        """,
-        (updated_at, asset_id),
-    )
+    if mark_updated:
+        conn.execute(
+            "UPDATE asset_cards SET software_inventory_updated_at = %s WHERE asset_id = %s",
+            (updated_at, asset_id),
+        )
     return len(rows)

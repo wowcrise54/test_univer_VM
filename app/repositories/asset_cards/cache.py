@@ -29,7 +29,9 @@ def _merge_structure(
         cur.execute(f"DELETE FROM {table} WHERE asset_id = %s", (asset_id,))
         return
     stage = f"incoming_{table}"
-    cur.execute(f"CREATE TEMP TABLE IF NOT EXISTS {stage} ON COMMIT DROP AS SELECT * FROM {table} WITH NO DATA")
+    # Keep only the schema between pool checkouts. TRUNCATE also isolates
+    # consecutive replacements within the same transaction.
+    cur.execute(f"CREATE TEMP TABLE IF NOT EXISTS {stage} ON COMMIT DELETE ROWS AS SELECT * FROM {table} WITH NO DATA")
     cur.execute(f"TRUNCATE pg_temp.{stage}")
     copy_rows(cur, f"pg_temp.{stage}", columns, rows)
     names = ", ".join(columns)
@@ -211,7 +213,7 @@ def replace_asset_card_cache(
     ]
     with conn.cursor() as cur:
         cur.execute("""
-            CREATE TEMP TABLE IF NOT EXISTS incoming_groups ON COMMIT DROP AS
+            CREATE TEMP TABLE IF NOT EXISTS incoming_groups ON COMMIT DELETE ROWS AS
             SELECT * FROM asset_card_vulnerability_groups WITH NO DATA
         """)
         cur.execute("TRUNCATE pg_temp.incoming_groups")
@@ -230,7 +232,19 @@ def replace_asset_card_cache(
                  vulnerability_count, cvss_score, group_order, truncated, group_json, updated_at)
             SELECT asset_id, source_type, collection_type, collection_id, name, severity,
                    vulnerability_count, cvss_score, group_order, truncated, group_json, updated_at
-            FROM pg_temp.incoming_groups
+            FROM pg_temp.incoming_groups i
+            -- The parent row is locked. Avoid even a conflict lock and a
+            -- sequence allocation for groups identical to the stored copy.
+            WHERE NOT EXISTS (
+                SELECT FROM asset_card_vulnerability_groups old
+                WHERE old.asset_id = %s AND old.source_type = i.source_type
+                  AND old.collection_id = i.collection_id
+                  AND (old.collection_type, old.name, old.severity, old.vulnerability_count,
+                       old.cvss_score, old.group_order, old.truncated, old.group_json)
+                      IS NOT DISTINCT FROM
+                      (i.collection_type, i.name, i.severity, i.vulnerability_count,
+                       i.cvss_score, i.group_order, i.truncated, i.group_json)
+            )
             ON CONFLICT (asset_id, source_type, collection_id) DO UPDATE SET
                 collection_type = excluded.collection_type, name = excluded.name, severity = excluded.severity,
                 vulnerability_count = excluded.vulnerability_count, cvss_score = excluded.cvss_score,
@@ -241,7 +255,7 @@ def replace_asset_card_cache(
               IS DISTINCT FROM (excluded.collection_type, excluded.name, excluded.severity,
                    excluded.vulnerability_count, excluded.cvss_score, excluded.group_order,
                    excluded.truncated, excluded.group_json)
-        """)
+        """, (asset_id,))
 
     stored_groups = conn.execute(
         """
@@ -290,7 +304,7 @@ def replace_asset_card_cache(
         )
     with conn.cursor() as cur:
         cur.execute("""
-            CREATE TEMP TABLE IF NOT EXISTS incoming_findings ON COMMIT DROP AS
+            CREATE TEMP TABLE IF NOT EXISTS incoming_findings ON COMMIT DELETE ROWS AS
             SELECT * FROM asset_card_vulnerabilities WITH NO DATA
         """)
         cur.execute("TRUNCATE pg_temp.incoming_findings")

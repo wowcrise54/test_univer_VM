@@ -87,9 +87,9 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 asset_id, display_name, asset_type, fqdn, hostname, ip_address,
                 os_name, os_version, vulnerability_level, token_timestamp, asset_token,
                 root_json, metadata_json, nodes_json, collections_json, table_rows_json,
-                vulnerabilities_json, stats_json, raw_card_json, first_seen, last_seen
+                vulnerabilities_json, stats_json, raw_card_json, first_seen, last_seen, software_inventory_updated_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT(asset_id) DO UPDATE SET
                 display_name = EXCLUDED.display_name,
                 asset_type = EXCLUDED.asset_type,
@@ -101,12 +101,20 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 vulnerability_level = EXCLUDED.vulnerability_level,
                 token_timestamp = EXCLUDED.token_timestamp,
                 asset_token = EXCLUDED.asset_token,
-                root_json = EXCLUDED.root_json,
-                metadata_json = EXCLUDED.metadata_json,
-                nodes_json = EXCLUDED.nodes_json,
-                collections_json = EXCLUDED.collections_json,
-                table_rows_json = EXCLUDED.table_rows_json,
-                vulnerabilities_json = EXCLUDED.vulnerabilities_json,
+                -- Reuse external TOAST pointers for unchanged documents.
+                root_json = CASE WHEN asset_cards.root_json = EXCLUDED.root_json
+                    THEN asset_cards.root_json ELSE EXCLUDED.root_json END,
+                metadata_json = CASE WHEN asset_cards.metadata_json = EXCLUDED.metadata_json
+                    THEN asset_cards.metadata_json ELSE EXCLUDED.metadata_json END,
+                nodes_json = CASE WHEN asset_cards.nodes_json = EXCLUDED.nodes_json
+                    THEN asset_cards.nodes_json ELSE EXCLUDED.nodes_json END,
+                collections_json = CASE WHEN asset_cards.collections_json = EXCLUDED.collections_json
+                    THEN asset_cards.collections_json ELSE EXCLUDED.collections_json END,
+                table_rows_json = CASE WHEN asset_cards.table_rows_json = EXCLUDED.table_rows_json
+                    THEN asset_cards.table_rows_json ELSE EXCLUDED.table_rows_json END,
+                vulnerabilities_json = CASE WHEN asset_cards.vulnerabilities_json = EXCLUDED.vulnerabilities_json
+                    THEN asset_cards.vulnerabilities_json ELSE EXCLUDED.vulnerabilities_json END,
+                software_inventory_updated_at = EXCLUDED.software_inventory_updated_at,
                 stats_json = EXCLUDED.stats_json,
                 raw_card_json = EXCLUDED.raw_card_json,
                 last_seen = EXCLUDED.last_seen
@@ -137,6 +145,7 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 "{}",
                 current,
                 current,
+                current,
             ),
         ).fetchone()
         from .cache import replace_asset_card_cache
@@ -144,7 +153,7 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
         replace_asset_card_cache(conn, asset_id, card, current)
         fields = build_asset_card_search_rows(card)
         replace_asset_card_search_index(conn, asset_id, card, current, fields)
-        replace_asset_card_software_inventory(conn, asset_id, card, current, fields)
+        replace_asset_card_software_inventory(conn, asset_id, card, current, fields, mark_updated=False)
         save_duration_ms = round((datetime.now(UTC) - write_started).total_seconds() * 1000, 2)
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):
