@@ -298,3 +298,43 @@ def test_render_is_compact_json_without_indentation():
     text = render({"a": [1, 2], "name": "Хост", "fix": {"has_fix": None}}, 10_000)
     assert text == '{"a":[1,2],"name":"Хост","fix":{"has_fix":null}}'
     assert "\n" not in render({"rows": [{"x": i} for i in range(50)]}, 10_000)
+
+
+def test_trimmed_page_keeps_positional_schema_and_correct_continuation():
+    payload = {
+        "offset": 20, "limit": 100, "total_hosts": 200, "returned": 100,
+        "host_columns": ["id", "text"], "hosts": [[i, "x" * 100] for i in range(100)],
+    }
+    fitted = fit_response(payload, 2000)
+    assert fitted["host_columns"] == payload["host_columns"]
+    assert fitted["returned"] == len(fitted["hosts"])
+    assert fitted["next_offset"] == 20 + fitted["returned"]
+    assert fitted["has_more"] is True and fitted["truncated"] is True
+    assert payload["returned"] == 100
+    assert len(render(payload, 2000)) <= 2000
+
+
+def test_nested_page_uses_actual_returned_count():
+    payload = {"summary": {"running": 100}, "operations": {
+        "offset": 10, "total": 200, "limit": 100, "rows": [{"text": "x" * 100}] * 100,
+    }}
+    fitted = fit_response(payload, 2000)
+    page = fitted["operations"]
+    assert page["next_offset"] == 10 + len(page["rows"])
+    assert page["returned"] == len(page["rows"])
+    assert fitted["truncated"] and page["truncated"]
+    assert len(render(payload, 2000)) <= 2000
+
+
+def test_oversized_single_row_is_rejected_without_data_loss():
+    from mcp_server.client import ApiError
+
+    with pytest.raises(ApiError, match="RESPONSE_TOO_LARGE"):
+        render({"offset": 0, "total": 1, "rows": [{"text": "x" * 10000}]}, 2000)
+
+
+def test_nested_resolution_stats_keep_summary_when_shortened():
+    data = {"summary": {"open": 4}, "resolution_stats": {"recent": ["x" * 200] * 20}}
+    fitted = fit_response(data, 2000)
+    assert fitted["summary"] == data["summary"] and fitted["truncated"]
+    assert 0 < len(fitted["resolution_stats"]["recent"]) < len(data["resolution_stats"]["recent"]) == 20

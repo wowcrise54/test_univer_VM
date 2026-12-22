@@ -258,6 +258,7 @@ def test_cvss_routes_enforce_scope_and_validate_input(world):
         token = _issue(admin, name=scope, scopes=[scope])
         cookie = mcp_tokens.open_session(mcp_tokens.authenticate(token["token"], scope=SCOPE))
         assert _statuses(cookie, routes) == [status] * 3
+        assert _statuses(cookie, [("GET", "/api/mcp-read/report/docker", None)]) == [status]
     for path in [
         "batch?cves=bad", "batch?" + "&".join(["cves=CVE-2024-1234"] * 101),
         "hosts?cvss_min=9&cvss_max=8", "metrics?version=3.1&vector=CVSS:4.0/AV:N",
