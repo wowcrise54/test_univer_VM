@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 import httpx2
@@ -17,6 +17,18 @@ SESSION_COOKIE = "mpvm_app_session"
 INTERNAL_API_URL = "http://mcp.internal"
 # A token session lasts an hour; reuse it for less, so a request never meets one that just expired.
 TOKEN_SESSION_REUSE_SECONDS = 45 * 60
+
+
+async def gather_reads[T](*reads: Coroutine[Any, Any, T]) -> list[T]:
+    """Keep request order and propagate the original API error after stopping siblings."""
+    tasks = [asyncio.create_task(read) for read in reads]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 class ApiError(ToolError):
@@ -90,7 +102,8 @@ class AppClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    async def get(self, path: str, **params: Any) -> Any:
+    async def get(self, path: str, /, **params: Any) -> Any:
+        # Configuration endpoints also accept a query parameter named "path".
         query = _clean_params(params)
         principal = current_principal.get()
         if principal is None:
@@ -102,7 +115,9 @@ class AppClient:
             except httpx2.HTTPError as exc:
                 raise _unreachable(exc) from exc
             if response.status_code == 401 and attempt == 0:
-                self._token_sessions.pop(principal.key, None)
+                # Another concurrent read may already have refreshed the rejected cookie.
+                if self._cached_session(principal) == cookie:
+                    self._token_sessions.pop(principal.key, None)
                 continue
             if response.status_code >= 400:
                 raise _error_from_response(response)

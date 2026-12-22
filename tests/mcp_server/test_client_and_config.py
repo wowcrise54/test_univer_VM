@@ -10,7 +10,7 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from mcp_server.client import ApiError
+from mcp_server.client import ApiError, gather_reads
 from mcp_server.config import McpSettings
 from mcp_server.http_auth import McpAuthMiddleware
 from mcp_server.principal import AuthRejected, Principal, current_principal
@@ -59,6 +59,53 @@ def test_client_opens_a_new_session_after_a_401_and_retries_once():
 
     assert _run(run()) == {"ok": True}
     assert opener.opened == 2
+
+
+def test_failed_read_cancels_sibling_and_keeps_api_error():
+    async def run():
+        stopped = asyncio.Event()
+
+        async def pending():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        async def failed():
+            raise ApiError(403, "PERMISSION_DENIED", "denied")
+
+        with pytest.raises(ApiError) as error:
+            await gather_reads(pending(), failed())
+        assert error.value.code == "PERMISSION_DENIED" and stopped.is_set()
+
+    _run(run())
+
+
+def test_concurrent_rejections_refresh_one_session():
+    class RotatingOpener(SessionOpener):
+        async def __call__(self, principal):
+            await super().__call__(principal)
+            return f"test-session-{self.opened}"
+
+    async def run():
+        opener = RotatingOpener()
+        barrier = asyncio.Barrier(2)
+
+        async def respond(request):
+            if request.headers["cookie"].endswith("test-session-1"):
+                await asyncio.wait_for(barrier.wait(), timeout=2)
+                return httpx2.Response(401)
+            return httpx2.Response(200, json={"ok": True})
+
+        client = make_client(httpx2.MockTransport(respond), opener=opener)
+        try:
+            results = await asyncio.gather(client.get("/api/a"), client.get("/api/b"))
+            assert results == [{"ok": True}, {"ok": True}]
+            assert opener.opened == 2
+        finally:
+            await client.aclose()
+
+    _run(run())
 
 
 def test_a_token_whose_session_cannot_be_opened_never_reaches_the_api():
@@ -232,6 +279,19 @@ def test_fit_response_halves_the_largest_list_and_marks_truncation():
     assert 1 <= len(fitted["rows"]) < 400 and fitted["total"] == 400
     assert big["rows"] and len(big["rows"]) == 400  # input is not mutated
     assert fit_response([1, 2, 3], 10_000) == {"rows": [1, 2, 3]}
+
+
+def test_paging_uses_delivered_rows_and_preserves_columns_and_inputs():
+    columns = ["asset_id", "name"]
+    page = {"offset": 10, "total_hosts": 60, "hosts": [[i, "x" * 250] for i in range(50)], "host_columns": columns}
+    fitted = fit_response(page, 2000)
+    assert fitted["host_columns"] == columns and fitted["truncated"]
+    assert fitted["next_offset"] == 10 + fitted["returned"] == 10 + len(fitted["hosts"])
+    nested = {"operations": {"offset": 10, "total": 60, "rows": page["hosts"]}}
+    reduced = fit_response(nested, 2000)["operations"]
+    assert reduced["next_offset"] == 10 + len(reduced["rows"]) < 60
+    assert len(nested["operations"]["rows"]) == 50 and "returned" not in nested["operations"]
+    assert len(render({"rows": [{"text": "x" * 3000}]}, 2000)) <= 2000
 
 
 def test_render_is_compact_json_without_indentation():

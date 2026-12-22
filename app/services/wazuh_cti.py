@@ -81,7 +81,10 @@ def summarize_record(
             for key in ("cvssV4_0", "cvssV3_1", "cvssV3_0", "cvssV2_0"):
                 score = metric.get(key)
                 if isinstance(score, dict) and type(score.get("baseScore")) in (float, int):
-                    scores.append(score)
+                    scores.append({
+                        "version": score.get("version") or key.removeprefix("cvssV").replace("_", "."),
+                        **{field: score[field] for field in ("baseScore", "baseSeverity", "vectorString") if field in score},
+                    })
     cvss = max(scores, key=lambda score: score["baseScore"], default={})
     description = next(
         (item["value"] for item in descriptions if item.get("lang") == "en"),
@@ -94,6 +97,7 @@ def summarize_record(
         "description": description,
         "severity": cvss.get("baseSeverity"),
         "score": cvss.get("baseScore"),
+        "cvss": scores,
         "publishedAt": metadata.get("datePublished"),
         "references": list(references),
         "rules_indexed": True,

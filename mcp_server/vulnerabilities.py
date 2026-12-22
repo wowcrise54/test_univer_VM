@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Protocol
 
-from .client import ApiError
+from .client import ApiError, gather_reads
 from .principal import current_principal
 
 FIX_AVAILABLE = "available"
@@ -45,7 +45,7 @@ DATA_SOURCE_NOTE = (
 
 
 class Getter(Protocol):
-    async def get(self, path: str, **params: Any) -> Any: ...
+    async def get(self, path: str, /, **params: Any) -> Any: ...
 
 
 def _text(value: Any) -> str:
@@ -150,6 +150,7 @@ def slim_host(row: dict[str, Any], *, stale_days: int, now: datetime | None = No
         "ip_address": row.get("ip_address"),
         "os": os_name or None,
         "asset_type": row.get("asset_type"),
+        "vulnerability_level": row.get("vulnerability_level"),
         "severity": row.get("severity"),
         "cvss_score": row.get("cvss_score"),
         "finding_count": row.get("finding_count"),
@@ -249,8 +250,14 @@ async def resolve_vulnerabilities(
     *,
     severity: str | None = None,
     source: str | None = None,
+    os: str | None = None,
+    asset_type: str | None = None,
+    asset_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, int]:
-    result = await client.get("/api/vulnerabilities", q=query, severity=severity, source=source, limit=PAGE_SIZE)
+    result = await client.get(
+        "/api/vulnerabilities", q=query, severity=severity, source=source, limit=PAGE_SIZE,
+        os=os, asset_type=asset_type, asset_id=asset_id,
+    )
     rows = [row for row in result.get("rows", []) if isinstance(row, dict)]
     matched, kind = match_rows(rows, query)
     return matched, kind, int(result.get("total") or len(rows))
@@ -263,27 +270,30 @@ async def collect_hosts(
     severity: str | None = None,
     source: str | None = None,
     host_q: str | None = None,
+    os: str | None = None,
+    asset_type: str | None = None,
+    asset_id: str | None = None,
+    gate: asyncio.Semaphore | None = None,
 ) -> tuple[list[dict[str, Any]], int, bool]:
-    hosts: list[dict[str, Any]] = []
-    total = 0
-    offset = 0
-    while offset < MAX_HOSTS_PER_SELECTOR:
-        page = await client.get(
-            "/api/vulnerabilities/hosts",
-            selector=selector,
-            severity=severity,
-            source=source,
-            host_q=host_q,
-            limit=PAGE_SIZE,
-            offset=offset,
-        )
-        rows = [row for row in page.get("rows", []) if isinstance(row, dict)]
-        total = int(page.get("total") or 0)
-        hosts.extend(rows)
-        offset += PAGE_SIZE
-        if not rows or offset >= total:
-            break
-    return hosts, total, total > len(hosts)
+    # One budget for all selectors and pages of this search.
+    budget = gate or asyncio.Semaphore(HOST_FETCH_CONCURRENCY)
+
+    async def fetch(offset: int) -> dict[str, Any]:
+        async with budget:
+            return await client.get(
+                "/api/vulnerabilities/hosts", selector=selector, severity=severity, source=source,
+                host_q=host_q, os=os, asset_type=asset_type, asset_id=asset_id, limit=PAGE_SIZE, offset=offset,
+            )
+
+    first = await fetch(0)
+    total = int(first.get("total") or 0)
+    pages = [first]
+    if first.get("rows") and total > PAGE_SIZE:
+        offsets = range(PAGE_SIZE, min(total, MAX_HOSTS_PER_SELECTOR), PAGE_SIZE)
+        pages.extend(await gather_reads(*(fetch(offset) for offset in offsets)))
+    hosts = [row for page in pages for row in page.get("rows", []) if isinstance(row, dict)]
+    changed = any(page.get("total") != first.get("total") for page in pages[1:])
+    return hosts, total, changed or total != len(hosts)
 
 
 def _merge_hosts(per_selector: list[tuple[str, list[dict[str, Any]]]], *, stale_days: int) -> list[dict[str, Any]]:
@@ -301,7 +311,13 @@ def _merge_hosts(per_selector: list[tuple[str, list[dict[str, Any]]]], *, stale_
                 host["remediation"] = []
                 merged[asset_id] = host
             else:
-                host["sources"] = sorted({*host["sources"], *(row.get("sources") or [])})
+                host["sources"] = sorted({*(host.get("sources") or []), *(row.get("sources") or [])})
+                score = row.get("cvss_score")
+                if score is not None and (host.get("cvss_score") is None or score > host["cvss_score"]):
+                    host["cvss_score"] = score
+                for key in ("objects", "docker_images", "docker_containers"):
+                    if row.get(key):
+                        host[key] = list(dict.fromkeys([*host.get(key, []), *row[key]]))[:MAX_LISTED_OBJECTS]
                 if severity_rank(row.get("severity")) < severity_rank(host.get("severity")):
                     host["severity"] = row.get("severity")
             host["selectors"].append(selector)
@@ -386,6 +402,39 @@ def brief_host_row(host: dict[str, Any]) -> list[Any]:
     ]
 
 
+def selector_page(
+    result: dict[str, Any], selector: str, stale_days: int, detail: str, offset: int, limit: int,
+) -> dict[str, Any]:
+    """Keep the backend sort order and scope host age to the requested page."""
+    hosts = []
+    now = datetime.now(UTC)
+    for row in result["rows"]:
+        host = slim_host(row, stale_days=stale_days, now=now)
+        if row.get("remediation"):
+            host["remediation"] = [row["remediation"]]
+        hosts.append(host)
+    page = {
+        "selector": selector, "total_hosts": result["total"], "offset": offset, "limit": limit,
+        "returned": len(hosts), "hosts": hosts,
+        "data_source": {"kind": "asset_cards", "stale_after_days": stale_days},
+    }
+    selection = result.get("selection")
+    if selection:
+        # This endpoint has fix text but no passport details to distinguish missing vs unknown.
+        summary = {key: selection.get(key) for key in (
+            "name", "cve", "vulnerability_id", "severity", "cvss_score", "has_fix",
+        )}
+        text = _text(selection.get("how_to_fix"))
+        bound = BRIEF_FIX_TEXT_CHARS if detail == "brief" else MAX_FIX_TEXT_CHARS
+        summary["how_to_fix"] = text[:bound] or None
+        summary["how_to_fix_truncated"] = len(text) > bound
+        page["selection"] = summary
+    if detail == "brief":
+        page["host_columns"] = HOST_COLUMNS
+        page["hosts"] = [brief_host_row(host) for host in hosts]
+    return page
+
+
 async def _search(
     client: Getter,
     *,
@@ -394,8 +443,13 @@ async def _search(
     severity: str | None,
     source: str | None,
     host_q: str | None,
+    os: str | None,
+    asset_type: str | None,
+    asset_id: str | None,
 ) -> dict[str, Any]:
-    matched, match_kind, rows_total = await resolve_vulnerabilities(client, query, severity=severity, source=source)
+    matched, match_kind, rows_total = await resolve_vulnerabilities(
+        client, query, severity=severity, source=source, os=os, asset_type=asset_type, asset_id=asset_id,
+    )
     selectors_truncated = len(matched) > MAX_SELECTORS or rows_total > PAGE_SIZE
     matched = matched[:MAX_SELECTORS]
 
@@ -403,15 +457,23 @@ async def _search(
     gate = asyncio.Semaphore(HOST_FETCH_CONCURRENCY)
 
     async def fetch(selector: str) -> tuple[str, list[dict[str, Any]], bool]:
-        async with gate:
-            hosts, _total, cut = await collect_hosts(client, selector, severity=severity, source=source, host_q=host_q)
+        hosts, _total, cut = await collect_hosts(
+            client, selector, severity=severity, source=source, host_q=host_q, gate=gate,
+            os=os, asset_type=asset_type, asset_id=asset_id,
+        )
         return selector, hosts, cut
 
-    fetched = await asyncio.gather(*(fetch(selector) for selector in selectors))
+    fetched = await gather_reads(*(fetch(selector) for selector in selectors))
+    hosts = _merge_hosts([(selector, rows) for selector, rows, _cut in fetched], stale_days=stale_days)
+    seen = [host["last_seen"] for host in hosts if host.get("last_seen")]
     return {
         "matched": matched,
         "match": match_kind,
-        "hosts": _merge_hosts([(selector, hosts) for selector, hosts, _cut in fetched], stale_days=stale_days),
+        "hosts": hosts,
+        "oldest": min(seen, default=None),
+        "freshest": max(seen, default=None),
+        "stale_hosts": sum(1 for host in hosts if host.get("stale")),
+        "hosts_by_severity": dict(Counter(_text(host.get("severity")) or "unknown" for host in hosts)),
         "truncated": selectors_truncated or any(cut for _selector, _hosts, cut in fetched),
     }
 
@@ -425,6 +487,9 @@ async def find_hosts_by_vulnerability(
     severity: str | None = None,
     source: str | None = None,
     host_q: str | None = None,
+    os: str | None = None,
+    asset_type: str | None = None,
+    asset_id: str | None = None,
     limit: int = 50,
     offset: int = 0,
     include_coverage: bool = False,
@@ -435,24 +500,25 @@ async def find_hosts_by_vulnerability(
 
     async def compute() -> dict[str, Any]:
         return await _search(
-            client, query=query, stale_days=stale_days, severity=severity, source=source, host_q=host_q
+            client, query=query, stale_days=stale_days, severity=severity, source=source, host_q=host_q,
+            os=os, asset_type=asset_type, asset_id=asset_id,
         )
 
     if cache is None:
         found = await compute()
     else:
-        found = await cache.get_or_compute((caller_scope(), query.lower(), severity, source, host_q, stale_days), compute)
+        key = (caller_scope(), query.lower(), severity, source, host_q, os, asset_type, asset_id, stale_days)
+        found = await cache.get_or_compute(key, compute)
 
     brief = detail == "brief"
     merged: list[dict[str, Any]] = found["hosts"]
     page = merged[offset : offset + limit]
-    seen = sorted(text for text in (_text(host.get("last_seen")) for host in merged) if text)
     data_source: dict[str, Any] = {
         "kind": "asset_cards",
         "note": "from saved asset cards, not live MP VM" if brief else DATA_SOURCE_NOTE,
         "stale_after_days": stale_days,
-        "hosts_oldest_last_seen": seen[0] if seen else None,
-        "hosts_freshest_last_seen": seen[-1] if seen else None,
+        "hosts_oldest_last_seen": found["oldest"],
+        "hosts_freshest_last_seen": found["freshest"],
     }
     if include_coverage:
         data_source["coverage"] = await coverage.get()
@@ -463,8 +529,8 @@ async def find_hosts_by_vulnerability(
         "match": found["match"],
         "vulnerabilities": [slim_vulnerability(row, brief=brief) for row in found["matched"]],
         "total_hosts": len(merged),
-        "stale_hosts": sum(1 for host in merged if host.get("stale")),
-        "hosts_by_severity": dict(Counter(_text(host.get("severity")) or "unknown" for host in merged)),
+        "stale_hosts": found["stale_hosts"],
+        "hosts_by_severity": found["hosts_by_severity"],
         "offset": offset,
         "limit": limit,
         "returned": len(page),

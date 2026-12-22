@@ -182,6 +182,68 @@ def test_direct_cvss(seeded):
     assert _call("get_vulnerability_cvss", {"cve": "CVE-2024-0000"})["cvss_score"] == 0
 
 
+def test_cvss_batch_100_exact_ids_and_fallback(seeded):
+    with db.connect() as conn:
+        conn.execute("UPDATE vulnerability_passports SET external_id='CVE-2024-0000', score='0' WHERE internal_id='p-9999'")
+        conn.execute("UPDATE vulnerability_passports SET external_id='CVE-2024-3094', score='10' WHERE internal_id='p-3094'")
+        conn.execute("UPDATE asset_card_vulnerabilities SET cvss_score=10 WHERE vulnerability_id='V-30940'")
+    ids = ["cve-2024-3094", "CVE-2024-0000", "CVE-2024-30940"] + [f"CVE-2030-{i:04d}" for i in range(97)]
+    result = _call("get_vulnerability_cvss_batch", {"cves": ids})
+    assert result["total"] == 100
+    assert [row["cve"] for row in result["rows"]] == [c.upper() for c in ids]
+    assert [row["cvss_score"] for row in result["rows"]] == [8.1, 0, 10] + [None] * 97
+    assert [row["source"] for row in result["rows"][:4]] == ["asset_cards", "passport", "asset_cards", None]
+    repeated = _call("get_vulnerability_cvss_batch", {"cves": [ids[0], ids[0]]})
+    assert repeated["rows"] == [result["rows"][0]] * 2
+
+
+def test_cvss_metrics_same_vector_and_version(seeded):
+    metrics = [
+        {"version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:H/UI:R", "baseScore": 7.1},
+        {"vectorString": "CVSS:4.0/AV:L/AC:L/UI:N", "baseScore": 9.3},
+    ]
+    with db.connect() as conn:
+        conn.execute("UPDATE vulnerability_passports SET raw_detail_json=%s, cves_json=%s WHERE internal_id='p-3094'",
+                     (json.dumps({"cvss": metrics}), json.dumps(["CVE-2024-3094"])))
+        conn.execute("UPDATE vulnerability_passports SET raw_detail_json=%s WHERE internal_id='p-9999'",
+                     (json.dumps({"cvss": {"version": "2.0", "vector": "AV:N/AC:L", "score": 0}}),))
+        conn.execute("INSERT INTO vulnerability_passports(internal_id, name, raw_detail_json, first_seen, last_seen) "
+                     "VALUES ('flat', 'flat', %s, %s, %s)",
+                     (json.dumps({"cvss3Vector": "CVSS:3.0/AV:P", "cvss3Score": 4.2}), db.now_utc(), db.now_utc()))
+        conn.execute("INSERT INTO vulnerability_passports(internal_id, name, metrics_json, first_seen, last_seen) "
+                     "VALUES ('catalog', 'catalog', %s, %s, %s)",
+                     (json.dumps({"cvss": {"version": "3.1", "vector": "CVSS:3.1/AV:A"}}), db.now_utc(), db.now_utc()))
+    tool = "search_cvss_metrics"
+    result = _call(tool, {"version": "3.1", "vector": "ac:h/av:n"})
+    assert result["total"] == 1 and result["rows"][0]["cvss_score"] == 7.1
+    assert result["rows"][0]["cves"] == ["CVE-2024-3094"]
+    assert _call(tool, {"vector": "CVSS:4.0/AV:L"})["rows"][0]["version"] == "4.0"
+    assert _call(tool, {"version": "2.0"})["rows"][0]["cvss_score"] == 0
+    assert _call(tool, {"version": "3.0"})["rows"][0]["cvss_score"] == 4.2
+    assert _call(tool, {"vector": "AV:A"})["rows"][0]["passport_id"] == "catalog"
+    assert _call(tool, {"cve": "cve-2024-3094", "vector": "AV:N/AC:L"})["total"] == 0
+    assert _call(tool, {"vector": "AV:NA"})["total"] == 0
+    assert _call(tool, {"cve": "CVE-2024-3094", "limit": 1})["next_offset"] == 1
+
+
+def test_cvss_hosts_filter_before_grouping(seeded):
+    with db.connect() as conn:
+        conn.execute("UPDATE asset_card_vulnerabilities SET cvss_score=10 WHERE vulnerability_id='V-1111'")
+        conn.execute("UPDATE asset_card_vulnerabilities SET cvss_score=NULL WHERE asset_id='db-1'")
+    tool = "find_hosts_by_cvss"
+    high = _call(tool, {"cvss_min": 9})
+    assert high["total_hosts"] == 1 and high["hosts"][0]["asset_id"] == "web-1"
+    assert high["hosts"][0]["cvss_score"] == 10 and high["hosts"][0]["finding_count"] == 1
+    exact = _call(tool, {"cvss_min": 8.1, "cvss_max": 8.1, "limit": 1})
+    assert exact["total_hosts"] == 2 and exact["next_offset"] == 1
+    assert exact["hosts"][0]["asset_id"] == "web-1" and exact["hosts"][0]["cvss_score"] == 8.1
+    page = _call(tool, {"offset": 1, "host_q": "web", "source": "software", "os": "Linux"})
+    assert page["hosts"][0]["asset_id"] == "web-2" and page["hosts"][0]["stale"]
+    assert _call(tool, {})["total_hosts"] == 2
+    assert _call(tool, {"offset": 100})["total_hosts"] == 2
+    assert _call(tool, {"source": "docker"})["total_hosts"] == 0
+
+
 def test_find_hosts_by_cve_lists_hosts_with_fix_and_freshness(seeded):
     payload = _call("find_hosts_by_vulnerability", {"query": "CVE-2024-3094", "include_coverage": True, "detail": "full"})
 
@@ -215,6 +277,27 @@ def test_no_match_returns_an_empty_answer_not_an_error(seeded):
     assert (payload["match"], payload["total_hosts"]) == ("none", 0)
 
 
+def test_selector_pages_and_filtered_views_for_viewer(seeded):
+    rows = _call("list_host_vulnerabilities", {
+        "asset_id": "web-1", "has_fix": "yes", "cvss_min": 8, "detail": "brief", "sort_by": "cvss_score",
+    })["rows"]
+    assert [row["cve"] for row in rows] == ["CVE-2024-3094"]
+    args = {
+        "selector": rows[0]["selector"], "limit": 1, "os": "Linux", "source": "software",
+        "sort_by": "last_seen", "sort_dir": "asc",
+    }
+    first = _call("list_vulnerability_hosts", args)
+    assert first["total_hosts"] == 2 and first["next_offset"] == 1
+    host = dict(zip(first["host_columns"], first["hosts"][0], strict=True))
+    assert host["asset_id"] == "web-2" and host["stale"] is True
+    second = _call("list_vulnerability_hosts", {**args, "offset": first["next_offset"], "detail": "full"})
+    assert second["next_offset"] is None and second["hosts"][0]["asset_id"] == "web-1"
+    assert second["selection"]["has_fix"] is True
+    assert _call("vulnerability_summary", {"asset_id": "web-1"})["totals"]["affected_hosts"] == 1
+    assert _call("vulnerability_trends", {"bucket": "week"})["bucket"] == "week"
+    assert _call("find_hosts", {"detail": "brief", "sort_dir": "asc"})["rows"][0]["asset_id"] == "web-2"
+
+
 def test_other_read_tools_work_for_a_viewer(seeded):
     summary = _call("vulnerability_summary", {})
     assert summary["totals"]["affected_hosts"] == 3
@@ -223,6 +306,11 @@ def test_other_read_tools_work_for_a_viewer(seeded):
     searched = _call("search_vulnerabilities", {"has_fix": "yes"})
     assert [row["cve"] for row in searched["rows"]] == ["CVE-2024-3094"]
     assert _call("get_host", {"asset_id": "web-1"})["asset_id"] == "web-1"
+    assert _call("get_host", {"asset_id": "web-1", "section": "history"})["items"] == []
+    tree = _call("get_host_configuration", {"asset_id": "web-1"})
+    assert tree["rows"][0]["kind"] == "root" and "next_offset" not in tree
+    root = _call("get_host_configuration", {"asset_id": "web-1", "kind": "root", "limit": 1})
+    assert root["next_offset"] == 1 and root["rows"][0]["value"] == "web-1"
     assert _call("find_hosts", {"q": "web"})
     for tool in ("remediation_summary", "data_freshness", "list_scan_tasks", "list_operations", "risk_queue"):
         assert _call(tool, {}) is not None, tool

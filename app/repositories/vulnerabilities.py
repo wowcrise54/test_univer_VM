@@ -1247,6 +1247,119 @@ class VulnerabilityAnalyticsRepository:
             score = decimal_to_number(row["score"]) if row else None
             return {"cve": cve, "cvss_score": score, "source": "passport" if score is not None else None}
 
+    def cvss_batch(self, cves: list[str]) -> dict[str, dict[str, Any]]:
+        """Resolve all exact IDs in one snapshot, consulting passports only for missing scores."""
+        with connection.connect() as conn:
+            rows = conn.execute("""
+                WITH requested AS (SELECT unnest(%s::text[]) AS cve),
+                cards AS (
+                    SELECT upper(trim(cve_name)) AS cve, max(cvss_score) AS score
+                    FROM asset_card_vulnerabilities
+                    WHERE upper(trim(cve_name)) = ANY(%s::text[]) AND cvss_score BETWEEN 0 AND 10
+                    GROUP BY 1
+                ), missing AS (
+                    SELECT cve FROM requested LEFT JOIN cards USING (cve) WHERE score IS NULL
+                ), ids AS (
+                    SELECT cve, passport_internal_id AS id FROM missing
+                    JOIN vulnerability_passport_cves ON cve_name = cve
+                    UNION ALL SELECT cve, internal_id FROM missing JOIN vulnerability_passports ON external_id = cve
+                    UNION ALL SELECT cve, 'wazuh-cti:' || cve FROM missing
+                ), passports AS (
+                    SELECT cve, max(CASE WHEN score ~ '^(10([.]0+)?|[0-9]([.][0-9]+)?)$'
+                                         THEN score::numeric END) AS score
+                    FROM ids JOIN vulnerability_passports p ON p.internal_id = ids.id GROUP BY cve
+                )
+                SELECT cve, coalesce(cards.score, passports.score) AS cvss_score,
+                       CASE WHEN cards.score IS NOT NULL THEN 'asset_cards'
+                            WHEN passports.score IS NOT NULL THEN 'passport' END AS source
+                FROM requested LEFT JOIN cards USING (cve) LEFT JOIN passports USING (cve)
+            """, (cves, cves)).fetchall()
+        return {r["cve"]: {**r, "cvss_score": decimal_to_number(r["cvss_score"])} for r in rows}
+
+    def cvss_hosts(
+        self, *, cvss_min: float, cvss_max: float, limit: int, offset: int, **filters: Any,
+    ) -> dict[str, Any]:
+        # Filter individual findings before grouping. A higher score outside the
+        # range on the same host must not hide an in-range finding.
+        cte, params = _filtered_findings_cte(**filters, raw_docker=True)
+        with connection.connect() as conn:
+            if ROLLUP_ENABLED and _dashboard_snapshot(conn, None, filters.get("source")):
+                cte, params = _with_dashboard_matches(cte, params)
+            row = conn.execute(cte + """
+                , matched AS (
+                    SELECT asset_id, max(cvss_score) AS cvss_score, count(*) AS finding_count,
+                           count(DISTINCT selector) AS unique_vulnerabilities,
+                           array_agg(DISTINCT source_type ORDER BY source_type) AS sources
+                    FROM filtered_findings WHERE cvss_score BETWEEN %s AND %s GROUP BY asset_id
+                ), page AS (
+                    SELECT * FROM matched ORDER BY cvss_score DESC, asset_id LIMIT %s OFFSET %s
+                ), enriched AS (
+                    SELECT page.*, c.display_name, c.hostname, c.ip_address, c.fqdn, c.last_seen,
+                           c.os_name, c.os_version, c.asset_type
+                    FROM page JOIN asset_cards c USING (asset_id)
+                )
+                SELECT (SELECT count(*) FROM matched) AS total,
+                       jsonb_agg(enriched ORDER BY cvss_score DESC, asset_id) AS rows FROM enriched
+            """, [*params, cvss_min, cvss_max, limit, offset]).fetchone()
+        assert row is not None
+        return {"rows": row["rows"] or [], "total": row["total"], "limit": limit, "offset": offset}
+
+    def cvss_metrics(
+        self, *, version: str | None, tokens: list[str], cve: str | None, limit: int, offset: int,
+    ) -> dict[str, Any]:
+        # Match all requested tokens on the same metric. A passport can contain
+        # several versions and scores, so never substitute its overall maximum.
+        with connection.connect() as conn:
+            row = conn.execute("""
+                WITH docs AS (
+                    SELECT internal_id, external_id, name,
+                           CASE WHEN raw_detail_json LIKE '%%"cvss%%' AND pg_input_is_valid(raw_detail_json, 'jsonb')
+                                THEN raw_detail_json::jsonb
+                                WHEN pg_input_is_valid(metrics_json, 'jsonb') THEN metrics_json::jsonb END AS doc
+                    FROM vulnerability_passports p
+                    WHERE (raw_detail_json LIKE '%%"cvss%%' OR metrics_json LIKE '%%"cvss%%')
+                      AND (%s::text IS NULL OR external_id = %s OR internal_id IN (
+                          SELECT passport_internal_id FROM vulnerability_passport_cves WHERE cve_name = %s
+                      ) OR internal_id IN ('wazuh-cti:' || %s, 'circl:' || %s))
+                    -- Stream parsed documents once without spooling the full catalog.
+                    OFFSET 0
+                ), metrics AS (
+                    SELECT internal_id, external_id, name, ord,
+                           nullif(trim(metric->>'version'), '') AS declared,
+                           upper(trim(coalesce(metric->>'vectorString', metric->>'vector',
+                               CASE WHEN jsonb_typeof(metric) = 'string' THEN metric #>> '{}' END))) AS vector,
+                           coalesce(metric->>'baseScore', metric->>'score') AS score
+                    FROM docs CROSS JOIN LATERAL jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(doc->'cvss') = 'array' THEN doc->'cvss'
+                             ELSE jsonb_build_array(doc->'cvss') END
+                        || CASE WHEN doc ?| ARRAY['cvssVersion', 'cvssVector', 'cvss3Vector']
+                           THEN jsonb_build_array(jsonb_build_object(
+                            'version', doc->>'cvssVersion', 'vector', coalesce(doc->>'cvssVector', doc->>'cvss3Vector'),
+                            'score', coalesce(doc->>'cvss3Score', doc->>'score')))
+                           ELSE '[]'::jsonb END
+                    ) WITH ORDINALITY AS m(metric, ord)
+                ), normalized AS (
+                    SELECT *, coalesce(substring(vector FROM '^CVSS:([234][.][01])/'), declared) AS version
+                    FROM metrics
+                ), matched AS (
+                    SELECT internal_id AS passport_id, external_id, name, ord, version, vector,
+                           CASE WHEN score ~ '^(10([.]0+)?|[0-9]([.][0-9]+)?)$' THEN score::numeric END AS cvss_score
+                    FROM normalized WHERE (version IS NOT NULL OR nullif(vector, '') IS NOT NULL)
+                      AND (%s::text IS NULL OR version = %s)
+                      AND coalesce(string_to_array(vector, '/'), '{}'::text[]) @> %s::text[]
+                ), page AS (
+                    SELECT * FROM matched ORDER BY passport_id, ord LIMIT %s OFFSET %s
+                ), enriched AS (
+                    SELECT page.*, ARRAY(SELECT cve_name FROM vulnerability_passport_cves
+                                         WHERE passport_internal_id = page.passport_id ORDER BY cve_name) AS cves
+                    FROM page
+                )
+                SELECT (SELECT count(*) FROM matched) AS total,
+                       jsonb_agg(to_jsonb(enriched) - 'ord' ORDER BY passport_id, ord) AS rows FROM enriched
+            """, (cve, cve, cve, cve, cve, version, version, tokens, limit, offset)).fetchone()
+        assert row is not None
+        return {"rows": row["rows"] or [], "total": row["total"], "limit": limit, "offset": offset}
+
     def capture_snapshot(
         self,
         *,

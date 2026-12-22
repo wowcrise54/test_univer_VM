@@ -13,29 +13,55 @@ def _size(value: Any) -> int:
     return len(_dumps(value))
 
 
-def fit_response(data: Any, max_chars: int) -> dict[str, Any]:
-    """Return ``data`` as a dict no larger than ``max_chars`` when serialized.
+def _update_page(page: dict[str, Any]) -> None:
+    key, total_key = ("hosts", "total_hosts") if "hosts" in page else ("rows", "total")
+    rows, total, offset = page.get(key), page.get(total_key), page.get("offset")
+    if isinstance(rows, list) and isinstance(total, int) and isinstance(offset, int):
+        page["returned"] = len(rows)
+        end = offset + len(rows)
+        page["next_offset"] = end if rows and end < total else None
+        if "has_more" in page:
+            page["has_more"] = end < total
 
-    Lists are halved (largest first) until the answer fits, and the result is
-    flagged ``truncated`` so the model knows the answer is partial.
-    """
-    result: dict[str, Any] = data if isinstance(data, dict) else {"rows": data}
-    if _size(result) <= max_chars:
-        return result
-    result = dict(result)
-    result["truncated"] = True
-    for _ in range(40):
-        if _size(result) <= max_chars:
-            break
-        candidates = [(key, value) for key, value in result.items() if isinstance(value, list) and len(value) > 1]
+
+def _fit(data: Any, max_chars: int) -> tuple[dict[str, Any], str]:
+    """Keep the serialized result of the size check for the MCP response."""
+    result: dict[str, Any] = dict(data) if isinstance(data, dict) else {"rows": data}
+    pages = [result]
+    for key in ("operations", "assets", "resolution_stats"):
+        if isinstance(result.get(key), dict):
+            result[key] = dict(result[key])
+            pages.append(result[key])
+    for page in pages:
+        _update_page(page)
+    while True:
+        encoded = _dumps(result)
+        if len(encoded) <= max_chars:
+            return result, encoded
+        candidates = [
+            (page, key, value) for page in pages for key, value in page.items()
+            if key not in {"host_columns", "columns"} and isinstance(value, list) and len(value) > 1
+        ]
         if not candidates:
-            break
-        key, value = max(candidates, key=lambda item: _size(item[1]))
-        result[key] = value[: max(1, len(value) // 2)]
-        result["truncated_note"] = "The answer was shortened to fit the size limit; narrow the query or page with offset."
-    return result
+            notice = {
+                "truncated": True,
+                "truncated_note": "Result exceeds the size limit even without extra rows. Narrow the query or use brief detail.",
+            }
+            return notice, _dumps(notice)
+        page, key, value = max(candidates, key=lambda item: _size(item[2]))
+        page[key] = value[: len(value) // 2]
+        if key == "rows" and "has_more" in page:
+            page["has_more"] = True
+        _update_page(page)
+        result["truncated"] = True
+        result["truncated_note"] = "Result shortened. Use next_offset if available or narrow the query."
+
+
+def fit_response(data: Any, max_chars: int) -> dict[str, Any]:
+    """Preserve positional column definitions and advance only by delivered rows."""
+    return _fit(data, max_chars)[0]
 
 
 def render(data: Any, max_chars: int) -> str:
     """The tool result: ``data`` fitted to ``max_chars`` and serialized as compact JSON."""
-    return _dumps(fit_response(data, max_chars))
+    return _fit(data, max_chars)[1]

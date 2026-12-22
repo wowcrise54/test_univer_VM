@@ -3,16 +3,18 @@ from __future__ import annotations
 import functools
 import logging
 import time
+from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import Field
 
 from . import __version__
 from . import vulnerabilities as vuln
-from .client import AppClient
+from .client import AppClient, gather_reads
 from .config import McpSettings
 from .principal import TokenAuthenticator, current_principal
 from .shaping import render
@@ -22,6 +24,10 @@ logger = logging.getLogger("mpvm_mcp")
 INSTRUCTIONS = (
     "Read-only access to vulnerability data of MP VM Client. "
     "For a CVSS score by CVE, call get_vulnerability_cvss directly. "
+    "For up to 100 CVEs use get_vulnerability_cvss_batch. For CVSS version or vector use search_cvss_metrics. "
+    "For hosts with any score in a range use find_hosts_by_cvss. "
+    "With a selector from search_vulnerabilities, use list_vulnerability_hosts for one sorted page. "
+    "For historical changes use vulnerability_trends. "
     "To answer 'which hosts have vulnerability X' call find_hosts_by_vulnerability with the CVE, vulnerability id "
     "or name; the answer lists hosts and says whether MP VM describes a fix. "
     "Data is read from locally saved asset cards, so check last_seen / stale before trusting "
@@ -31,9 +37,17 @@ INSTRUCTIONS = (
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
 Severity = Literal["critical", "high", "medium", "low", "unknown"]
-Source = Literal["os", "software", "docker"]
+FindingSeverity = Literal["critical", "high", "medium", "low", "unknown", "none", "empty", "unrated"]
+Source = Literal["os", "software", "docker", "wazuh", "circl"]
+VulnerabilitySort = Literal[
+    "cvss_score", "max_cvss", "affected_hosts", "findings", "severity", "name", "cve",
+    "last_seen", "how_to_fix", "has_fix",
+]
+TextFilter = Annotated[str | None, Field(max_length=500)]
+Detail = Literal["brief", "full"]
 Limit = Annotated[int, Field(ge=1, le=200, description="Maximum number of rows to return.")]
 Offset = Annotated[int, Field(ge=0, description="Rows to skip, for paging.")]
+CveId = Annotated[str, Field(max_length=64, pattern=r"^[Cc][Vv][Ee]-[0-9]{4}-[0-9]{4,}$")]
 
 
 def _audited(fn: Any, authenticator: TokenAuthenticator) -> Any:
@@ -81,10 +95,55 @@ def build_server(
         return render(await client.get("/api/vulnerabilities/cvss", cve=cve.strip().upper()), cap)
 
     @read_only_tool
+    async def get_vulnerability_cvss_batch(
+        cves: Annotated[list[CveId], Field(min_length=1, max_length=100)],
+    ) -> str:
+        """Return local CVSS for up to 100 exact CVEs in input order, including duplicates. Null is unknown, zero is a score."""
+        return render(await client.get("/api/vulnerabilities/cvss/batch", cves=[c.upper() for c in cves]), cap)
+
+    @read_only_tool
+    async def search_cvss_metrics(
+        version: Literal["2.0", "3.0", "3.1", "4.0"] | None = None,
+        vector: Annotated[str | None, Field(min_length=1, max_length=500)] = None,
+        cve: CveId | None = None,
+        limit: Limit = 25,
+        offset: Offset = 0,
+    ) -> str:
+        """Search local passport metrics by version, CVE or vector (CVSS:3.1/AV:N/AC:L or AV:N). All tokens must match one metric. Missing metadata is unavailable."""
+        return render(await client.get(
+            "/api/vulnerabilities/cvss/metrics", version=version, vector=vector, cve=cve, limit=limit, offset=offset,
+        ), cap)
+
+    @read_only_tool
+    async def find_hosts_by_cvss(
+        cvss_min: Annotated[float, Field(ge=0, le=10)] = 0,
+        cvss_max: Annotated[float, Field(ge=0, le=10)] = 10,
+        host_q: TextFilter = None,
+        os: TextFilter = None,
+        asset_type: Annotated[str | None, Field(max_length=200)] = None,
+        source: Source | None = None,
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ) -> str:
+        """Hosts with at least one finding in the inclusive CVSS range. Scores and counts cover only matching findings. Unknown scores are excluded."""
+        data = await client.get(
+            "/api/vulnerabilities/cvss/hosts", cvss_min=cvss_min, cvss_max=cvss_max, host_q=host_q,
+            os=os, asset_type=asset_type, source=source, limit=limit, offset=offset,
+        )
+        hosts = [
+            {**vuln.slim_host(row, stale_days=settings.stale_days), "unique_vulnerabilities": row["unique_vulnerabilities"]}
+            for row in data["rows"]
+        ]
+        return render({
+            "hosts": hosts, "total_hosts": data["total"], "limit": limit, "offset": offset,
+            "cvss_min": cvss_min, "cvss_max": cvss_max, "stale_after_days": settings.stale_days,
+        }, cap)
+
+    @read_only_tool
     async def find_hosts_by_vulnerability(
         query: Annotated[str, Field(min_length=2, max_length=500, description="CVE id (CVE-2024-3094), vulnerability id or name.")],
-        severity: Annotated[Severity | None, Field(description="Only findings of this severity.")] = None,
-        source: Annotated[Source | None, Field(description="Only OS, software or docker findings.")] = None,
+        severity: FindingSeverity | None = None,
+        source: Source | None = None,
         host_q: Annotated[str | None, Field(max_length=500, description="Only hosts whose name, FQDN or IP contains this text.")] = None,
         limit: Limit = 50,
         offset: Offset = 0,
@@ -101,8 +160,11 @@ def build_server(
                 )
             ),
         ] = "brief",
+        os: TextFilter = None,
+        asset_type: Annotated[str | None, Field(max_length=200)] = None,
+        asset_id: TextFilter = None,
     ) -> str:
-        """List the hosts that currently have a vulnerability, with fix availability from the MP VM passport."""
+        """Find affected hosts across matching selectors with passport fix availability. Use list_vulnerability_hosts when a selector is known."""
         result = await vuln.find_hosts_by_vulnerability(
             client,
             coverage,
@@ -111,6 +173,9 @@ def build_server(
             severity=severity,
             source=source,
             host_q=host_q,
+            os=os,
+            asset_type=asset_type,
+            asset_id=asset_id,
             limit=limit,
             offset=offset,
             include_coverage=include_coverage,
@@ -122,17 +187,29 @@ def build_server(
     @read_only_tool
     async def get_vulnerability_fix_info(
         query: Annotated[str, Field(min_length=2, max_length=500, description="CVE id, vulnerability id or name.")],
-        severity: Annotated[Severity | None, Field(description="Only findings of this severity.")] = None,
-        source: Annotated[Source | None, Field(description="Only OS, software or docker findings.")] = None,
+        severity: FindingSeverity | None = None,
+        source: Source | None = None,
     ) -> str:
         """Tell whether a vulnerability can be fixed according to its MP VM passport (information only, nothing is applied)."""
         return render(await vuln.get_fix_info(client, query=query, severity=severity, source=source), cap)
 
+    async def vulnerability_page(*, detail: Detail, limit: int, offset: int, **filters: Any) -> str:
+        result = await client.get("/api/vulnerabilities", limit=limit, offset=offset, **filters)
+        page = {
+            "total": result.get("total"),
+            "offset": offset,
+            "limit": limit,
+            "rows": [vuln.slim_vulnerability(row, brief=detail == "brief") for row in result.get("rows", [])],
+        }
+        if filters.get("asset_id"):
+            page["asset_id"] = filters["asset_id"]
+        return render(page, cap)
+
     @read_only_tool
     async def search_vulnerabilities(
         q: Annotated[str | None, Field(max_length=500, description="Substring of CVE, id, name or affected object.")] = None,
-        severity: Annotated[Severity | None, Field(description="Severity filter.")] = None,
-        source: Annotated[Source | None, Field(description="OS, software or docker.")] = None,
+        severity: FindingSeverity | None = None,
+        source: Source | None = None,
         has_fix: Annotated[Literal["yes", "no", "any"] | None, Field(description="Filter by fix described in the passport.")] = None,
         fix_q: Annotated[str | None, Field(max_length=500, description="Text to find inside the fix description.")] = None,
         host_q: Annotated[str | None, Field(max_length=500, description="Limit to hosts matching this text.")] = None,
@@ -140,14 +217,17 @@ def build_server(
         asset_type: Annotated[str | None, Field(max_length=200, description="Limit to this asset type.")] = None,
         cvss_min: Annotated[float | None, Field(ge=0, le=10, description="Inclusive minimum CVSS.")] = None,
         cvss_max: Annotated[float | None, Field(ge=0, le=10, description="Inclusive maximum CVSS.")] = None,
-        sort_by: Literal["cvss_score", "max_cvss", "affected_hosts", "findings", "severity", "name", "cve"] | None = None,
+        sort_by: VulnerabilitySort | None = None,
         sort_dir: Literal["asc", "desc"] | None = None,
         limit: Limit = 25,
         offset: Offset = 0,
+        asset_id: Annotated[str | None, Field(min_length=1, max_length=500)] = None,
+        detail: Detail = "full",
     ) -> str:
-        """Search saved vulnerabilities. Filter on each row's maximum CVSS. Use sort_by='cvss_score' for highest first."""
-        result = await client.get(
-            "/api/vulnerabilities",
+        """Search saved vulnerabilities by text or maximum CVSS. Sort by cvss_score desc for highest first. Reuse selector in list_vulnerability_hosts."""
+        return await vulnerability_page(
+            detail=detail,
+            asset_id=asset_id,
             q=q,
             severity=severity,
             source=source,
@@ -163,64 +243,130 @@ def build_server(
             limit=limit,
             offset=offset,
         )
-        return render(
-            {
-                "total": result.get("total"),
-                "offset": offset,
-                "limit": limit,
-                "rows": [vuln.slim_vulnerability(row) for row in result.get("rows", [])],
-            },
-            cap,
-        )
 
     @read_only_tool
     async def list_host_vulnerabilities(
         asset_id: Annotated[str, Field(min_length=1, max_length=500, description="MP VM asset id of the host.")],
-        severity: Annotated[Severity | None, Field(description="Severity filter.")] = None,
-        source: Annotated[Source | None, Field(description="OS, software or docker.")] = None,
+        severity: FindingSeverity | None = None,
+        source: Source | None = None,
         limit: Limit = 50,
         offset: Offset = 0,
+        q: TextFilter = None,
+        has_fix: Literal["yes", "no", "any"] | None = None,
+        fix_q: TextFilter = None,
+        cvss_min: Annotated[float | None, Field(ge=0, le=10)] = None,
+        cvss_max: Annotated[float | None, Field(ge=0, le=10)] = None,
+        sort_by: VulnerabilitySort | None = None,
+        sort_dir: Literal["asc", "desc"] | None = None,
+        detail: Detail = "full",
     ) -> str:
-        """List the vulnerabilities of one host, with fix info."""
+        """List one host's vulnerabilities with fix info. Filter before paging, use brief for compact results."""
+        return await vulnerability_page(
+            asset_id=asset_id, severity=severity, source=source, limit=limit, offset=offset,
+            q=q, has_fix=has_fix, fix_q=fix_q, cvss_min=cvss_min, cvss_max=cvss_max,
+            sort_by=sort_by, sort_dir=sort_dir, detail=detail,
+        )
+
+    @read_only_tool
+    async def list_vulnerability_hosts(
+        selector: Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")],
+        host_q: TextFilter = None,
+        os: TextFilter = None,
+        asset_type: Annotated[str | None, Field(max_length=200)] = None,
+        asset_id: TextFilter = None,
+        severity: FindingSeverity | None = None,
+        source: Source | None = None,
+        sort_by: Literal["severity", "findings", "display_name", "ip_address", "os_name", "cvss_score", "last_seen"] | None = None,
+        sort_dir: Literal["asc", "desc"] | None = None,
+        limit: Limit = 50,
+        offset: Offset = 0,
+        detail: Detail = "brief",
+    ) -> str:
+        """Fetch one host page directly for an exact selector from search_vulnerabilities. Repeat applicable filters."""
         result = await client.get(
-            "/api/vulnerabilities", asset_id=asset_id, severity=severity, source=source, limit=limit, offset=offset
+            "/api/vulnerabilities/hosts", selector=selector, host_q=host_q, os=os, asset_type=asset_type,
+            asset_id=asset_id, severity=severity, source=source, sort_by=sort_by, sort_dir=sort_dir,
+            limit=limit, offset=offset,
         )
-        return render(
-            {
-                "asset_id": asset_id,
-                "total": result.get("total"),
-                "offset": offset,
-                "limit": limit,
-                "rows": [vuln.slim_vulnerability(row) for row in result.get("rows", [])],
-            },
-            cap,
-        )
+        return render(vuln.selector_page(result, selector, settings.stale_days, detail, offset, limit), cap)
 
     @read_only_tool
     async def find_hosts(
         q: Annotated[str | None, Field(max_length=500, description="Name, FQDN, IP or asset id fragment.")] = None,
         limit: Limit = 25,
         offset: Offset = 0,
+        sort_by: Literal["display_name", "ip_address", "fqdn", "os_name", "asset_type", "vulnerability_level", "last_seen"] | None = None,
+        sort_dir: Literal["asc", "desc"] | None = None,
+        detail: Detail = "full",
     ) -> str:
-        """Find hosts among the saved asset cards."""
-        return render(await client.get("/api/asset-cards/local", q=q, limit=limit, offset=offset), cap)
+        """Find saved hosts by name, address, ID, asset type or OS. Sort by last_seen asc for oldest first."""
+        result = await client.get(
+            "/api/asset-cards/local", q=q, limit=limit, offset=offset,
+            sort_by=sort_by or ("last_seen" if sort_dir else None), sort_dir=sort_dir,
+        )
+        if detail == "brief":
+            result = {**result, "rows": [vuln.slim_host(row, stale_days=settings.stale_days) for row in result["rows"]]}
+        return render(result, cap)
 
     @read_only_tool
     async def get_host(
         asset_id: Annotated[str, Field(min_length=1, max_length=500, description="MP VM asset id of the host.")],
         section: Annotated[
-            Literal["summary", "configuration", "vulnerabilities"], Field(description="Which part of the card.")
+            Literal["summary", "configuration", "vulnerabilities", "history"], Field(description="Which part of the card.")
         ] = "summary",
+        history_limit: Annotated[int, Field(ge=1, le=100)] = 20,
     ) -> str:
-        """Get a saved host card (summary by default)."""
-        return render(await client.get(f"/api/asset-cards/{quote(asset_id, safe='')}", section=section), cap)
+        """Get a saved card or its recent change history. For large configurations use get_host_configuration."""
+        base = f"/api/asset-cards/{quote(asset_id, safe='')}"
+        if section == "history":
+            return render(await client.get(f"{base}/history", limit=history_limit), cap)
+        return render(await client.get(base, section=section), cap)
 
     @read_only_tool
-    async def vulnerability_summary() -> str:
-        """Totals by severity, top vulnerabilities and hosts, and how complete and fresh the local data is. Can take minutes on a large database."""
-        result = await client.get("/api/vulnerabilities/summary")
+    async def get_host_configuration(
+        asset_id: Annotated[str, Field(min_length=1, max_length=500)],
+        kind: Literal["tree", "root", "node", "collection"] = "tree",
+        path: Annotated[str | None, Field(min_length=1, max_length=2000, pattern=r"\S")] = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 50,
+        offset: Offset = 0,
+    ) -> str:
+        """Browse a saved configuration. Tree lists children of path (increase limit for more). Pass a returned kind and path for paged details."""
+        base = f"/api/asset-cards/{quote(asset_id, safe='')}/configuration"
+        if kind == "tree":
+            if offset:
+                raise ToolError("Tree does not support offset. Increase limit or specify a child path.")
+            tree = await client.get(f"{base}/tree", parent_path=path, limit=limit)
+            # The tree API always starts at zero and cannot resume by offset.
+            return render({key: value for key, value in tree.items() if key != "offset"}, cap)
+        if kind != "root" and path is None:
+            raise ToolError("Choose a path from the tree for a node or collection.")
+        return render(await client.get(
+            f"{base}/detail", path=path or "asset", kind=kind, limit=limit, offset=offset,
+        ), cap)
+
+    @read_only_tool
+    async def vulnerability_summary(
+        q: TextFilter = None,
+        host_q: TextFilter = None,
+        asset_id: TextFilter = None,
+        os: TextFilter = None,
+        asset_type: Annotated[str | None, Field(max_length=200)] = None,
+        severity: FindingSeverity | None = None,
+        source: Source | None = None,
+        has_fix: Literal["yes", "no", "any"] | None = None,
+        fix_q: TextFilter = None,
+        initial: bool = False,
+    ) -> str:
+        """Filtered totals, severity, top lists and global coverage. With no filters initial=true allows a stale preview. Repeat with initial=false for full data."""
+        result = await client.get(
+            "/api/vulnerabilities/summary", q=q, host_q=host_q, asset_id=asset_id, os=os, asset_type=asset_type,
+            severity=severity, source=source, has_fix=has_fix, fix_q=fix_q, initial=initial or None,
+        )
+        if result.get("details_pending"):
+            return render(result, cap)
         return render(
             {
+                **{key: result[key] for key in ("snapshot", "filters") if key in result},
                 "source": result.get("source"),
                 "totals": result.get("totals"),
                 "by_severity": result.get("by_severity"),
@@ -234,12 +380,38 @@ def build_server(
         )
 
     @read_only_tool
+    async def vulnerability_trends(
+        from_at: datetime | None = None,
+        to_at: datetime | None = None,
+        bucket: Literal["day", "week"] = "day",
+        detail: Detail = "brief",
+    ) -> str:
+        """Historical local snapshot totals and coverage (ISO dates, default last 30 days). Full adds severity. carried_forward means no new sample."""
+        result = await client.get("/api/vulnerabilities/trends", **{
+            "from": from_at.isoformat() if from_at else None,
+            "to": to_at.isoformat() if to_at else None,
+            "bucket": bucket,
+        })
+        if detail == "brief":
+            result = {**result, "rows": [
+                {key: value for key, value in row.items() if key != "by_severity"} for row in result["rows"]
+            ]}
+        return render(result, cap)
+
+    @read_only_tool
     async def trending_vulnerabilities(
         limit: Annotated[int, Field(ge=1, le=100, description="Maximum number of rows.")] = 20,
         context: Annotated[Literal["all", "docker", "host"], Field(description="Scope of the ranking.")] = "all",
     ) -> str:
         """Trending vulnerabilities known to MP VM, ranked by affected hosts."""
         return render(await client.get("/api/vulnerabilities/trending", limit=limit, context=context), cap)
+
+    async def read_data(path: str, **params: Any) -> dict[str, Any]:
+        data = await client.get(path, **params)
+        # Several list endpoints omit the requested page bounds.
+        if "offset" in params and "rows" in data:
+            return {"offset": params["offset"], "limit": params["limit"], **data}
+        return data
 
     @read_only_tool
     async def list_remediation_cases(
@@ -256,7 +428,7 @@ def build_server(
     ) -> str:
         """List remediation cases (tracking of fixes: status, assignee, SLA). Read-only."""
         return render(
-            await client.get(
+            await read_data(
                 "/api/remediation/cases",
                 q=q,
                 status=status,
@@ -269,15 +441,26 @@ def build_server(
             cap,
         )
 
+    async def paired_read(
+        summary_path: str, key: str, path: str, *, include_summary: bool = True, summary_only: bool = False, **params: Any,
+    ) -> str:
+        if summary_only:
+            return render({"summary": await client.get(summary_path)}, cap)
+        if not include_summary:
+            return render({key: await read_data(path, **params)}, cap)
+        summary, data = await gather_reads(client.get(summary_path), read_data(path, **params))
+        return render({"summary": summary, key: data}, cap)
+
     @read_only_tool
-    async def remediation_summary() -> str:
-        """Counts of remediation cases by status, overdue cases and SLA policy."""
-        return render(
-            {
-                "summary": await client.get("/api/remediation/summary"),
-                "resolution_stats": await client.get("/api/remediation/resolution-stats"),
-            },
-            cap,
+    async def remediation_summary(
+        include_resolution_stats: bool = True,
+        days: Annotated[int, Field(ge=1, le=3650, description="Resolution statistics window in days.")] = 30,
+        recent_limit: Annotated[int, Field(ge=1, le=100, description="Recent confirmed resolutions.")] = 10,
+    ) -> str:
+        """Case counts, overdue cases and SLA policy. Skip resolution stats for a cheaper summary."""
+        return await paired_read(
+            "/api/remediation/summary", "resolution_stats", "/api/remediation/resolution-stats",
+            summary_only=not include_resolution_stats, days=days, recent_limit=recent_limit,
         )
 
     @read_only_tool
@@ -289,14 +472,12 @@ def build_server(
         q: Annotated[str | None, Field(max_length=500, description="Host text filter.")] = None,
         limit: Limit = 25,
         offset: Offset = 0,
+        include_summary: bool = True,
     ) -> str:
-        """Coverage of the local data: how many hosts are missing, stale, truncated or failed to scan."""
-        return render(
-            {
-                "summary": await client.get("/api/coverage/summary"),
-                "assets": await client.get("/api/coverage/assets", issue=issue, q=q, limit=limit, offset=offset),
-            },
-            cap,
+        """Global coverage and filtered hosts. Skip the global summary on subsequent pages."""
+        return await paired_read(
+            "/api/coverage/summary", "assets", "/api/coverage/assets",
+            include_summary=include_summary, issue=issue, q=q, limit=limit, offset=offset,
         )
 
     @read_only_tool
@@ -311,16 +492,15 @@ def build_server(
         q: Annotated[str | None, Field(max_length=500, description="Text filter.")] = None,
         limit: Limit = 25,
         offset: Offset = 0,
+        include_summary: bool = True,
+        sort_by: Literal["created_at", "updated_at", "status", "kind", "subject", "progress"] | None = None,
+        sort_dir: Literal["asc", "desc"] | None = None,
     ) -> str:
-        """Background operations (scans, refreshes) and their progress, plus a summary."""
-        return render(
-            {
-                "summary": await client.get("/api/operations/summary"),
-                "operations": await client.get(
-                    "/api/operations", status=status, kind=kind, q=q, limit=limit, offset=offset
-                ),
-            },
-            cap,
+        """Background operations and progress. Skip the global summary on subsequent pages."""
+        return await paired_read(
+            "/api/operations/summary", "operations", "/api/operations", include_summary=include_summary,
+            status=status, kind=kind, q=q, limit=limit, offset=offset,
+            sort_by=sort_by or ("created_at" if sort_dir else None), sort_dir=sort_dir,
         )
 
     @read_only_tool
@@ -336,7 +516,7 @@ def build_server(
     ) -> str:
         """Hosts ranked by remediation risk."""
         return render(
-            await client.get(
+            await read_data(
                 "/api/risk/queue",
                 level=level,
                 owner=owner,
