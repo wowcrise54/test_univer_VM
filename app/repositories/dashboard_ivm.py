@@ -84,7 +84,7 @@ INCREMENTAL_ROWS = """
         -- A merge join on widely spaced selectors can walk most of the index.
         -- Keep each lookup bounded by one key, including in a multi-key batch.
         SELECT part.*, k.detail_changed
-        FROM dashboard_keys k CROSS JOIN LATERAL (
+        FROM (SELECT * FROM dashboard_keys WHERE NOT count_only) k CROSS JOIN LATERAL (
             SELECT * FROM vulnerability_dashboard_parts WHERE selector=k.selector OFFSET 0
         ) part
     ), selected AS MATERIALIZED (
@@ -147,10 +147,38 @@ INCREMENTAL_ROWS = """
         SELECT affected_hosts,findings FROM vulnerability_dashboard_rows
         WHERE (selector,origin,scope)=(m.selector,m.origin,m.scope) AND w.selector IS NULL OFFSET 0
     ) r ON true
+    UNION ALL
+    -- Same buckets, objects, extrema and details. A repeated finding changes
+    -- only multiplicity, even when the selector occurs on thousands of hosts.
+    SELECT r.selector,r.origin,r.scope,r.vulnerability_id,r.cve,r.name,r.severity_rank,
+           r.cvss_score,r.last_seen,r.passport_id,r.affected_objects,
+           NULL,NULL,NULL,NULL,NULL,NULL,NULL,true,false,r.severity,r.affected_hosts,
+           coalesce(w.findings,r.findings)
+    FROM dashboard_keys k JOIN vulnerability_dashboard_rows r USING (selector)
+    LEFT JOIN dashboard_weights w USING (selector,origin,scope)
+    WHERE k.count_only
 """
 
 
-def stage(conn: Any, assets: list[str], expanded: list[str], hints: list[str] | None) -> None:
+HOST_FINDING_DELTA = f"""
+    WITH net AS (
+        SELECT p.asset_id, origin, scope, sum(p.change)::bigint AS change
+        FROM (
+            SELECT asset_id,source_type,fix_scope,severity,n.findings-o.findings AS change
+            FROM dashboard_old_parts o JOIN dashboard_new_parts n
+            USING (asset_id,selector,source_type,severity,fix_scope)
+            WHERE n.findings<>o.findings
+        ) p {_EXPAND}
+        GROUP BY p.asset_id,origin,scope HAVING sum(p.change)<>0
+    )
+    UPDATE vulnerability_dashboard_population_hosts h
+    SET finding_count=h.finding_count+net.change FROM net
+    WHERE (h.asset_id,h.origin,h.scope)=(net.asset_id,net.origin,net.scope)
+"""
+
+
+def stage(conn: Any, assets: list[str], expanded: list[str], hints: list[str] | None) -> bool:
+    """Stage old/new contributions and report whether host membership or extrema changed."""
     # Both sides must cover the same selector set, including deleted keys.
     restriction = "WHERE selector=ANY(%s)" if hints is not None else ""
     args = [hints] if hints is not None else []
@@ -178,12 +206,15 @@ def stage(conn: Any, assets: list[str], expanded: list[str], hints: list[str] | 
     conn.execute(f"""
         CREATE TEMP TABLE dashboard_keys ON COMMIT DROP AS
         SELECT selector, bool_or({changed(details)}) AS detail_changed,
-               bool_or({changed(metrics)} OR o.asset_id=ANY(%s)) AS metric_changed
+               bool_or({changed(metrics)} OR o.asset_id=ANY(%s)) AS metric_changed,
+               bool_or({changed(["severity_rank", "cvss_score"])}) AS rebuild_hosts,
+               NOT bool_or({changed([f for f in PART_FIELDS.split() if f != "findings"])}
+                           OR o.asset_id=ANY(%s)) AS count_only
         FROM dashboard_old_parts o FULL JOIN dashboard_new_parts n
         USING (asset_id,selector,source_type,severity,fix_scope)
         WHERE o.* IS DISTINCT FROM n.* OR o.asset_id=ANY(%s)
         GROUP BY selector
-    """, (expanded, expanded))
+    """, (expanded, expanded, expanded))
     conn.execute("ANALYZE dashboard_keys")
     conn.execute(DELTA)
     conn.execute("""
@@ -193,6 +224,7 @@ def stage(conn: Any, assets: list[str], expanded: list[str], hints: list[str] | 
         LEFT JOIN vulnerability_dashboard_details d
           ON k.detail_changed AND (d.selector,d.origin,d.scope)=(r.selector,r.origin,r.scope)
     """)
+    return conn.execute("SELECT 1 FROM dashboard_keys WHERE rebuild_hosts LIMIT 1").fetchone() is not None
 
 
 # CVE references count selectors, not findings. Only transitions across zero
