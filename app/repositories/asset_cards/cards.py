@@ -14,7 +14,7 @@ from ...persistence.codecs import clean_value, first_non_empty, json_loads
 from ...persistence.sql import validated_sort_sql
 from .inventory import replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
-from .search_index import replace_asset_card_search_index
+from .search_index import build_asset_card_search_rows, replace_asset_card_search_index
 from .vulnerabilities import ASSET_CARD_BASE_COLUMNS, load_asset_card_structure, load_asset_card_vulnerabilities
 
 
@@ -142,8 +142,9 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
         from .cache import replace_asset_card_cache
 
         replace_asset_card_cache(conn, asset_id, card, current)
-        replace_asset_card_search_index(conn, asset_id, card, current)
-        replace_asset_card_software_inventory(conn, asset_id, card, current)
+        fields = build_asset_card_search_rows(card)
+        replace_asset_card_search_index(conn, asset_id, card, current, fields)
+        replace_asset_card_software_inventory(conn, asset_id, card, current, fields)
         save_duration_ms = round((datetime.now(UTC) - write_started).total_seconds() * 1000, 2)
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):

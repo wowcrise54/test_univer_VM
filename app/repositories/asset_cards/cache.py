@@ -23,6 +23,7 @@ def _merge_structure(
         "asset_card_collections": "path",
         "asset_card_collection_items": "item_path",
         "asset_card_table_rows": "row_order",
+        "asset_card_software_inventory": "entity_path",
     }[table]
     if not rows:
         cur.execute(f"DELETE FROM {table} WHERE asset_id = %s", (asset_id,))
@@ -509,7 +510,7 @@ def asset_card_software_inventory_coverage() -> dict[str, int]:
 def backfill_asset_card_search_index_batch(limit: int = 20) -> dict[str, int]:
     from .cards import get_asset_card
     from .inventory import replace_asset_card_software_inventory
-    from .search_index import replace_asset_card_search_index
+    from .search_index import build_asset_card_search_rows, replace_asset_card_search_index
 
     schema.init_db()
     limit = max(1, min(100, int(limit)))
@@ -535,8 +536,9 @@ def backfill_asset_card_search_index_batch(limit: int = 20) -> dict[str, int]:
             continue
         current = codecs.now_utc()
         with connection.connect() as conn:
-            indexed_fields += replace_asset_card_search_index(conn, asset_id, card, current)
-            replace_asset_card_software_inventory(conn, asset_id, card, current)
+            fields = build_asset_card_search_rows(card)
+            indexed_fields += replace_asset_card_search_index(conn, asset_id, card, current, fields)
+            replace_asset_card_software_inventory(conn, asset_id, card, current, fields)
         processed += 1
     coverage = asset_card_search_index_coverage()
     return {**coverage, "processed": processed, "indexed_fields": indexed_fields}

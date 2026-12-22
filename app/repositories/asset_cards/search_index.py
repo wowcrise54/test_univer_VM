@@ -135,22 +135,43 @@ def replace_asset_card_search_index(
     asset_id: str,
     card: dict[str, Any],
     updated_at: str,
+    search_rows: list[tuple[Any, ...]] | None = None,
 ) -> int:
-    conn.execute("DELETE FROM asset_card_search_fields WHERE asset_id = %s", (asset_id,))
-    rows = build_asset_card_search_rows(card)
+    rows = search_rows if search_rows is not None else build_asset_card_search_rows(card)
+    conn.execute("SELECT id FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,))
+    columns = (
+        "entity_path", "field_path", "field_name", "value_type",
+        "value_text", "value_text_normalized", "value_number", "value_boolean",
+    )
+    names = ", ".join(columns)
     with conn.cursor() as cur:
-        copy_rows(
-            cur,
-            "asset_card_search_fields",
-            (
-                "asset_id", "entity_path", "field_path", "field_name", "value_type",
-                "value_text", "value_text_normalized", "value_number", "value_boolean", "updated_at",
-            ),
-            [(asset_id, *row, updated_at) for row in rows],
-        )
+        cur.execute(f"""
+            CREATE TEMP TABLE IF NOT EXISTS incoming_search_fields ON COMMIT DROP AS
+            SELECT {names} FROM asset_card_search_fields WITH NO DATA
+        """)
+        cur.execute("TRUNCATE pg_temp.incoming_search_fields")
+        copy_rows(cur, "pg_temp.incoming_search_fields", columns, rows)
+        # A path can have many values, including NULLs. Match complete tuples
+        # without a lossy digest or a wide permanent unique index.
+        cur.execute(f"""
+            WITH combined AS (
+                SELECT id, {names} FROM asset_card_search_fields WHERE asset_id=%s
+                UNION ALL SELECT NULL, {names} FROM pg_temp.incoming_search_fields
+            ), delta AS MATERIALIZED (
+                SELECT {names}, array_agg(id) FILTER (WHERE id IS NOT NULL) AS ids,
+                       bool_or(id IS NULL) AS wanted
+                FROM combined GROUP BY {names}
+                HAVING count(id) <> 1 OR NOT bool_or(id IS NULL)
+            ), removed AS (
+                DELETE FROM asset_card_search_fields WHERE asset_id=%s AND id IN (
+                    SELECT unnest(CASE WHEN wanted THEN ids[2:] ELSE ids END) FROM delta
+                )
+            )
+            INSERT INTO asset_card_search_fields (asset_id, {names}, updated_at)
+            SELECT %s, {names}, %s FROM delta WHERE ids IS NULL
+        """, (asset_id, asset_id, asset_id, updated_at))
     # Per-asset digest of the field catalog: listing fields would otherwise
     # aggregate the whole (tens of millions of rows) search table per request.
-    conn.execute("DELETE FROM asset_card_search_field_catalog WHERE asset_id = %s", (asset_id,))
     catalog: dict[tuple[str, str], list[str | None]] = {}
     for _entity, field_path, field_name, value_type, value_text, *_rest in rows:
         entry = catalog.setdefault((field_path, value_type), [field_name, value_text])
@@ -158,14 +179,31 @@ def replace_asset_card_search_index(
             entry[0] = field_name
         if value_text is not None and (entry[1] is None or value_text < entry[1]):
             entry[1] = value_text
-    if catalog:
-        with conn.cursor() as cur:
-            copy_rows(
-                cur,
-                "asset_card_search_field_catalog",
-                ("asset_id", "field_path", "value_type", "field_name", "sample_value"),
-                [(asset_id, path, vtype, name, sample) for (path, vtype), (name, sample) in catalog.items()],
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TEMP TABLE IF NOT EXISTS incoming_field_catalog ON COMMIT DROP AS
+            SELECT * FROM asset_card_search_field_catalog WITH NO DATA
+        """)
+        cur.execute("TRUNCATE pg_temp.incoming_field_catalog")
+        copy_rows(
+            cur, "pg_temp.incoming_field_catalog",
+            ("asset_id", "field_path", "value_type", "field_name", "sample_value"),
+            [(asset_id, path, vtype, name, sample) for (path, vtype), (name, sample) in catalog.items()],
+        )
+        cur.execute("""
+            WITH removed AS (
+                DELETE FROM asset_card_search_field_catalog t WHERE t.asset_id=%s AND NOT EXISTS (
+                    SELECT FROM pg_temp.incoming_field_catalog i
+                    WHERE (t.field_path,t.value_type)=(i.field_path,i.value_type)
+                )
             )
+            INSERT INTO asset_card_search_field_catalog (asset_id,field_path,value_type,field_name,sample_value)
+            SELECT asset_id,field_path,value_type,field_name,sample_value FROM pg_temp.incoming_field_catalog
+            EXCEPT SELECT asset_id,field_path,value_type,field_name,sample_value
+                   FROM asset_card_search_field_catalog WHERE asset_id=%s
+            ON CONFLICT(asset_id,field_path,value_type) DO UPDATE
+            SET field_name=excluded.field_name, sample_value=excluded.sample_value
+        """, (asset_id, asset_id))
     return len(rows)
 
 

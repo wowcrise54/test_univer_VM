@@ -471,6 +471,35 @@ SELECT
 _SUMMARY_TOP_SELECT = _SELECTOR_AGGREGATE + ", '[]'::jsonb AS passports"
 
 
+_DOCKER_JOIN = "LEFT JOIN vulnerability_docker_fields docker ON docker.finding_id=finding.id"
+_DOCKER_COLUMNS = """
+    coalesce(docker.container_name, vulnerability_group.docker_container_name) AS container_name,
+    coalesce(docker.image_name, vulnerability_group.docker_image_name, docker.image_fallback) AS image_name
+"""
+# Migrations 0057 and 0059 build the independent reference view before
+# normalized fields exist. Keep that view based on the original documents.
+_RAW_DOCKER_COLUMNS = """
+    CASE
+        WHEN vulnerability_group.source_type = 'docker' THEN COALESCE(
+            NULLIF(finding.vulnerability_json::jsonb ->> 'container_name', ''),
+            NULLIF(finding.vulnerability_json::jsonb #>> '{docker_container,container_name}', ''),
+            NULLIF(vulnerability_group.group_json::jsonb ->> 'container_name', ''),
+            NULLIF(vulnerability_group.name, '')
+        )
+        ELSE NULL
+    END AS container_name,
+    CASE
+        WHEN vulnerability_group.source_type = 'docker' THEN COALESCE(
+            NULLIF(finding.vulnerability_json::jsonb #>> '{docker_image,image_name}', ''),
+            NULLIF(vulnerability_group.group_json::jsonb ->> 'image_name', ''),
+            NULLIF(finding.vulnerability_json::jsonb ->> 'image_id', ''),
+            NULLIF(finding.vulnerability_json::jsonb #>> '{docker_image,image_key}', '')
+        )
+        ELSE NULL
+    END AS image_name
+"""
+
+
 def _filtered_findings_cte(
     *,
     q: str | None = None,
@@ -486,6 +515,7 @@ def _filtered_findings_cte(
     include_details: bool = True,
     dashboard_page: bool = False,
     primary_build: bool = False,
+    raw_docker: bool = False,
     dashboard_build: bool = False,
     dashboard_edits: list[str] | None = None,
     compact_asset: bool = False,
@@ -594,24 +624,7 @@ def _filtered_findings_cte(
                 vulnerability_group.collection_id,
                 vulnerability_group.name AS object_name,
                 vulnerability_group.truncated,
-                CASE
-                    WHEN vulnerability_group.source_type = 'docker' THEN COALESCE(
-                        NULLIF(finding.vulnerability_json::jsonb ->> 'container_name', ''),
-                        NULLIF(finding.vulnerability_json::jsonb #>> '{{docker_container,container_name}}', ''),
-                        NULLIF(vulnerability_group.group_json::jsonb ->> 'container_name', ''),
-                        NULLIF(vulnerability_group.name, '')
-                    )
-                    ELSE NULL
-                END AS container_name,
-                CASE
-                    WHEN vulnerability_group.source_type = 'docker' THEN COALESCE(
-                        NULLIF(finding.vulnerability_json::jsonb #>> '{{docker_image,image_name}}', ''),
-                        NULLIF(vulnerability_group.group_json::jsonb ->> 'image_name', ''),
-                        NULLIF(finding.vulnerability_json::jsonb ->> 'image_id', ''),
-                        NULLIF(finding.vulnerability_json::jsonb #>> '{{docker_image,image_key}}', '')
-                    )
-                    ELSE NULL
-                END AS image_name,
+                {_RAW_DOCKER_COLUMNS if raw_docker else _DOCKER_COLUMNS},
                 card.asset_id,
                 card.display_name,
                 card.hostname,
@@ -637,6 +650,7 @@ def _filtered_findings_cte(
             FROM asset_card_vulnerabilities AS finding
             JOIN asset_card_vulnerability_groups AS vulnerability_group
                 ON vulnerability_group.id = finding.group_id
+            {_DOCKER_JOIN if not raw_docker else ""}
             JOIN asset_cards AS card
                 ON card.asset_id = finding.asset_id
             WHERE {where}
@@ -705,9 +719,9 @@ CTI_SELECTOR_SQL = """
 """
 
 
-def _combined_summary_sql(*, incremental: bool = False) -> str:
+def _combined_summary_sql(*, incremental: bool = False, raw_docker: bool = False) -> str:
     """Merge the native rollups and current CTI, counting shared keys once."""
-    details, _ = _filtered_findings_cte(dashboard_page=True, primary_build=incremental)
+    details, _ = _filtered_findings_cte(dashboard_page=True, primary_build=incremental, raw_docker=raw_docker)
     merged_counts = ", ".join(
         f"SUM(findings_{label}) AS findings_{label}" for label in VULNERABILITY_SEVERITIES
     )
@@ -819,7 +833,7 @@ def _combined_summary_sql(*, incremental: bool = False) -> str:
 def dashboard_primary_source_sql(*, incremental: bool = False) -> str:
     """The first screen is a complete summary, independent of the filtered pages."""
     return f"""
-        WITH summary AS ({_combined_summary_sql(incremental=incremental)}), coverage AS (
+        WITH summary AS ({_combined_summary_sql(incremental=incremental, raw_docker=True)}), coverage AS (
             SELECT COUNT(*) AS cards_total, MIN(last_seen) AS oldest_at, MAX(last_seen) AS freshest_at,
                    (SELECT COUNT(*) FROM asset_card_vulnerability_groups JOIN asset_cards USING (asset_id)
                     WHERE truncated) AS truncated_groups
@@ -1784,24 +1798,7 @@ class VulnerabilityAnalyticsRepository:
                         link.passport_internal_id,
                         finding.asset_id,
                         vulnerability_group.source_type,
-                        CASE
-                            WHEN vulnerability_group.source_type = 'docker' THEN COALESCE(
-                                NULLIF(finding.vulnerability_json::jsonb ->> 'container_name', ''),
-                                NULLIF(finding.vulnerability_json::jsonb -> 'docker_container' ->> 'container_name', ''),
-                                NULLIF(vulnerability_group.group_json::jsonb ->> 'container_name', ''),
-                                NULLIF(vulnerability_group.name, '')
-                            )
-                            ELSE NULL
-                        END AS container_name,
-                        CASE
-                            WHEN vulnerability_group.source_type = 'docker' THEN COALESCE(
-                                NULLIF(finding.vulnerability_json::jsonb -> 'docker_image' ->> 'image_name', ''),
-                                NULLIF(vulnerability_group.group_json::jsonb ->> 'image_name', ''),
-                                NULLIF(finding.vulnerability_json::jsonb ->> 'image_id', ''),
-                                NULLIF(finding.vulnerability_json::jsonb -> 'docker_image' ->> 'image_key', '')
-                            )
-                            ELSE NULL
-                        END AS image_name
+                        {_DOCKER_COLUMNS}
                     FROM trend_passports
                     JOIN asset_card_vulnerability_passports AS link
                         ON link.passport_internal_id = trend_passports.internal_id
@@ -1809,6 +1806,7 @@ class VulnerabilityAnalyticsRepository:
                         ON finding.id = link.asset_vulnerability_id
                     JOIN asset_card_vulnerability_groups AS vulnerability_group
                         ON vulnerability_group.id = finding.group_id
+                    {_DOCKER_JOIN}
                 ), host_counts AS (
                     SELECT
                         passport_internal_id,
