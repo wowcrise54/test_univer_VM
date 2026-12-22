@@ -35,10 +35,6 @@ def _passport_link_scopes(
 
     if asset_id is not None:
         return [("finding.asset_id = %s", (asset_id,))]
-    if passport_ids is not None and len(passport_ids) > _RECONCILE_TARGETED_MAX_PASSPORTS:
-        # Looking up the findings of this many passports costs more than
-        # relinking every asset (a full catalog refresh timed out here).
-        passport_ids = None
     if passport_ids is None:
         # Chunk by finding id, not by asset: an asset can own any number of
         # findings, so a fixed asset count gave statements of unbounded size.
@@ -122,10 +118,14 @@ def _reconcile_locked(
 ) -> int:
     """Caller holds either exclusive catalog access or shared access plus the scoped card row."""
     inserted_total = 0
+    # Decide scope once for both the matching query and the freshness marker.
+    if passport_ids is not None and len(passport_ids) > _RECONCILE_TARGETED_MAX_PASSPORTS:
+        passport_ids = None
+    complete = asset_id is not None or passport_ids is None
     scopes = _passport_link_scopes(conn, passport_ids, asset_id)
     for done, (scope_sql, scope_params) in enumerate(scopes, start=1):
         chunk_started = time.perf_counter()
-        inserted = conn.execute(
+        result = conn.execute(
             f"""
             WITH scoped_finding AS MATERIALIZED (
                 SELECT finding.id, finding.asset_id, finding.group_id,
@@ -271,31 +271,56 @@ def _reconcile_locked(
                 USING scoped_finding AS finding
                 WHERE link.asset_vulnerability_id = finding.id
                   AND NOT EXISTS (SELECT FROM winners WHERE finding_id = finding.id)
+            ), refreshed AS (
+                INSERT INTO asset_passport_refresh (asset_id, linked_at)
+                SELECT %s::text, %s WHERE %s::text IS NOT NULL AND EXISTS (SELECT FROM winners)
+                ON CONFLICT (asset_id) DO UPDATE SET
+                    revision = excluded.revision, linked_at = excluded.linked_at
+            ), changed AS (
+                INSERT INTO asset_card_vulnerability_passports (
+                    asset_vulnerability_id, passport_internal_id, match_method, linked_at, link_revision
+                )
+                SELECT w.finding_id, w.internal_id, w.match_method, %s,
+                       (SELECT nextval('passport_link_revision'))
+                FROM winners w
+                JOIN scoped_finding f ON f.id=w.finding_id
+                LEFT JOIN asset_card_vulnerability_passports l ON l.asset_vulnerability_id=w.finding_id
+                LEFT JOIN asset_passport_refresh r ON r.asset_id=f.asset_id AND NOT %s
+                WHERE (l.passport_internal_id, l.match_method) IS DISTINCT FROM (w.internal_id, w.match_method)
+                   OR (NOT %s AND CASE WHEN r.revision > l.link_revision THEN r.linked_at
+                                       ELSE l.linked_at END IS DISTINCT FROM %s)
+                ON CONFLICT(asset_vulnerability_id) DO UPDATE SET
+                    passport_internal_id = EXCLUDED.passport_internal_id,
+                    match_method = EXCLUDED.match_method,
+                    linked_at = EXCLUDED.linked_at,
+                    link_revision = EXCLUDED.link_revision
             )
-            INSERT INTO asset_card_vulnerability_passports (
-                asset_vulnerability_id, passport_internal_id, match_method, linked_at
-            )
-            SELECT finding_id, internal_id, match_method, %s
-            FROM winners
-            ON CONFLICT(asset_vulnerability_id) DO UPDATE SET
-                passport_internal_id = EXCLUDED.passport_internal_id,
-                match_method = EXCLUDED.match_method,
-                linked_at = EXCLUDED.linked_at
+            SELECT count(*) AS matched FROM winners
             """,
-        (*scope_params, linked_at),
-        )
-        inserted_total += max(inserted.rowcount or 0, 0)
+            (*scope_params, asset_id, linked_at, asset_id, linked_at, complete, complete, linked_at),
+        ).fetchone()
+        matched = result["matched"]
+        inserted_total += matched
         if len(scopes) > 1:
             log_event(
                 "passport-link",
                 "relink.chunk.completed",
                 chunk=done,
                 chunks=len(scopes),
-                links=max(inserted.rowcount or 0, 0),
+                links=matched,
                 duration_ms=round((time.perf_counter() - chunk_started) * 1000),
             )
         if progress:
             progress(done, len(scopes))
+    # A full catalog pass can split an asset across chunks. Publish its
+    # markers only after all chunks, still under the exclusive catalog lock.
+    if asset_id is None and complete and inserted_total:
+        conn.execute("""
+            INSERT INTO asset_passport_refresh (asset_id, linked_at)
+            SELECT asset_id, %s FROM asset_cards
+            ON CONFLICT (asset_id) DO UPDATE SET
+                revision = excluded.revision, linked_at = excluded.linked_at
+        """, (linked_at,))
     return inserted_total
 
 
@@ -309,17 +334,15 @@ def list_asset_card_links_for_vulnerability_passport(passport_id: str) -> list[d
                 card.display_name,
                 card.ip_address,
                 card.fqdn,
-                finding.cve_name,
-                finding.name AS vulnerability_name,
-                finding.vulnerability_instance_id,
+                link.cve_name,
+                link.vulnerability_name,
+                link.vulnerability_instance_id,
                 link.match_method,
                 link.linked_at
-            FROM asset_card_vulnerability_passports AS link
-            JOIN asset_card_vulnerabilities AS finding
-                ON finding.id = link.asset_vulnerability_id
-            JOIN asset_cards AS card ON card.asset_id = finding.asset_id
+            FROM effective_passport_links AS link
+            JOIN asset_cards AS card ON card.asset_id = link.asset_id
             WHERE link.passport_internal_id = %s
-            ORDER BY card.display_name NULLS LAST, card.asset_id, finding.cve_name NULLS LAST
+            ORDER BY card.display_name NULLS LAST, card.asset_id, link.cve_name NULLS LAST
             """,
             (passport_id,),
         ).fetchall()

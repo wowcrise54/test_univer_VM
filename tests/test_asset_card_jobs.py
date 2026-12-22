@@ -7,19 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import psycopg
-from fastapi import BackgroundTasks
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from fastapi.testclient import TestClient
 
-from app import db
+from app import db, main
+from app.persistence import connection as _pconn
+from app.persistence import locks, schema
 from app.repositories.asset_cards import cache as card_cache
 from app.repositories.asset_cards import cards as card_cards
-from app.persistence import locks
-
-from app.persistence import schema
-
-from app import main
-from app.persistence import connection as _pconn
 from app.services import asset_card_builder
 
 
@@ -1598,7 +1593,7 @@ class AssetCardDatabaseTests(unittest.TestCase):
 
     def test_passport_link_reconciliation_ranks_one_os_aware_match(self):
         connection = MagicMock()
-        connection.execute.return_value = SimpleNamespace(rowcount=2)
+        connection.execute.return_value.fetchone.return_value = {"matched": 2}
         with patch.object(locks, "_lock_vulnerability_passport_writes") as lock:
             created = db.reconcile_asset_card_vulnerability_passport_links(
                 connection,
@@ -1611,6 +1606,8 @@ class AssetCardDatabaseTests(unittest.TestCase):
         lock.assert_called_once_with(connection)
         connection.execute.assert_called_once()
         ranking_sql = connection.execute.call_args.args[0]
+        self.assertIn("SELECT count(*) AS matched FROM winners", ranking_sql)
+        self.assertIn("INSERT INTO asset_passport_refresh", ranking_sql)
         self.assertIn("DELETE FROM asset_card_vulnerability_passports", ranking_sql)
         self.assertIn("NOT EXISTS (SELECT FROM winners WHERE finding_id = finding.id)", ranking_sql)
         self.assertIn("ON CONFLICT(asset_vulnerability_id) DO UPDATE", ranking_sql)
