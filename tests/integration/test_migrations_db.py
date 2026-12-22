@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
+import pytest
 
 from app import db, main
 
@@ -36,7 +37,7 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20261229_0069"
+EXPECTED_HEAD = "20261230_0070"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
@@ -220,6 +221,27 @@ def test_alembic_graph_has_single_expected_head(migrated_db):
 # --------------------------------------------------------------------------- #
 # full base <-> head round-trip on a scratch database
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("parent", ["20261214_0058", "20261229_0069"])
+def test_upgrade_from_either_runtime_or_dashboard_head(migrated_db, parent):
+    from tests.conftest import scratch_database
+
+    with scratch_database() as name:
+        url = _scratch_url(name)
+        _run_alembic(url, "upgrade", parent)
+        assert _current_revisions(url) == [parent]
+        if parent == "20261214_0058":
+            with _conn(url) as conn:
+                conn.execute("INSERT INTO mpvm_capacity(endpoint, capacity) VALUES ('probe', 3)")
+
+        _run_alembic(url, "upgrade", "head")
+        assert _current_revisions(url) == [EXPECTED_HEAD]
+        assert {"mpvm_capacity", "mpvm_permits", "runtime_jobs", "asset_passport_refresh"} <= _tables(url)
+        assert _has_column(url, "asset_card_vulnerability_passports", "link_revision")
+        if parent == "20261214_0058":
+            with _conn(url) as conn:
+                assert conn.execute("SELECT capacity FROM mpvm_capacity WHERE endpoint='probe'").fetchone() == (3,)
+
+
 def test_migration_roundtrip_base_to_head_and_back(migrated_db):
     from tests.conftest import scratch_database
 
