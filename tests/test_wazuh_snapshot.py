@@ -17,7 +17,7 @@ def test_snapshot_keeps_only_local_supported_rules_and_prioritizes_installed_pac
                 "cveMetadata": {"cveId": cve},
                 "containers": {"cna": {
                     "providerMetadata": {"shortName": "debian"},
-                    "metrics": [{"cvssV3_1": {"baseScore": severity}}],
+                    "metrics": [{"cvssV3_1": {"baseScore": severity, "vectorString": "CVSS:3.1/AV:N"}}],
                     "affected": [{
                         "vendor": "debian", "product": package, "platforms": ["bookworm"],
                         "versions": [{"status": "affected", "version": "0", "lessThan": "2", "versionType": "deb"}],
@@ -43,6 +43,7 @@ def test_snapshot_keeps_only_local_supported_rules_and_prioritizes_installed_pac
     assert seen == 2
     _, detail, rules = decode_entry(results[0])
     assert detail["rules_count"] == 1
+    assert detail["cvss"] == [{"version": "3.1", "baseScore": 5.0, "vectorString": "CVSS:3.1/AV:N"}]
     assert rules[0][:3] == ("debian", "bookworm", "installed")
     assert errors == []
 

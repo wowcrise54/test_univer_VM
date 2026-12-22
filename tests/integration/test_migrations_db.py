@@ -5,7 +5,7 @@ against a **throwaway** scratch database (so a downgrade never touches the
 shared ``mpvm_test`` schema) and asserts, against the *observed* behaviour of
 the real migrations:
 
-* the migration graph has a single, expected head (``20261106_0037``);
+* the migration graph has a single, expected head (``EXPECTED_HEAD``);
 * a full ``base -> head`` upgrade materialises the migration-created tables,
   the 0011/0018/0022 columns and the 0023 index, and seeds the SLA policy;
 * ``downgrade base`` empties ``alembic_version`` and drops the 0011/0006/0008
@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
+import pytest
 
 from app import db, main
 
@@ -36,12 +37,29 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20261213_0055"
+EXPECTED_HEAD = "20261230_0070"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
 # downgrade to base must drop (verified: all absent at base, restored on re-upgrade).
 DROPPED_AT_BASE = {
+    "vulnerability_docker_fields",
+    "primary_native_keys", "primary_shared", "primary_cards", "primary_selectors", "primary_refs", "primary_totals",
+    "vulnerability_dashboard_edits",
+    "vulnerability_dashboard_population_hosts",
+    "vulnerability_dashboard_changes",
+    "vulnerability_dashboard_compact",
+    "vulnerability_dashboard_hosts",
+    "vulnerability_dashboard_selectors",
+    "vulnerability_dashboard_inventory",
+    "vulnerability_dashboard_primary",
+    "vulnerability_dashboard_rows",
+    "vulnerability_dashboard_details",
+    "vulnerability_dashboard_parts",
+    "vulnerability_dashboard_refs",
+    "vulnerability_dashboard_summary",
+    "vulnerability_dashboard_dirty",
+    "vulnerability_dashboard_cti",
     "vm_workflow_runs",       # 0011
     "vm_workflow_steps",      # 0011
     "remediation_cases",      # 0006
@@ -203,6 +221,27 @@ def test_alembic_graph_has_single_expected_head(migrated_db):
 # --------------------------------------------------------------------------- #
 # full base <-> head round-trip on a scratch database
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("parent", ["20261214_0058", "20261229_0069"])
+def test_upgrade_from_either_runtime_or_dashboard_head(migrated_db, parent):
+    from tests.conftest import scratch_database
+
+    with scratch_database() as name:
+        url = _scratch_url(name)
+        _run_alembic(url, "upgrade", parent)
+        assert _current_revisions(url) == [parent]
+        if parent == "20261214_0058":
+            with _conn(url) as conn:
+                conn.execute("INSERT INTO mpvm_capacity(endpoint, capacity) VALUES ('probe', 3)")
+
+        _run_alembic(url, "upgrade", "head")
+        assert _current_revisions(url) == [EXPECTED_HEAD]
+        assert {"mpvm_capacity", "mpvm_permits", "runtime_jobs", "asset_passport_refresh"} <= _tables(url)
+        assert _has_column(url, "asset_card_vulnerability_passports", "link_revision")
+        if parent == "20261214_0058":
+            with _conn(url) as conn:
+                assert conn.execute("SELECT capacity FROM mpvm_capacity WHERE endpoint='probe'").fetchone() == (3,)
+
+
 def test_migration_roundtrip_base_to_head_and_back(migrated_db):
     from tests.conftest import scratch_database
 
@@ -223,6 +262,12 @@ def test_migration_roundtrip_base_to_head_and_back(migrated_db):
             assert _has_index(url, index_name), f"0035 {index_name} missing after upgrade"
         assert _has_index(url, INDEX_0036), "0036 selector index missing after upgrade"
         assert _has_index(url, INDEX_0053)
+        assert _has_column(url, "vulnerability_dashboard_dirty", "passport_id")
+        for name in ("dashboard_population_asset_idx", "dashboard_population_top_idx",
+                     "vulnerability_dashboard_hosts_pkey", "vulnerability_dashboard_selectors_pkey"):
+            assert _has_index(url, name)
+        for name in ("dashboard_delta_hosts", "dashboard_delta_selectors"):
+            assert not _has_index(url, name)
         assert _has_index(url, "idx_search_field_catalog_order")
         assert _has_index(url, "idx_remediation_case_history")
         assert _has_index(url, "circl_osv_cves_idx")

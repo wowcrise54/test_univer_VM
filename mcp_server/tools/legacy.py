@@ -4,11 +4,19 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
+from ..client import gather_reads
 from ..shaping import render
 from .common import Limit, Offset, Severity
 
 
 def register(read_only_tool: Any, client: Any, cap: int) -> None:
+    async def read_data(path: str, **params: Any) -> dict[str, Any]:
+        data = await client.get(path, **params)
+        # Several list endpoints omit the requested page bounds.
+        if "offset" in params and "rows" in data:
+            return {"offset": params["offset"], "limit": params["limit"], **data}
+        return data
+
     @read_only_tool
     async def list_remediation_cases(
         q: Annotated[str | None, Field(max_length=500, description="Text filter.")] = None,
@@ -24,7 +32,7 @@ def register(read_only_tool: Any, client: Any, cap: int) -> None:
     ) -> str:
         """List remediation cases (tracking of fixes: status, assignee, SLA). Read-only."""
         return render(
-            await client.get(
+            await read_data(
                 "/api/remediation/cases",
                 q=q,
                 status=status,
@@ -37,15 +45,26 @@ def register(read_only_tool: Any, client: Any, cap: int) -> None:
             cap,
         )
 
+    async def paired_read(
+        summary_path: str, key: str, path: str, *, include_summary: bool = True, summary_only: bool = False, **params: Any,
+    ) -> str:
+        if summary_only:
+            return render({"summary": await client.get(summary_path)}, cap)
+        if not include_summary:
+            return render({key: await read_data(path, **params)}, cap)
+        summary, data = await gather_reads(client.get(summary_path), read_data(path, **params))
+        return render({"summary": summary, key: data}, cap)
+
     @read_only_tool
-    async def remediation_summary() -> str:
-        """Counts of remediation cases by status, overdue cases and SLA policy."""
-        return render(
-            {
-                "summary": await client.get("/api/remediation/summary"),
-                "resolution_stats": await client.get("/api/remediation/resolution-stats"),
-            },
-            cap,
+    async def remediation_summary(
+        include_resolution_stats: bool = True,
+        days: Annotated[int, Field(ge=1, le=3650, description="Resolution statistics window in days.")] = 30,
+        recent_limit: Annotated[int, Field(ge=1, le=100, description="Recent confirmed resolutions.")] = 10,
+    ) -> str:
+        """Case counts, overdue cases and SLA policy. Skip resolution stats for a cheaper summary."""
+        return await paired_read(
+            "/api/remediation/summary", "resolution_stats", "/api/remediation/resolution-stats",
+            summary_only=not include_resolution_stats, days=days, recent_limit=recent_limit,
         )
 
     @read_only_tool
@@ -57,14 +76,12 @@ def register(read_only_tool: Any, client: Any, cap: int) -> None:
         q: Annotated[str | None, Field(max_length=500, description="Host text filter.")] = None,
         limit: Limit = 25,
         offset: Offset = 0,
+        include_summary: bool = True,
     ) -> str:
-        """Coverage of the local data: how many hosts are missing, stale, truncated or failed to scan."""
-        return render(
-            {
-                "summary": await client.get("/api/coverage/summary"),
-                "assets": await client.get("/api/coverage/assets", issue=issue, q=q, limit=limit, offset=offset),
-            },
-            cap,
+        """Global coverage and filtered hosts. Skip the global summary on subsequent pages."""
+        return await paired_read(
+            "/api/coverage/summary", "assets", "/api/coverage/assets",
+            include_summary=include_summary, issue=issue, q=q, limit=limit, offset=offset,
         )
 
     @read_only_tool
@@ -79,16 +96,15 @@ def register(read_only_tool: Any, client: Any, cap: int) -> None:
         q: Annotated[str | None, Field(max_length=500, description="Text filter.")] = None,
         limit: Limit = 25,
         offset: Offset = 0,
+        include_summary: bool = True,
+        sort_by: Literal["created_at", "updated_at", "status", "kind", "subject", "progress"] | None = None,
+        sort_dir: Literal["asc", "desc"] | None = None,
     ) -> str:
-        """Background operations (scans, refreshes) and their progress, plus a summary."""
-        return render(
-            {
-                "summary": await client.get("/api/operations/summary"),
-                "operations": await client.get(
-                    "/api/operations", status=status, kind=kind, q=q, limit=limit, offset=offset
-                ),
-            },
-            cap,
+        """Background operations and progress. Skip the global summary on subsequent pages."""
+        return await paired_read(
+            "/api/operations/summary", "operations", "/api/operations", include_summary=include_summary,
+            status=status, kind=kind, q=q, limit=limit, offset=offset,
+            sort_by=sort_by or ("created_at" if sort_dir else None), sort_dir=sort_dir,
         )
 
     @read_only_tool
@@ -104,7 +120,7 @@ def register(read_only_tool: Any, client: Any, cap: int) -> None:
     ) -> str:
         """Hosts ranked by remediation risk."""
         return render(
-            await client.get(
+            await read_data(
                 "/api/risk/queue",
                 level=level,
                 owner=owner,

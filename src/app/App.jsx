@@ -22,8 +22,12 @@ import { TeamTasksPage } from "../features/team-tasks/TeamTasksPage.jsx";
 import { TaskPresetsPage } from "../features/task-presets/TaskPresetsPage.jsx";
 import { defaultRoutePath, landingPathForUser } from "./navigation.js";
 
-export function App() {
-  return <AuthGate>{(auth) => <AuthenticatedApp auth={auth} />}</AuthGate>;
+export function App({ initialSession }) {
+  return (
+    <AuthGate initialSession={initialSession}>
+      {(auth) => <AuthenticatedApp auth={auth} />}
+    </AuthGate>
+  );
 }
 
 function AuthenticatedApp({ auth }) {

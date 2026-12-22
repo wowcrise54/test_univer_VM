@@ -225,6 +225,10 @@ class RiskRepository:
         score = _risk_sql()
         # OFFSET 0 prevents PostgreSQL from inlining the score into every FILTER.
         with connection.connect() as conn:
+            # Only the integer score crosses the Gather boundary. Prefer a parallel
+            # scan for large queues without changing worker limits or pool defaults.
+            conn.execute("SET LOCAL parallel_tuple_cost = 0.01")
+            conn.execute("SET LOCAL jit = off")
             row = conn.execute(
                 f"""SELECT COUNT(*) FILTER (WHERE risk_score >= 80) AS urgent,
                   COUNT(*) FILTER (WHERE risk_score >= 60 AND risk_score < 80) AS high,

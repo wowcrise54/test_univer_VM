@@ -8,7 +8,7 @@ from typing import Any
 import psycopg
 
 from ...persistence.codecs import clean_value, first_non_empty
-from ...persistence.sql import copy_rows
+from .cache import _merge_structure
 
 SOFTWARE_ENTITY_MARKERS = (
     ".software[",
@@ -61,6 +61,7 @@ def asset_path_leaf(path: str) -> str:
 
 def build_asset_card_software_inventory_rows(
     card: dict[str, Any],
+    search_rows: list[tuple[Any, ...]] | None = None,
 ) -> list[
     tuple[
         str,
@@ -106,7 +107,7 @@ def build_asset_card_software_inventory_rows(
         _value_text_normalized,
         _value_number,
         _value_boolean,
-    ) in build_asset_card_search_rows(card):
+    ) in (search_rows if search_rows is not None else build_asset_card_search_rows(card)):
         if not _is_software_entity(entity_path, field_path):
             continue
         alias = SOFTWARE_FIELD_ALIASES.get(_software_field_leaf(field_path, field_name))
@@ -146,15 +147,16 @@ def replace_asset_card_software_inventory(
     asset_id: str,
     card: dict[str, Any],
     updated_at: str,
+    search_rows: list[tuple[Any, ...]] | None = None,
+    *,
+    mark_updated: bool = True,
 ) -> int:
-    conn.execute(
-        "DELETE FROM asset_card_software_inventory WHERE asset_id = %s",
-        (asset_id,),
-    )
-    rows = build_asset_card_software_inventory_rows(card)
+    rows = build_asset_card_software_inventory_rows(card, search_rows)
+    conn.execute("SELECT id FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,))
     with conn.cursor() as cur:
-        copy_rows(
+        _merge_structure(
             cur,
+            asset_id,
             "asset_card_software_inventory",
             (
                 "asset_id",
@@ -171,12 +173,9 @@ def replace_asset_card_software_inventory(
             ),
             [(asset_id, *row[1:], updated_at) for row in rows],
         )
-    conn.execute(
-        """
-        UPDATE asset_cards
-        SET software_inventory_updated_at = %s
-        WHERE asset_id = %s
-        """,
-        (updated_at, asset_id),
-    )
+    if mark_updated:
+        conn.execute(
+            "UPDATE asset_cards SET software_inventory_updated_at = %s WHERE asset_id = %s",
+            (updated_at, asset_id),
+        )
     return len(rows)

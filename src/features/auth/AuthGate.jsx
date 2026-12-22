@@ -20,7 +20,7 @@ function accessSignature(user) {
   ]);
 }
 
-export function AuthGate({ children }) {
+export function AuthGate({ children, initialSession }) {
   const [state, setState] = useState({ loading: true, user: null, error: null, configured: true });
   const userId = state.user?.id;
 
@@ -71,7 +71,7 @@ export function AuthGate({ children }) {
 
   useEffect(() => {
     let active = true;
-    api("/api/auth/me")
+    (initialSession ?? api("/api/auth/me"))
       .then((result) => active && setState({ loading: false, user: result.user, error: null, configured: true }))
       .catch(async (error) => {
         let configured = true;
@@ -83,7 +83,7 @@ export function AuthGate({ children }) {
         if (active) setState({ loading: false, user: null, error: error.status === 401 ? null : error, configured });
       });
     return () => { active = false; };
-  }, []);
+  }, [initialSession]);
 
   const login = async (credentials) => {
     const result = await api("/api/auth/login", { method: "POST", body: JSON.stringify(credentials) });

@@ -6,13 +6,15 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
+from psycopg.errors import DeadlockDetected
+
 from ...diagnostics import log_event
 from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value, first_non_empty, json_loads
 from ...persistence.sql import validated_sort_sql
 from .inventory import replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
-from .search_index import replace_asset_card_search_index
+from .search_index import build_asset_card_search_rows, replace_asset_card_search_index
 from .vulnerabilities import ASSET_CARD_BASE_COLUMNS, load_asset_card_structure, load_asset_card_vulnerabilities
 
 
@@ -26,6 +28,35 @@ def asset_card_exists(asset_id: str) -> bool:
 def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
     schema.init_db()
     write_started = datetime.now(UTC)
+    # Separate merge statements can encounter shared selectors in opposite
+    # orders. Retry only a rolled-back transaction, never the history write.
+    for attempt in range(3):
+        try:
+            saved = _save_card(card, write_started)
+            break
+        except DeadlockDetected:
+            if attempt == 2:
+                raise
+    if saved is None:
+        return None
+    row, asset_id, save_duration_ms = saved
+    result = decode_asset_card_summary(dict(row)) if row else None
+    if result:
+        record_asset_card_history(result, card)
+    log_event(
+        "database",
+        "db.write.completed",
+        asset_id=asset_id,
+        operation="upsert_asset_card",
+        duration_ms=save_duration_ms,
+        node_count=len(card.get("nodes") or []),
+        collection_count=len(card.get("collections") or []),
+        table_row_count=len(card.get("table_rows") or []),
+    )
+    return result
+
+
+def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str, Any] | None, str, float] | None:
     root = card.get("root")
     if not isinstance(root, dict):
         root = {}
@@ -41,7 +72,7 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
     ip_address = clean_value(data.get("ipAddress"))
 
     with connection.connect() as conn:
-        locks._lock_vulnerability_passport_writes(conn)
+        locks._lock_vulnerability_passport_writes(conn, shared=True)
         current = datetime.now(UTC).isoformat(timespec="microseconds")
         asset_id = canonical_asset_card_id(
             conn,
@@ -56,9 +87,9 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
                 asset_id, display_name, asset_type, fqdn, hostname, ip_address,
                 os_name, os_version, vulnerability_level, token_timestamp, asset_token,
                 root_json, metadata_json, nodes_json, collections_json, table_rows_json,
-                vulnerabilities_json, stats_json, raw_card_json, first_seen, last_seen
+                vulnerabilities_json, stats_json, raw_card_json, first_seen, last_seen, software_inventory_updated_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT(asset_id) DO UPDATE SET
                 display_name = EXCLUDED.display_name,
                 asset_type = EXCLUDED.asset_type,
@@ -70,12 +101,20 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
                 vulnerability_level = EXCLUDED.vulnerability_level,
                 token_timestamp = EXCLUDED.token_timestamp,
                 asset_token = EXCLUDED.asset_token,
-                root_json = EXCLUDED.root_json,
-                metadata_json = EXCLUDED.metadata_json,
-                nodes_json = EXCLUDED.nodes_json,
-                collections_json = EXCLUDED.collections_json,
-                table_rows_json = EXCLUDED.table_rows_json,
-                vulnerabilities_json = EXCLUDED.vulnerabilities_json,
+                -- Reuse external TOAST pointers for unchanged documents.
+                root_json = CASE WHEN asset_cards.root_json = EXCLUDED.root_json
+                    THEN asset_cards.root_json ELSE EXCLUDED.root_json END,
+                metadata_json = CASE WHEN asset_cards.metadata_json = EXCLUDED.metadata_json
+                    THEN asset_cards.metadata_json ELSE EXCLUDED.metadata_json END,
+                nodes_json = CASE WHEN asset_cards.nodes_json = EXCLUDED.nodes_json
+                    THEN asset_cards.nodes_json ELSE EXCLUDED.nodes_json END,
+                collections_json = CASE WHEN asset_cards.collections_json = EXCLUDED.collections_json
+                    THEN asset_cards.collections_json ELSE EXCLUDED.collections_json END,
+                table_rows_json = CASE WHEN asset_cards.table_rows_json = EXCLUDED.table_rows_json
+                    THEN asset_cards.table_rows_json ELSE EXCLUDED.table_rows_json END,
+                vulnerabilities_json = CASE WHEN asset_cards.vulnerabilities_json = EXCLUDED.vulnerabilities_json
+                    THEN asset_cards.vulnerabilities_json ELSE EXCLUDED.vulnerabilities_json END,
+                software_inventory_updated_at = EXCLUDED.software_inventory_updated_at,
                 stats_json = EXCLUDED.stats_json,
                 raw_card_json = EXCLUDED.raw_card_json,
                 last_seen = EXCLUDED.last_seen
@@ -106,13 +145,15 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
                 "{}",
                 current,
                 current,
+                current,
             ),
         ).fetchone()
         from .cache import replace_asset_card_cache
 
         replace_asset_card_cache(conn, asset_id, card, current)
-        replace_asset_card_search_index(conn, asset_id, card, current)
-        replace_asset_card_software_inventory(conn, asset_id, card, current)
+        fields = build_asset_card_search_rows(card)
+        replace_asset_card_search_index(conn, asset_id, card, current, fields)
+        replace_asset_card_software_inventory(conn, asset_id, card, current, fields, mark_updated=False)
         save_duration_ms = round((datetime.now(UTC) - write_started).total_seconds() * 1000, 2)
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):
@@ -121,20 +162,7 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
                 "UPDATE asset_cards SET stats_json = %s WHERE asset_id = %s",
                 (json.dumps(stats, ensure_ascii=False), asset_id),
             )
-    result = decode_asset_card_summary(dict(row)) if row else None
-    if result:
-        record_asset_card_history(result, card)
-    log_event(
-        "database",
-        "db.write.completed",
-        asset_id=asset_id,
-        operation="upsert_asset_card",
-        duration_ms=save_duration_ms,
-        node_count=len(card.get("nodes") or []),
-        collection_count=len(card.get("collections") or []),
-        table_row_count=len(card.get("table_rows") or []),
-    )
-    return result
+    return row, asset_id, save_duration_ms
 
 
 def asset_card_quality(card: dict[str, Any]) -> dict[str, Any]:
@@ -176,7 +204,7 @@ def get_asset_card_history(asset_id: str, limit: int = 20) -> list[dict[str, Any
 def delete_asset_card(asset_id: str) -> bool:
     schema.init_db()
     with connection.connect() as conn:
-        locks._lock_vulnerability_passport_writes(conn)
+        locks._lock_vulnerability_passport_writes(conn, shared=True)
         row = conn.execute(
             "DELETE FROM asset_cards WHERE asset_id = %s RETURNING asset_id",
             (asset_id,),

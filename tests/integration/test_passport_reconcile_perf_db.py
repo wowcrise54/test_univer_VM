@@ -4,10 +4,9 @@ import json
 
 import pytest
 
+from app import db
 from app.persistence import codecs
 from app.repositories.passports import catalog as passport_catalog
-
-from app import db
 
 pytestmark = pytest.mark.integration
 
@@ -30,6 +29,60 @@ def _finding(conn, asset_id, group_id, instance, vulnerability_id, cve, now):
         """,
         (asset_id, group_id, instance, vulnerability_id, cve, now),
     ).fetchone()["id"]
+
+
+def test_link_freshness_follows_scope_and_operation_order(test_db, monkeypatch):
+    from app.repositories.asset_cards import passport_links
+
+    monkeypatch.setattr(passport_links, "_RECONCILE_FULL_CHUNK_FINDINGS", 1)
+    reconcile = db.reconcile_asset_card_vulnerability_passport_links
+
+    def stamps():
+        return {
+            (row["asset_id"], pid): row["linked_at"]
+            for pid in ("P1", "P2")
+            for row in db.list_asset_card_links_for_vulnerability_passport(pid)
+        }
+
+    def versions(conn):
+        return [r["ctid"] for r in conn.execute(
+            "SELECT ctid::text FROM asset_card_vulnerability_passports ORDER BY asset_vulnerability_id"
+        )]
+
+    with db.connect() as conn:
+        for pid in ("P1", "P2"):
+            _passport(conn, pid, pid, [], "start")
+        for asset in ("a", "b"):
+            conn.execute("INSERT INTO asset_cards(asset_id,first_seen,last_seen) VALUES(%s,'1','1')", (asset,))
+            group = conn.execute("""
+                INSERT INTO asset_card_vulnerability_groups
+                    (asset_id,source_type,collection_type,collection_id,group_order,updated_at)
+                VALUES(%s,'os','os','g',0,'1') RETURNING id
+            """, (asset,)).fetchone()
+            for pid in ("P1", "P2"):
+                _finding(conn, asset, group["id"], asset + pid, pid, None, "1")
+        assert reconcile(conn, None, "z") == 4
+        initial = versions(conn)
+        assert reconcile(conn, None, "a", asset_id="a") == 2
+        assert versions(conn) == initial
+    expected = {("a", "P1"): "a", ("a", "P2"): "a", ("b", "P1"): "z", ("b", "P2"): "z"}
+    assert stamps() == expected
+    with db.connect() as conn:
+        assert reconcile(conn, ["P1"], "x") == 2
+        targeted = versions(conn)
+        assert sum(a != b for a, b in zip(initial, targeted, strict=True)) == 2
+        assert reconcile(conn, ["P1"], "x") == 2
+        assert versions(conn) == targeted
+    expected.update({("a", "P1"): "x", ("b", "P1"): "x"})
+    assert stamps() == expected
+    with pytest.raises(RuntimeError), db.connect() as conn:
+        assert reconcile(conn, None, "rollback") == 4
+        raise RuntimeError
+    assert stamps() == expected
+    with db.connect() as conn:
+        assert reconcile(conn, None, "a") == 4
+        assert versions(conn) == targeted
+    assert stamps() == dict.fromkeys(expected, "a")
 
 
 def test_reconcile_links_by_id_and_by_cve_and_ignores_unrelated_passports(test_db):

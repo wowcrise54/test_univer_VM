@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -47,8 +48,41 @@ class VulnerabilityAnalyticsService:
     def cvss(self, cve: str) -> dict[str, Any]:
         return self._repository.cvss(cve.strip().upper())
 
+    def cvss_batch(self, cves: list[str]) -> dict[str, Any]:
+        normalized = [cve.strip().upper() for cve in cves]
+        scores = self._repository.cvss_batch(list(dict.fromkeys(normalized)))
+        return {"rows": [scores[cve] for cve in normalized], "total": len(normalized)}
+
+    def cvss_hosts(self, **filters: Any) -> dict[str, Any]:
+        return self._repository.cvss_hosts(**filters)
+
+    def cvss_metrics(
+        self, *, version: str | None, vector: str | None, cve: str | None, limit: int, offset: int,
+    ) -> dict[str, Any]:
+        tokens = vector.strip().upper().split("/") if vector is not None else []
+        if tokens and tokens[0].startswith("CVSS:"):
+            prefix = tokens.pop(0)[5:]
+            if prefix not in {"2.0", "3.0", "3.1", "4.0"} or (version and version != prefix):
+                raise ValueError("Invalid or conflicting CVSS version")
+            version = prefix
+        if any(not re.fullmatch(r"[A-Z]+:[A-Z0-9]+", token) for token in tokens):
+            raise ValueError("Expected CVSS metrics such as AV:N/AC:L")
+        if not (version or tokens or cve):
+            raise ValueError("Provide version, vector or cve")
+        return self._repository.cvss_metrics(
+            version=version, tokens=tokens, cve=cve.upper() if cve else None, limit=limit, offset=offset,
+        )
+
     def summary(self, **filters: Any) -> dict[str, Any]:
+        initial = filters.pop("initial", False)
         key = tuple(sorted((name, value) for name, value in filters.items() if value is not None))
+        if initial and not any(filters.values()):
+            primary = self._repository.dashboard_primary()
+            # An earlier request may have cached the exact snapshot now marked
+            # stale by PostgreSQL. Do not return it again as the fresh follow-up.
+            self._snapshots.invalidate(key)
+            if primary:
+                return primary
         return self._snapshots.get(key, lambda: self._repository.summary(**filters))
 
     def trending(self, *, limit: int = 20, context: str = "all") -> dict[str, Any]:

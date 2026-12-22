@@ -41,5 +41,6 @@ def database_startup_steps(runtime: Any) -> list[tuple[str, Callable[[], Any]]]:
         )),
         ("scheduler", lambda: runtime.get_automation_service().start_scheduler()),
         ("wazuh_asset_scheduler", lambda: runtime.WAZUH_ASSET_SCHEDULER.start()),
+        ("vulnerability_dashboard", lambda: runtime.VULNERABILITY_DASHBOARD_SCHEDULER.start()),
         ("passport_sync_scheduler", lambda: runtime.PASSPORT_SYNC_SCHEDULER.start()),
     ]

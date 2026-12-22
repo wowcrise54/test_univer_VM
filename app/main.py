@@ -277,6 +277,7 @@ from .services.vulnerability_passport_jobs import (
     unregister_vulnerability_passport_detail_job,
 )
 from .services.passport_scheduler import PassportSyncScheduler
+from .services.vulnerability_dashboard import VulnerabilityDashboardScheduler
 from .services.wazuh_asset_scheduler import WazuhAssetScheduler
 from .services.scanner_task_launch import (
     _start_scanner_task_request,
@@ -568,6 +569,7 @@ PASSPORT_SYNC_SCHEDULER = PassportSyncScheduler(
     execute=run_periodic_vulnerability_passport_refresh_job,
 )
 WAZUH_ASSET_SCHEDULER = WazuhAssetScheduler(CONTAINER.operation_runner)
+VULNERABILITY_DASHBOARD_SCHEDULER = VulnerabilityDashboardScheduler(CONTAINER.operation_runner)
 
 
 def shutdown() -> None:
@@ -576,6 +578,7 @@ def shutdown() -> None:
         AUTOMATION_SERVICE.stop_scheduler()
     PASSPORT_SYNC_SCHEDULER.stop()
     WAZUH_ASSET_SCHEDULER.stop()
+    VULNERABILITY_DASHBOARD_SCHEDULER.stop()
     CONTAINER.shutdown()
     db.close_connection_pool()
     log_event("app", "app.shutdown.completed", active_operations=CONTAINER.operation_runner.active_count())

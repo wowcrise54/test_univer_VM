@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
+from psycopg.pq import TransactionStatus
 from psycopg_pool import ConnectionPool
 
 from app.diagnostics import DiagnosticConnection
@@ -18,15 +20,20 @@ class PooledConnection(DiagnosticConnection):
     """
 
     _mpvm_checkout_pool: ConnectionPool | None = None
+    _mpvm_last_success: float = 0.0
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback_value: Any) -> None:
         pool = self._mpvm_checkout_pool
         if pool is None:
             return super().__exit__(exc_type, exc_value, traceback_value)
         self._mpvm_checkout_pool = None
+        self._mpvm_last_success = 0.0
         try:
             if exc_type is None:
+                active = self.info.transaction_status == TransactionStatus.INTRANS
                 self.commit()
+                if active:
+                    self._mpvm_last_success = time.monotonic()
             else:
                 self.rollback()
         finally:

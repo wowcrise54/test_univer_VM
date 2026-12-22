@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import Field
 
 from .. import auth as app_auth
 from ..services.vulnerabilities import VulnerabilityAnalyticsService
@@ -25,6 +26,7 @@ HasFixFilter = Literal["yes", "no", "any"]
 SortDirection = Literal["asc", "desc"]
 TrendBucket = Literal["day", "week"]
 TrendingContext = Literal["all", "docker", "host"]
+CveId = Annotated[str, Field(max_length=64, pattern=r"^[Cc][Vv][Ee]-[0-9]{4}-[0-9]{4,}$")]
 
 
 def _service(request: Request) -> VulnerabilityAnalyticsService:
@@ -39,9 +41,53 @@ def vulnerability_cvss(
     return _service(request).cvss(cve)
 
 
+@router.get("/cvss/batch")
+def cvss_batch(
+    request: Request,
+    cves: Annotated[list[CveId], Query(min_length=1, max_length=100)],
+) -> dict:
+    return _service(request).cvss_batch(cves)
+
+
+@router.get("/cvss/metrics")
+def cvss_metrics(
+    request: Request,
+    version: Literal["2.0", "3.0", "3.1", "4.0"] | None = None,
+    vector: Annotated[str | None, Query(min_length=1, max_length=500)] = None,
+    cve: CveId | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    try:
+        return _service(request).cvss_metrics(version=version, vector=vector, cve=cve, limit=limit, offset=offset)
+    except ValueError as exc:
+        raise HTTPException(422, detail={"code": "INVALID_CVSS_FILTER", "message": str(exc)}) from exc
+
+
+@router.get("/cvss/hosts")
+def cvss_hosts(
+    request: Request,
+    cvss_min: Annotated[float, Query(ge=0, le=10)] = 0,
+    cvss_max: Annotated[float, Query(ge=0, le=10)] = 10,
+    host_q: Annotated[str | None, Query(max_length=500)] = None,
+    os: Annotated[str | None, Query(max_length=500)] = None,
+    asset_type: Annotated[str | None, Query(max_length=200)] = None,
+    source: SourceFilter | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    if cvss_min > cvss_max:
+        raise HTTPException(422, detail={"code": "INVALID_CVSS_RANGE", "message": "cvss_min exceeds cvss_max"})
+    return _service(request).cvss_hosts(
+        cvss_min=cvss_min, cvss_max=cvss_max, host_q=host_q, os=os, asset_type=asset_type,
+        source=source, limit=limit, offset=offset,
+    )
+
+
 @router.get("/summary")
 def vulnerability_summary(
     request: Request,
+    initial: bool = False,
     q: Annotated[str | None, Query(max_length=500)] = None,
     host_q: Annotated[str | None, Query(max_length=500)] = None,
     os: Annotated[str | None, Query(max_length=500)] = None,
@@ -63,6 +109,7 @@ def vulnerability_summary(
             source=source,
             has_fix=has_fix,
             fix_q=fix_q,
+            **({"initial": True} if initial else {}),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "INVALID_FILTER", "message": str(exc)}) from exc

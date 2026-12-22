@@ -33,7 +33,7 @@ def _mark_page(value: dict[str, Any], key: str) -> None:
     value["has_more"] = next_offset < total
 
 
-def fit_response(data: Any, max_chars: int, *, paged: bool = True) -> dict[str, Any]:
+def _fit(data: Any, max_chars: int, *, paged: bool) -> tuple[dict[str, Any], str]:
     """Fit the JSON response without silently skipping rows or splitting a schema.
 
     For a paginated response only the page rows may be shortened. Metadata and
@@ -50,8 +50,9 @@ def fit_response(data: Any, max_chars: int, *, paged: bool = True) -> dict[str, 
         if paged and isinstance(result.get(name), dict) and (nested_page := _page_key(result[name])):
             result[name] = dict(result[name])
             _mark_page(result[name], nested_page)
-    if _size(result) <= max_chars:
-        return result
+    encoded = _dumps(result)
+    if len(encoded) <= max_chars:
+        return result, encoded
 
     result = dict(result)
     result["truncated"] = True
@@ -69,10 +70,13 @@ def fit_response(data: Any, max_chars: int, *, paged: bool = True) -> dict[str, 
     )
     if nested_key:
         result[nested_key] = dict(result[nested_key])
+    if isinstance(result.get("resolution_stats"), dict):
+        result["resolution_stats"] = dict(result["resolution_stats"])
 
     for _ in range(40):
-        if _size(result) <= max_chars:
-            return result
+        encoded = _dumps(result)
+        if len(encoded) <= max_chars:
+            return result, encoded
         if key:
             target, list_key = result, key
         elif nested_key:
@@ -81,7 +85,7 @@ def fit_response(data: Any, max_chars: int, *, paged: bool = True) -> dict[str, 
             assert nested_list_key is not None
             list_key = nested_list_key
         else:
-            target = result
+            target = result["resolution_stats"] if isinstance(result.get("resolution_stats"), dict) else result
             candidates = [
                 (name, value) for name, value in target.items()
                 if isinstance(value, list) and len(value) > 1
@@ -94,15 +98,28 @@ def fit_response(data: Any, max_chars: int, *, paged: bool = True) -> dict[str, 
         if len(rows) <= 1:
             break
         target[list_key] = rows[: max(1, len(rows) // 2)]
+        if list_key == "rows" and "has_more" in target:
+            target["has_more"] = True
         if key or nested_key:
             _mark_page(target, list_key)
             target["truncated"] = True
 
-    if _size(result) <= max_chars:
-        return result
+    encoded = _dumps(result)
+    if len(encoded) <= max_chars:
+        return result, encoded
+    if not key and not nested_key:
+        notice = {
+            "truncated": True,
+            "truncated_note": "Result exceeds the size limit even without extra rows. Narrow the query or use brief detail.",
+        }
+        return notice, _dumps(notice)
     raise ApiError(413, "RESPONSE_TOO_LARGE", "Response exceeds the size limit; narrow the query or request a smaller page.")
+
+
+def fit_response(data: Any, max_chars: int, *, paged: bool = True) -> dict[str, Any]:
+    return _fit(data, max_chars, paged=paged)[0]
 
 
 def render(data: Any, max_chars: int, *, paged: bool = True) -> str:
     """The tool result: a bounded, compact JSON response."""
-    return _dumps(fit_response(data, max_chars, paged=paged))
+    return _fit(data, max_chars, paged=paged)[1]

@@ -19,6 +19,10 @@ logger = logging.getLogger("mpvm_mcp")
 INSTRUCTIONS = (
     "Read-only access to vulnerability data of MP VM Client. "
     "For a CVSS score by CVE, call get_vulnerability_cvss directly. "
+    "For up to 100 CVEs use get_vulnerability_cvss_batch. For CVSS version or vector use search_cvss_metrics. "
+    "For hosts with any score in a range use find_hosts_by_cvss. "
+    "With a selector from search_vulnerabilities, use list_vulnerability_hosts for one sorted page. "
+    "For historical changes use vulnerability_trends. "
     "To answer 'which hosts have vulnerability X' call find_hosts_by_vulnerability with the CVE, vulnerability id "
     "or name; the answer lists hosts and says whether MP VM describes a fix. "
     "Data is read from locally saved asset cards, so check last_seen / stale before trusting "
@@ -65,7 +69,7 @@ def build_server(
         return server.tool(annotations=READ_ONLY)(_audited(fn, authenticator) if authenticator else fn)
 
     vulnerability.register(read_only_tool, client, settings, cap)
-    assets.register(read_only_tool, client, cap)
+    assets.register(read_only_tool, client, settings, cap)
     legacy.register(read_only_tool, client, cap)
     analytics.register(read_only_tool, client, cap)
     reports.register(read_only_tool, client, cap)
