@@ -37,7 +37,7 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20261231_0071"
+EXPECTED_HEAD = "20270103_0074"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
@@ -316,6 +316,8 @@ def test_migration_roundtrip_base_to_head_and_back(migrated_db):
         assert _has_index(url, "idx_search_field_catalog_order")
         assert _has_index(url, "idx_remediation_case_history")
         assert _has_index(url, "circl_osv_cves_idx")
+        assert _has_index(url, "circl_osv_packages_idx")
+        assert _has_index(url, "circl_postgresql_advisories_idx")
         assert _has_index(url, INDEX_0037), "0037 rollup index missing after upgrade"
         assert _has_index(url, INDEX_0037_HOSTS), "0037 host rollup index missing after upgrade"
         for table, column in ALTERED_COLUMNS:
@@ -346,6 +348,8 @@ def test_migration_roundtrip_base_to_head_and_back(migrated_db):
         assert not _has_index(url, "idx_search_field_catalog_order")
         assert not _has_index(url, "idx_remediation_case_history")
         assert not _has_index(url, "circl_osv_cves_idx")
+        assert not _has_index(url, "circl_osv_packages_idx")
+        assert not _has_index(url, "circl_postgresql_advisories_idx")
         assert not _has_index(url, INDEX_0037), "0037 rollup index should be dropped at base"
         assert not _has_index(url, INDEX_0037_HOSTS), "0037 host rollup index should be dropped at base"
 

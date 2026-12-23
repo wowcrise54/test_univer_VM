@@ -7,6 +7,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from ..persistence import codecs, locks
+from . import circl_osv
 
 
 def missing_catalog_page(conn: psycopg.Connection[dict[str, Any]], after: str) -> list[dict[str, Any]]:
@@ -29,17 +30,52 @@ def missing_catalog_page(conn: psycopg.Connection[dict[str, Any]], after: str) -
     ).fetchall()
 
 
+def pending_canonical(conn: psycopg.Connection[dict[str, Any]]) -> list[tuple[str, datetime, dict[str, Any]]]:
+    rows = conn.execute("""
+        SELECT cve, source_updated_at, detail FROM circl_canonical_retry
+        JOIN circl_vulnerabilities USING (cve)
+        WHERE attempted_at < now() - interval '5 minutes'
+        ORDER BY attempted_at, cve LIMIT 10
+    """).fetchall()
+    return [(row["cve"], row["source_updated_at"], row["detail"]) for row in rows]
+
+
 def save_batch(
     conn: psycopg.Connection[dict[str, Any]],
     records: list[tuple[str, datetime, dict[str, Any]]],
     *,
     snapshot_rows: int | None = None,
     restore: bool = False,
+    retry: set[str],
     rules: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]],
 ) -> None:
     if not records and snapshot_rows is None:
         return
     with conn.transaction(), conn.cursor() as cursor:
+        # A newly published/rejected CVE can enable/disable an OSV-only match
+        # even when there are no native CVE List rules to replace.
+        affected_sources = cursor.execute("""
+            SELECT DISTINCT r.source
+            FROM unnest(%s::text[], %s::timestamptz[], %s::boolean[]) i(cve, updated, published)
+            JOIN circl_osv_rules r ON r.cve = i.cve
+            LEFT JOIN circl_vulnerabilities c ON c.cve = i.cve
+            WHERE (c.cve IS NULL OR c.source_updated_at <= i.updated)
+              AND COALESCE(c.detail->>'state' = 'PUBLISHED', false) <> i.published
+        """, ([r[0] for r in records], [r[1] for r in records], [r[2]["state"] == "PUBLISHED" for r in records])).fetchall()
+        sources = [row["source"] for row in affected_sources]
+        previous_pg = {row["cve"]: row for row in cursor.execute("""
+            SELECT cve, source_updated_at, detail FROM circl_vulnerabilities
+            WHERE cve = ANY(%s) AND detail @> '{"affected":[{"product":"PostgreSQL"}]}'::jsonb
+        """, ([r[0] for r in records],)).fetchall()}
+        for cve, updated, detail in records:
+            old = previous_pg.get(cve)
+            if old and (old["source_updated_at"] > updated or old["detail"] == detail):
+                continue
+            if old or any(isinstance(item, dict) and item.get("product") == "PostgreSQL"
+                          for item in detail.get("affected") or []):
+                sources.append("pgdg")
+                break
+        circl_osv.invalidate(conn, sources)
         cursor.executemany(
             """
             INSERT INTO circl_vulnerabilities (cve, source_updated_at, detail)
@@ -62,6 +98,13 @@ def save_batch(
             ([record[0] for record in records], [record[1] for record in records]),
         ).fetchall()
         rules = {row["cve"]: rules[row["cve"]] for row in eligible}
+        pending = retry.intersection(rules)
+        if pending:
+            cursor.execute("""
+                INSERT INTO circl_canonical_retry (cve) SELECT unnest(%s::text[])
+                ON CONFLICT (cve) DO UPDATE SET attempted_at = clock_timestamp()
+            """, (sorted(pending),))
+        cursor.execute("DELETE FROM circl_canonical_retry WHERE cve = ANY(%s)", (sorted(rules.keys() - pending),))
         changed = cursor.execute(
             """
             SELECT cve, vendor, release, package_name, rules
@@ -72,6 +115,11 @@ def save_batch(
         previous: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = {}
         for row in changed:
             previous.setdefault(row["cve"], {})[row["vendor"], row["release"], row["package_name"]] = row["rules"]
+        # A failed release lookup is not evidence that an existing rule was withdrawn.
+        for cve in pending:
+            for key, entries in previous.get(cve, {}).items():
+                if key[0] == "canonical":
+                    rules[cve].setdefault(key, entries)
         replacements = {cve: value for cve, value in rules.items() if previous.get(cve, {}) != value}
         if replacements:
             locks._lock_vulnerability_passport_writes(conn)
@@ -92,7 +140,8 @@ def save_batch(
                 DELETE FROM wazuh_asset_assessments AS assessment
                 USING asset_cards AS card
                 WHERE card.asset_id = assessment.asset_id
-                  AND lower(trim(card.os_name)) IN ('ubuntu', 'debian', 'almalinux', 'centos')
+                  AND lower(trim(card.os_name)) IN ('ubuntu','debian','almalinux','almalinux os','centos',
+                                                    'rocky','rocky linux','rockylinux')
                   AND EXISTS (
                       SELECT 1
                       FROM asset_card_collections AS collection

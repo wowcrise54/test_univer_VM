@@ -41,6 +41,29 @@ describe("reliability UI", () => {
     expect(screen.queryByText(/не найдено/i)).toBeNull();
   });
 
+  it("shows CIRCL coverage, exclusions and independent catalog dates", async () => {
+    api.mockResolvedValue({
+      platform: ["canonical", "noble"],
+      inventory_complete: true,
+      packages: 8,
+      evaluated_packages: 1,
+      matches: [],
+      skip_reasons: { no_rule: 5, version_not_listed: 2 },
+      checked_at: "2026-01-01T10:00:00Z",
+      catalogs: [
+        { source: "cvelistv5", updated_at: null },
+        { source: "osv_ubuntu", updated_at: "2026-01-02T10:00:00Z", age_hours: 5 },
+      ],
+    });
+    render(<AssetWazuhMatches assetId="example" source="circl" />);
+    expect(await screen.findByText(/Оценено 12,5 %/)).toBeVisible();
+    expect(screen.getByText(/Нет правила для этого выпуска — 5/)).toBeVisible();
+    expect(screen.getByText(/статус неизвестен — 2/)).toBeVisible();
+    fireEvent.click(screen.getByText("Свежесть справочников CIRCL"));
+    expect(screen.getByText(/CVE List V5 — дата неизвестна/)).toBeVisible();
+    expect(screen.getByText(/Ubuntu OSV .*5 ч назад .*обновлён после сверки/)).toBeVisible();
+  });
+
   it("distinguishes unresolved versions from a missing CIRCL index", async () => {
     api.mockResolvedValue({
       platform: ["canonical", "noble"],
@@ -54,6 +77,18 @@ describe("reliability UI", () => {
     render(<AssetWazuhMatches assetId="asset-1" source="circl" />);
     expect(await screen.findByText(/Правила найдены/)).toBeVisible();
     expect(screen.queryByText(/Индекс правил .* пуст/)).toBeNull();
+  });
+
+  it("explains incomplete Windows coverage without counting OS builds as Linux packages", async () => {
+    api.mockResolvedValue({
+      platform: ["microsoft", "10.0.20348"],
+      inventory_complete: false,
+      evaluated_packages: 0,
+      matches: [],
+    });
+    render(<AssetWazuhMatches assetId="win" source="circl" />);
+    expect(await screen.findByText(/точная сборка и архитектура Windows/)).toBeVisible();
+    expect(screen.queryByText(/Инвентарь пакетов неполный/)).toBeNull();
   });
 
   it("counts package matches with no version constraints separately", async () => {

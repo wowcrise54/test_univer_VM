@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from threading import Event
 from unittest.mock import MagicMock
 
@@ -7,6 +8,8 @@ import pytest
 from app import db
 from app.repositories import circl_osv
 from app.services import circl_osv as sync
+from app.services import circl_sync, wazuh_asset_match
+from app.services.wazuh_asset_scheduler import reconcile_due_assets
 
 pytestmark = pytest.mark.integration
 
@@ -58,6 +61,99 @@ def response(session):
     reply.headers = {"Last-Modified": "Tue, 06 Jan 2026 00:00:00 GMT"}
     reply.iter_lines.return_value = [json.dumps(bulletin())]
     return reply
+
+
+def test_osv_binary_rules_replay_and_withdrawal(test_db):
+    session = MagicMock()
+    reply = response(session)
+    reply.headers = {}
+    notice = bulletin()
+    notice["affected"] = [{
+        "package": {"name": "source-example", "ecosystem": "Ubuntu:24.04:LTS"},
+        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "1:1"}, {"fixed": "1:2"}]}],
+        "ecosystem_specific": {"binaries": [
+            {"binary_name": name, "binary_version": "1:2"} for name in
+            ("example", "linux-tools-common", "linux-libc-dev", "linux-perf", "linux-image-6.8.0-1-generic")
+        ]},
+    }]
+    reply.iter_lines.return_value = [json.dumps(notice)]
+    with db.connect() as conn:
+        circl_sync.save_records(conn, [("CVE-2099-1111", datetime.now(UTC), {"state": "PUBLISHED"})], Event())
+    inventory = dict(os_name="Ubuntu", os_version="24.04", complete=True, last_seen="test",
+                     packages=[("example", v, "amd64") for v in ("1:1", "1:2", "1:1+ppa1", "1:1.pgdg24")])
+
+    def assess(**kwargs):
+        with db.connect() as conn:
+            return wazuh_asset_match._assess_asset(conn, "test", source="circl", inventory={**inventory, **kwargs})
+
+    sync.sync_source(session, "osv_ubuntu", Event())
+    result = assess()
+    assert result["evaluated_packages"] == 2
+    match, = result["matches"]
+    assert match["version"] == "1:1" and match["osv_advisories"] == [notice["id"]]
+    assert assess(complete=False)["evaluated_packages"] == 0
+    assert assess(os_version="22.04")["evaluated_packages"] == 0
+    kernel = assess(packages=[(n, "1:1", "amd64") for n in
+                              ("linux-tools-common", "linux-libc-dev", "linux-perf", "linux-image-6.8.0-1-generic")])
+    assert [m["package"] for m in kernel["matches"]] == ["linux-image-6.8.0-1-generic"]
+    for modified, withdrawn, expected in [
+        ("2026-01-03", False, 2), ("2026-01-04", True, 0), ("2026-01-03", False, 0),
+    ]:
+        with db.connect() as conn:
+            conn.execute("UPDATE circl_osv_state SET synced_at=now()-interval '3 hours'")
+        reply.json.return_value = [dict(notice, modified=modified + "T00:00:00Z", withdrawn=withdrawn or None)]
+        sync.sync_source(session, "osv_ubuntu", Event())
+        assert assess()["evaluated_packages"] == expected
+
+
+def test_osv_background_assessment_refreshes_on_rejection_and_withdrawal(test_db):
+    session = MagicMock()
+    reply = response(session)
+    reply.headers = {}
+    item = {"package": {"name": "example", "ecosystem": "Ubuntu:24.04:LTS"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2"}]}]}
+    notice = dict(bulletin(), affected=[item])
+    reply.iter_lines.return_value = [json.dumps(notice)]
+    asset = "osv-assessment"
+    db.upsert_asset_card({
+        "asset_id": asset,
+        "root": {"objectId": asset, "data": {"osName": "Ubuntu", "osVersion": "24.04"}},
+        "collections": [{
+            "name": "packages", "path": "packages", "parent_object_id": asset,
+            "count": 1, "fetched_count": 1, "truncated": False,
+            "items": [{"type": "OperatingSystem.UNIX.Linux.Debian.UbuntuPackage",
+                       "data": {"name": "example", "version": "1.5"}}],
+        }],
+    })
+
+    def save(state):
+        with db.connect() as conn:
+            circl_sync.save_records(conn, [("CVE-2099-1111", datetime.now(UTC), {"state": state})], Event())
+
+    def saved():
+        return wazuh_asset_match.load_asset_assessment(asset, source="circl")
+
+    save("PUBLISHED")
+    reconcile_due_assets(Event())
+    assert saved()["evaluated_packages"] == 0
+    sync.sync_source(session, "osv_ubuntu", Event())
+    assert saved()["pending"]
+    reconcile_due_assets(Event())
+    assert len(saved()["matches"]) == 1
+    save("REJECTED")
+    assert saved()["pending"]
+    reconcile_due_assets(Event())
+    assert not saved()["matches"]
+    save("PUBLISHED")
+    reconcile_due_assets(Event())
+    assert len(saved()["matches"]) == 1
+    with db.connect() as conn:
+        conn.execute("UPDATE circl_osv_state SET synced_at=now()-interval '3 hours'")
+    reply.json.return_value = [dict(notice, withdrawn="2026-01-04T00:00:00Z", modified="2026-01-04T00:00:00Z")]
+    sync.sync_source(session, "osv_ubuntu", Event())
+    assert saved()["pending"]
+    reconcile_due_assets(Event())
+    assert not saved()["matches"]
 
 
 def test_osv_enriches_existing_passports_without_duplicating_or_replacing(test_db):
