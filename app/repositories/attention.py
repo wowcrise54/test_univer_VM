@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import json
 from typing import Any
+from urllib.parse import quote
+
+from .search_patterns import contains_literal
 
 from ..persistence import connection, schema
 
@@ -163,30 +166,71 @@ class AttentionRepository:
         q = query.strip()
         if len(q) < 2:
             raise ValueError("Search query must contain at least two characters.")
-        pattern = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        requested = {kind} if kind else {"asset", "vulnerability", "task", "case", "operation"}
-        items: list[dict[str, Any]] = []
-        with connection.connect() as conn:
-            if "asset" in requested and "asset_cards.read" in permissions:
-                rows = conn.execute("""SELECT asset_id,display_name,ip_address,fqdn,vulnerability_level FROM asset_cards
-                    WHERE asset_id ILIKE %s OR display_name ILIKE %s OR ip_address ILIKE %s OR fqdn ILIKE %s
-                    ORDER BY display_name,asset_id LIMIT 100""", (pattern,) * 4).fetchall()
-                items += [{"type":"asset","id":str(r["asset_id"]),"title":r.get("display_name") or str(r["asset_id"]),"subtitle":r.get("ip_address") or r.get("fqdn"),"status":r.get("vulnerability_level"),"href":f"/asset-cards/{r['asset_id']}"} for r in map(dict, rows)]
-            if "vulnerability" in requested and "assets.read" in permissions:
-                rows = conn.execute("""SELECT DISTINCT finding.id,finding.cve_name,finding.name,finding.severity,finding.asset_id
-                    FROM asset_card_vulnerabilities finding JOIN asset_cards card ON card.asset_id=finding.asset_id
-                    WHERE finding.cve_name ILIKE %s OR finding.name ILIKE %s ORDER BY finding.cve_name,finding.id LIMIT 100""", (pattern, pattern)).fetchall()
-                items += [{"type":"vulnerability","id":str(r["id"]),"title":r.get("cve_name") or r.get("name") or str(r["id"]),"subtitle":r.get("name"),"status":r.get("severity"),"href":f"/vulnerabilities?asset_id={r['asset_id']}&finding={r['id']}"} for r in map(dict, rows)]
-            if "task" in requested and "tasks.read" in permissions:
-                rows = conn.execute("SELECT mp_task_id,name,status FROM scan_tasks WHERE deleted_at IS NULL AND (mp_task_id ILIKE %s OR name ILIKE %s) ORDER BY name,mp_task_id LIMIT 100", (pattern, pattern)).fetchall()
-                items += [{"type":"task","id":str(r["mp_task_id"]),"title":r.get("name") or str(r["mp_task_id"]),"subtitle":r.get("status"),"status":r.get("status"),"href":f"/scanner-tasks?task={r['mp_task_id']}"} for r in map(dict, rows)]
-            if "case" in requested and "remediation.read" in permissions:
-                rows = conn.execute("SELECT case_id,title,status,severity FROM remediation_cases WHERE status <> 'resolved' AND (case_id ILIKE %s OR title ILIKE %s) ORDER BY title,case_id LIMIT 100", (pattern, pattern)).fetchall()
-                items += [{"type":"case","id":str(r["case_id"]),"title":r.get("title") or str(r["case_id"]),"subtitle":r.get("severity"),"status":r.get("status"),"href":f"/remediation?case={r['case_id']}"} for r in map(dict, rows)]
-            if "operation" in requested and "operations.read" in permissions:
-                rows = conn.execute("SELECT operation_id,subject_label,status,kind FROM operations WHERE cleared_at IS NULL AND (operation_id ILIKE %s OR trace_id ILIKE %s OR subject_label ILIKE %s) ORDER BY updated_at DESC,operation_id LIMIT 100", (pattern, pattern, pattern)).fetchall()
-                items += [{"type":"operation","id":str(r["operation_id"]),"title":r.get("subject_label") or str(r["operation_id"]),"subtitle":r.get("kind"),"status":r.get("status"),"href":f"/operations?operation={r['operation_id']}"} for r in map(dict, rows)]
-        items.sort(key=lambda item: (item["type"], item["title"].lower(), item["id"]))
+        pattern = contains_literal(q)
         offset = decode_cursor(cursor)
-        page = items[offset:offset + limit]
-        return {"items": page, "next_cursor": encode_cursor(offset + limit) if offset + limit < len(items) else None}
+        parts = []
+        params: list[Any] = []
+        for category, (permission, statement) in _SEARCH.items():
+            if permission in permissions and kind in (None, category):
+                parts.append(statement)
+                params.extend([pattern] * statement.count("%s"))
+        if not parts:
+            return {"items": [], "next_cursor": None}
+        # Only constant SQL projections enter the union. Page the combined set once.
+        sql = " UNION ALL ".join(parts)
+        with connection.connect() as conn:
+            rows = conn.execute(
+                f"""SELECT * FROM ({sql}) hits(type,id,title,subtitle,status,asset_id)
+                    ORDER BY type, lower(title), id LIMIT %s OFFSET %s""",
+                (*params, limit + 1, offset),
+            ).fetchall()
+        items = []
+        for row in rows[:limit]:
+            item = dict(row)
+            asset = item.pop("asset_id")
+            href = _PATHS[item["type"]] + quote(item["id"], safe="")
+            if asset is not None:
+                href += "&asset_id=" + quote(asset, safe="")
+            items.append({**item, "href": href})
+        return {"items": items, "next_cursor": encode_cursor(offset + limit) if len(rows) > limit else None}
+
+
+_PATHS = {
+    "asset": "/asset-cards?asset=",
+    "vulnerability": "/vulnerabilities?finding=",
+    "passport": "/passports?passport=",
+    "task": "/tasks?task=",
+    "case": "/remediation?case=",
+    "operation": "/operations?operation=",
+}
+
+_SEARCH = {
+    "asset": ("asset_cards.read", """
+        SELECT 'asset',asset_id,coalesce(nullif(display_name,''),asset_id),
+               coalesce(nullif(ip_address,''),fqdn),vulnerability_level::text,NULL::text
+        FROM asset_cards WHERE asset_id ILIKE %s OR display_name ILIKE %s
+        OR ip_address ILIKE %s OR fqdn ILIKE %s OR hostname ILIKE %s"""),
+    "vulnerability": ("assets.read", """
+        SELECT 'vulnerability',f.id::text,
+               concat_ws(' · ',coalesce(nullif(f.cve_name,''),f.name,f.id::text),
+                         coalesce(nullif(c.display_name,''),nullif(c.hostname,''),nullif(c.fqdn,''),c.asset_id),
+                         nullif(c.ip_address,'')),
+               concat_ws(' · ',f.name,g.name,'#' || f.id),f.severity,c.asset_id
+        FROM asset_card_vulnerabilities f JOIN asset_cards c ON c.asset_id=f.asset_id
+        LEFT JOIN asset_card_vulnerability_groups g ON g.id=f.group_id
+        WHERE f.cve_name ILIKE %s OR f.name ILIKE %s OR f.vulnerability_id ILIKE %s"""),
+    "passport": ("passports.read", """
+        SELECT 'passport',internal_id,coalesce(nullif(external_id,''),internal_id),
+               concat_ws(' · ',name,package_id,package_version),severity,NULL::text
+        FROM vulnerability_passports WHERE internal_id ILIKE %s OR external_id ILIKE %s
+        OR name ILIKE %s OR package_id ILIKE %s OR package_version ILIKE %s OR cves_json ILIKE %s"""),
+    "task": ("tasks.read", """
+        SELECT 'task',mp_task_id,coalesce(name,mp_task_id),status,status,NULL::text FROM scan_tasks
+        WHERE deleted_at IS NULL AND (mp_task_id ILIKE %s OR name ILIKE %s)"""),
+    "case": ("remediation.read", """
+        SELECT 'case',case_id,coalesce(title,case_id),status,severity,NULL::text FROM remediation_cases
+        WHERE status <> 'resolved' AND (case_id ILIKE %s OR title ILIKE %s)"""),
+    "operation": ("operations.read", """
+        SELECT 'operation',operation_id,coalesce(subject_label,kind,operation_id),kind,status,NULL::text FROM operations
+        WHERE cleared_at IS NULL AND (operation_id ILIKE %s OR trace_id ILIKE %s OR subject_label ILIKE %s)"""),
+}

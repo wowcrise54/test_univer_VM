@@ -81,9 +81,18 @@ export function VulnerabilitiesDashboard({
       ]),
     );
   });
-  const [applied, setApplied] = useState(false);
+  const [target] = useState(() =>
+    isDashboards
+      ? null
+      : new URLSearchParams(window.location.search).get("finding"),
+  );
+  const [applied, setApplied] = useState(
+    Boolean(target && draftFilters.asset_id),
+  );
   const [selectionRevision, setSelectionRevision] = useState(0);
-  const [filters, setFilters] = useState(EMPTY_FILTERS);
+  const [filters, setFilters] = useState(
+    applied ? draftFilters : EMPTY_FILTERS,
+  );
   const [trendDays, setTrendDays] = useState(30);
   const [trendingContext, setTrendingContext] = useState("all");
   const [vulnerabilityOffset, setVulnerabilityOffset] = useState(0);
@@ -98,6 +107,30 @@ export function VulnerabilitiesDashboard({
   const [passportLoading, setPassportLoading] = useState(false);
   const [passportError, setPassportError] = useState(null);
   const [hostFinding, setHostFinding] = useState(null);
+  const [targetError, setTargetError] = useState("");
+  useEffect(() => {
+    if (!target || selectionRevision) return;
+    if (!filters.asset_id) {
+      setTargetError("Не указан актив для находки.");
+      return;
+    }
+    const controller = new AbortController();
+    const params = new URLSearchParams({
+      asset_id: filters.asset_id,
+      finding: target,
+    });
+    api(`/api/vulnerabilities/finding?${params}`, { signal: controller.signal })
+      .then((row) => {
+        if (!controller.signal.aborted) setHostFinding(row);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted)
+          setTargetError(
+            "Не удалось открыть выбранную находку на этом активе.",
+          );
+      });
+    return () => controller.abort();
+  }, [target, filters.asset_id, selectionRevision]);
   const [remediationBusyAssetId, setRemediationBusyAssetId] = useState(null);
   const [assetGroupBusy, setAssetGroupBusy] = useState(false);
   const [resolutionDays, setResolutionDays] = useState(30);
@@ -166,6 +199,7 @@ export function VulnerabilitiesDashboard({
       has_fix: nextFilters.has_fix || "",
       fix_q: String(nextFilters.fix_q || "").trim(),
     };
+    setTargetError("");
     setDraftFilters(normalized);
     setFilters(normalized);
     setApplied(true);
@@ -551,12 +585,14 @@ export function VulnerabilitiesDashboard({
               Задайте условия и нажмите «Применить фильтры».
             </EmptyState>
           )}
+          {targetError ? <p role="alert">{targetError}</p> : null}
           {hostFinding ? (
             <HostFindingModal
-              selected={selected}
+              selected={hostFinding.finding_id ? hostFinding : selected}
               row={hostFinding}
-              canReadRemediation={canReadRemediation}
+              canReadRemediation={canReadRemediation && !hostFinding.finding_id}
               canManageRemediation={
+                !hostFinding.finding_id &&
                 canManageRemediation &&
                 !hostFinding.sources?.some((source) =>
                   ["wazuh", "circl"].includes(source),
@@ -2305,6 +2341,7 @@ function HostFindingModal({
         <header>
           <div>
             <h3>{vulnerabilityLabel(selected)}</h3>
+            {row.finding_id ? <p>Находка #{row.finding_id}</p> : null}
             <p>
               {hostLabel(row)} ·{" "}
               {row.ip_address || row.fqdn || "адрес не указан"}

@@ -44,6 +44,9 @@ class VulnerabilityAnalyticsService:
         self._repository = repository
         self._snapshots = SnapshotCache(name="vulnerability-summary", ttl_seconds=60)
 
+    def finding(self, asset_id: str, finding_id: int) -> dict[str, Any] | None:
+        return self._repository.finding(asset_id, finding_id)
+
     def cvss(self, cve: str) -> dict[str, Any]:
         return self._repository.cvss(cve.strip().upper())
 

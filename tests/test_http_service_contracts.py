@@ -517,3 +517,19 @@ def test_vulnerability_summary_list_trending_and_date_range(http_services):
     arguments = service.trends.call_args.kwargs
     assert arguments["from_at"].isoformat() == "2026-09-01T00:00:00+00:00"
     assert arguments["bucket"] == "week"
+
+
+def test_search_passport_and_finding_contract(http_services):
+    client, services, _ = http_services
+    services.attention.search.return_value = {"items": [], "next_cursor": None}
+    assert client.get("/api/search?q=chrome&type=passport").status_code == 200
+    assert services.attention.search.call_args.kwargs["kind"] == "passport"
+    url = "/api/vulnerabilities/finding?asset_id=a%261&finding="
+    for bad in ("0", "-1", "9223372036854775808", "abc"):
+        assert client.get(url + bad).status_code == 422
+    services.vulnerabilities.finding.assert_not_called()
+    services.vulnerabilities.finding.return_value = {"finding_id": "42"}
+    assert client.get(url + "42").json() == {"finding_id": "42"}
+    services.vulnerabilities.finding.assert_called_once_with("a&1", 42)
+    services.vulnerabilities.finding.return_value = None
+    assert client.get(url + "42").status_code == 404

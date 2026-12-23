@@ -39,7 +39,7 @@ def attention(
 def search(
     request: Request,
     q: Annotated[str, Query(min_length=2, max_length=200)],
-    type: Annotated[Literal["asset", "vulnerability", "task", "case", "operation"] | None, Query()] = None,
+    type: Annotated[Literal["asset", "vulnerability", "passport", "task", "case", "operation"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=20)] = 20,
     cursor: Annotated[str | None, Query(max_length=500)] = None,
 ) -> dict:

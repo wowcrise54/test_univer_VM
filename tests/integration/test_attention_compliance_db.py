@@ -311,3 +311,48 @@ def test_compliance_missing_ip_diagnostic_counts_every_finding_row_of_the_asset(
     assert organization.diagnostics == {"invalid_or_missing_ip": 2}
     assert [item["vulnerability_id"] for item in organization.findings] == ["a"]
     assert service.report_dataset(scope="internet", assessment_date=ASSESSMENT).diagnostics == {"invalid_or_missing_ip": 0}
+
+
+def test_search_all_pages_and_finding_ownership(test_db):
+    from app.repositories.vulnerabilities import VulnerabilityAnalyticsRepository
+
+    with db.connect() as conn:
+        _card(conn, "a&1", "node alpha", db.now_utc(), ip="192.0.2.1")
+        expected = {str(_finding(conn, "a&1", "os", "2026-28388")) for _ in range(121)}
+    repo = AttentionRepository()
+    cursor = None
+    results = []
+    while True:
+        page = repo.search(query="26-283", kind="vulnerability", permissions={"assets.read"}, limit=20, cursor=cursor)
+        results.extend(page["items"])
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert len(results) == len(expected) == len({row["subtitle"] for row in results})
+    assert {row["id"] for row in results} == expected
+    assert all("node alpha" in row["title"] and "192.0.2.1" in row["title"] for row in results)
+    assert "asset_id=a%261" in results[0]["href"]
+    fid = int(results[0]["id"])
+    analytics = VulnerabilityAnalyticsRepository()
+    assert analytics.finding("a&1", fid)["finding_id"] == str(fid)
+    assert analytics.finding("other", fid) is None
+
+
+def test_search_passport_permissions_and_literal_catalog_filters(test_db):
+    from app.repositories.asset_cards.cards import list_asset_cards
+    from app.repositories.passports.catalog import list_vulnerability_passports
+
+    with db.connect() as conn:
+        for key in ("literal_%", "literal-other"):
+            _card(conn, key, key, db.now_utc())
+            conn.execute(
+                """INSERT INTO vulnerability_passports(internal_id, name, first_seen, last_seen)
+                   VALUES (%s, %s, '1', '1')""", (key, key),
+            )
+    for query in ("%", "_"):
+        assert list_asset_cards(q=query)["total"] == 1
+        assert list_vulnerability_passports(q=query)["total"] == 1
+    repo = AttentionRepository()
+    assert not repo.search(query="al_%", kind="passport", permissions={"assets.read"}, limit=20, cursor=None)["items"]
+    result = repo.search(query="al_%", kind=None, permissions={"passports.read"}, limit=20, cursor=None)
+    assert [row["href"] for row in result["items"]] == ["/passports?passport=literal_%25"]

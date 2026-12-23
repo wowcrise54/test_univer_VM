@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.repositories.search_patterns import contains_literal
+
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -230,7 +232,7 @@ def list_asset_cards(
     filters: list[str] = []
     params: list[Any] = []
     if q:
-        like = f"%{q}%"
+        like = contains_literal(q)
         filters.append(
             """
             (

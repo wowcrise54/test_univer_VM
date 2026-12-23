@@ -83,7 +83,9 @@ export function Sidebar({
   useLayoutEffect(() => {
     if (!moreOpen) return undefined;
     const place = () => {
-      const rect = moreRef.current?.querySelector("summary")?.getBoundingClientRect();
+      const rect = moreRef.current
+        ?.querySelector("summary")
+        ?.getBoundingClientRect();
       if (!rect) return;
       const width = Math.min(280, window.innerWidth - 16);
       setMorePos({
@@ -157,40 +159,40 @@ export function Sidebar({
           >
             <summary>Ещё</summary>
             <div className="nav-more__panel" style={morePos || undefined}>
-            {navigationGroups
-              .filter((group) => group.id !== "primary")
-              .map((group) => {
-                const items = secondaryRoutes.filter(
-                  (route) => route.group === group.id,
-                );
-                if (!items.length) return null;
-                return (
-                  <div
-                    className="nav-group"
-                    role="group"
-                    aria-labelledby={`nav-group-${group.id}`}
-                    key={group.id}
-                  >
-                    <span
-                      className="nav-group__label"
-                      id={`nav-group-${group.id}`}
+              {navigationGroups
+                .filter((group) => group.id !== "primary")
+                .map((group) => {
+                  const items = secondaryRoutes.filter(
+                    (route) => route.group === group.id,
+                  );
+                  if (!items.length) return null;
+                  return (
+                    <div
+                      className="nav-group"
+                      role="group"
+                      aria-labelledby={`nav-group-${group.id}`}
+                      key={group.id}
                     >
-                      {group.label}
-                    </span>
-                    <div className="nav-group__items">
-                      {items.map((route) => (
-                        <NavLink
-                          route={route}
-                          activePath={activePath}
-                          activeOperations={activeOperations}
-                          onNavigate={onNavigate}
-                          key={route.id}
-                        />
-                      ))}
+                      <span
+                        className="nav-group__label"
+                        id={`nav-group-${group.id}`}
+                      >
+                        {group.label}
+                      </span>
+                      <div className="nav-group__items">
+                        {items.map((route) => (
+                          <NavLink
+                            route={route}
+                            activePath={activePath}
+                            activeOperations={activeOperations}
+                            onNavigate={onNavigate}
+                            key={route.id}
+                          />
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
             </div>
           </details>
         ) : null}
@@ -339,7 +341,7 @@ export function Topbar({
         </h1>
       </div>
       <div className="topbar__actions">
-        <GlobalSearch onNavigate={onNavigate} />
+        <GlobalSearch onNavigate={onNavigate} permissions={permissions} />
         <button
           type="button"
           className="theme-toggle"
@@ -427,7 +429,21 @@ function ConnectionChip({ connected, canManage, onNavigate }) {
   );
 }
 
-function GlobalSearch({ onNavigate }) {
+const searchPermissions = {
+  asset: "asset_cards.read",
+  vulnerability: "assets.read",
+  passport: "passports.read",
+  task: "tasks.read",
+  case: "remediation.read",
+  operation: "operations.read",
+};
+
+export function GlobalSearch({ onNavigate, permissions }) {
+  const [kind, setKind] = useState("");
+  const [pages, setPages] = useState([]);
+  const [next, setNext] = useState(null);
+  const cursor = pages.at(-1);
+  const listRef = useRef(null);
   const enabled =
     import.meta.env.VITE_MPVM_ATTENTION_SEARCH_ENABLED !== "false";
   const [value, setValue] = useState("");
@@ -447,29 +463,54 @@ function GlobalSearch({ onNavigate }) {
       setError(null);
       return undefined;
     }
+    const controller = new AbortController();
     const requestId = ++requestRef.current;
     setLoading(true);
     setError(null);
-    const timer = window.setTimeout(async () => {
-      try {
-        const params = new URLSearchParams({ q: query, limit: "20" });
-        const data = await api(`/api/search?${params}`);
-        if (requestId === requestRef.current) setResults(data?.items || []);
-      } catch (cause) {
-        if (requestId === requestRef.current) {
-          setResults([]);
-          setError(
-            cause.operatorMessage ||
-              cause.message ||
-              "Не удалось выполнить поиск",
-          );
+    const timer = window.setTimeout(
+      async () => {
+        try {
+          const params = new URLSearchParams({ q: query, limit: "20" });
+          if (kind) params.set("type", kind);
+          if (cursor) params.set("cursor", cursor);
+          const data = await api(`/api/search?${params}`, {
+            signal: controller.signal,
+          });
+          if (requestId === requestRef.current) {
+            setResults(data?.items || []);
+            setNext(data?.next_cursor || null);
+            if (listRef.current) listRef.current.scrollTop = 0;
+          }
+        } catch (cause) {
+          if (requestId === requestRef.current) {
+            setResults([]);
+            setError(
+              cause.operatorMessage ||
+                cause.message ||
+                "Не удалось выполнить поиск",
+            );
+          }
+        } finally {
+          if (requestId === requestRef.current) setLoading(false);
         }
-      } finally {
-        if (requestId === requestRef.current) setLoading(false);
-      }
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [value, enabled]);
+      },
+      cursor ? 0 : 250,
+    );
+    return () => {
+      requestRef.current++;
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [value, enabled, kind, cursor]);
+
+  function changePage(history) {
+    requestRef.current++;
+    setResults([]);
+    setNext(null);
+    setError(null);
+    setLoading(true);
+    setPages(history);
+  }
 
   if (!enabled) return null;
   const open = focused && value.trim().length >= 2;
@@ -478,15 +519,26 @@ function GlobalSearch({ onNavigate }) {
       setFocused(false);
       inputRef.current?.blur();
     }
-    if (event.key === "Enter" && results[0]?.href) {
+    if (
+      event.key === "Enter" &&
+      !event.nativeEvent.isComposing &&
+      !loading &&
+      results[0]?.href
+    ) {
       event.preventDefault();
-      const href = results[0].href;
+      const href = normalizeSearchHref(results[0]);
       navigateSearchResult(href, onNavigate);
       setFocused(false);
     }
   };
   return (
-    <div className="global-search">
+    <div
+      className="global-search"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget))
+          setFocused(false);
+      }}
+    >
       <label className="global-search__label" htmlFor="global-search-input">
         Поиск
       </label>
@@ -500,16 +552,69 @@ function GlobalSearch({ onNavigate }) {
         aria-controls="global-search-results"
         aria-expanded={open}
         onFocus={() => setFocused(true)}
-        onChange={(event) => setValue(event.target.value)}
+        onChange={(event) => {
+          changePage([]);
+          setFocused(true);
+          setValue(event.target.value);
+        }}
         onKeyDown={handleKeyDown}
       />
       {open ? (
         <div
           id="global-search-results"
           className="global-search__results"
-          role="listbox"
+          ref={listRef}
+          role="region"
+          aria-label="Результаты поиска"
           aria-live="polite"
         >
+          <div className="global-search__controls">
+            <select
+              aria-label="Категория поиска"
+              value={kind}
+              onChange={(event) => {
+                changePage([]);
+                setKind(event.target.value);
+                inputRef.current?.focus();
+              }}
+            >
+              <option value="">Все категории</option>
+              {Object.entries(searchPermissions)
+                .filter(([, permission]) => permissions.has(permission))
+                .map(([type]) => (
+                  <option key={type} value={type}>
+                    {searchTypeLabel(type)}
+                  </option>
+                ))}
+            </select>
+            {pages.length || next ? (
+              <>
+                <button
+                  type="button"
+                  disabled={!pages.length}
+                  aria-label="Предыдущая страница"
+                  onClick={() => {
+                    inputRef.current?.focus();
+                    changePage(pages.slice(0, -1));
+                  }}
+                >
+                  ←
+                </button>
+                <span>{pages.length + 1}</span>
+                <button
+                  type="button"
+                  disabled={!next}
+                  aria-label="Следующая страница"
+                  onClick={() => {
+                    inputRef.current?.focus();
+                    changePage([...pages, next]);
+                  }}
+                >
+                  →
+                </button>
+              </>
+            ) : null}
+          </div>
           {loading ? <div className="global-search__status">Ищу…</div> : null}
           {error ? (
             <div
@@ -527,7 +632,6 @@ function GlobalSearch({ onNavigate }) {
                 const href = normalizeSearchHref(item);
                 return (
                   <a
-                    role="option"
                     className="global-search__item"
                     href={href}
                     key={`${item.type}:${item.id}`}
@@ -566,7 +670,7 @@ function normalizeSearchHref(item) {
     item.type === "asset" &&
     String(item.href || "").startsWith("/asset-cards/")
   ) {
-    return `/asset-cards?asset_id=${encodeURIComponent(item.id)}`;
+    return `/asset-cards?asset=${encodeURIComponent(item.id)}`;
   }
   if (
     item.type === "task" &&

@@ -1772,3 +1772,24 @@ td code,
     grid-column: auto;
   }
 }
+
+.global-search__controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+}
+
+.global-search__controls select {
+  min-width: 0;
+  flex: 1;
+}
+
+.global-search__controls button {
+  padding: 6px 9px;
+}
+
+.global-search__item > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
