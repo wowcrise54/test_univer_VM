@@ -14,6 +14,7 @@ from psycopg.rows import dict_row
 
 from ..persistence.connection import DATABASE_URL
 from ..repositories import circl_osv as repo
+from .circl_osv_rules import package_rules
 
 BASE = "https://vulnerability.circl.lu"
 OSV_SOURCES = ("osv_ubuntu", "osv_almalinux", "osv_rocky")
@@ -130,12 +131,13 @@ def sync_source(session: requests.Session, source: str, stop: Event) -> None:
             return
         state = next((s for s in repo.statuses(conn) if s["source"] == source), None)
         now = datetime.now(UTC)
-        if state and now - state["synced_at"] < timedelta(hours=1):
+        backfill = bool(state and source in (*OSV_SOURCES, "csaf_microsoft") and not state["rules_ready"])
+        if state and not backfill and now - state["synced_at"] < timedelta(hours=1):
             return
         # A single Red Hat CSAF document can exceed the API response limit.
         # The streamed dump contains complete documents and supports HTTP 304.
         snapshot_only = source == "csaf_redhat"
-        full = snapshot_only or not state or now - state["snapshot_at"] >= timedelta(days=7)
+        full = backfill or snapshot_only or not state or now - state["snapshot_at"] >= timedelta(days=7)
         snapshot = now if not state else state["snapshot_at"]
         rows = []
         seen: set[str] = set()
@@ -147,7 +149,7 @@ def sync_source(session: requests.Session, source: str, stop: Event) -> None:
                 raise Cancelled
             row = normalize(source, record)
             seen.add(row[1])
-            rows.append(row)
+            rows.append((*row, package_rules(source, record, row[3])))
             processed += 1
             if len(rows) >= 500:
                 repo.append(conn, rows)
@@ -203,8 +205,12 @@ def sync_source(session: requests.Session, source: str, stop: Event) -> None:
                 raise Cancelled
             if rows:
                 repo.append(conn, rows)
-            checkpoint = max(snapshot, state["synced_at"]) if state and full else snapshot if full else now
+            checkpoint = snapshot if full else now
+            if full and state and not backfill:
+                checkpoint = max(snapshot, state["synced_at"])
             repo.publish(conn, source, snapshot, checkpoint, full=full)
+            if stop.is_set():
+                raise Cancelled
         LOGGER.info("%s: committed %d advisories", source, len(seen))
 
 

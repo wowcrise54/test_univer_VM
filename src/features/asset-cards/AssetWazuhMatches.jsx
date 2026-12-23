@@ -12,6 +12,78 @@ import {
 const PAGE_SIZE = 50;
 const RESULT_POLL_MS = 30_000;
 
+const skipLabels = {
+  unsupported_platform: "Выпуск ОС не поддерживается",
+  incomplete_inventory: "Инвентаризация неполная",
+  kernel_auxiliary: "Вспомогательные пакеты ядра исключены из OSV",
+  no_rule: "Нет правила для этого выпуска",
+  version_not_listed: "Версия отсутствует в списке затронутых сборок, статус неизвестен",
+  incompatible_build: "Не подходит сборка, архитектура или канал",
+  ambiguous: "Нет однозначной оценки",
+  missing_architecture: "Неизвестна архитектура",
+  missing_revision: "Не подтверждена ревизия Windows",
+};
+
+const catalogLabels = {
+  cvelistv5: "CVE List V5",
+  osv_ubuntu: "Ubuntu OSV",
+  osv_almalinux: "AlmaLinux OSV",
+  osv_rocky: "Rocky Linux OSV",
+  csaf_microsoft: "Microsoft CSAF",
+  csaf_redhat: "Red Hat CSAF",
+  csaf_suse: "SUSE CSAF",
+  debian_tracker: "Debian Tracker (бюллетени CIRCL)",
+};
+
+function CirclCoverage({ result }) {
+  const skipped = Object.entries(result.skip_reasons || {});
+  const windows = result.platform?.[0] === "microsoft";
+  const percent = result.packages
+    ? (100 * result.evaluated_packages / result.packages).toLocaleString("ru-RU", {
+        maximumFractionDigits: 2,
+      })
+    : null;
+  return (
+    <>
+      {!windows && result.platform && percent !== null ? (
+        <p>Оценено {percent} % пар «пакет — версия» хотя бы по одной CVE.</p>
+      ) : null}
+      {windows && result.evaluated_packages > 0 && !result.inventory_complete ? (
+        <p>Проверены только явно установленные исправления KB.</p>
+      ) : null}
+      {skipped.length ? (
+        <ul aria-label="Причины пропусков CIRCL">
+          {skipped.map(([reason, count]) => (
+            <li key={reason}>{skipLabels[reason] || reason} — {formatCount(count)}</li>
+          ))}
+        </ul>
+      ) : null}
+      {result.invalid_package_rows > 0 ? (
+        <p>Строк без имени или версии вне расчёта — {formatCount(result.invalid_package_rows)}.</p>
+      ) : null}
+      {result.catalogs?.length ? (
+        <details>
+          <summary>Свежесть справочников CIRCL</summary>
+          <ul>
+            {result.catalogs.map(({ source, updated_at, rules_ready, age_hours }) => (
+              <li key={source}>
+                {catalogLabels[source] || source} — {updated_at ? formatDateTime(updated_at) : "дата неизвестна"}
+                {age_hours != null && age_hours >= 0 ? ` · ${age_hours} ч назад` : ""}
+                {rules_ready === false && (source.startsWith("osv_") || source === "csaf_microsoft")
+                  ? " · индекс ожидает обновления"
+                  : ""}
+                {updated_at && result.checked_at && Date.parse(updated_at) > Date.parse(result.checked_at)
+                  ? " · обновлён после сверки"
+                  : ""}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+    </>
+  );
+}
+
 export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti" }) {
   const label = source === "circl" ? "CIRCL" : "Wazuh CTI";
   const [result, setResult] = useState(null);
@@ -99,6 +171,7 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
 
   const noCoverage = !result?.platform || !result.evaluated_packages;
   const missingRules = result?.rules_available === false;
+  const windows = result?.platform?.[0] === "microsoft";
   return (
     <section
       className="asset-vulnerability-table-shell asset-vulnerability-wazuh"
@@ -110,13 +183,20 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
       {result?.pending ? (
-        <p role="status">Карточка ожидает фоновой сверки по {label}.</p>
+        <>
+          <p role="status">Карточка ожидает фоновой сверки по {label}.</p>
+          {source === "circl" ? <CirclCoverage result={result} /> : null}
+        </>
       ) : null}
       {result && !result.pending ? (
         <>
           <p role="status">
             {!result.platform
               ? "Для выпуска этой ОС локальное сопоставление недоступно."
+              : windows
+                ? noCoverage
+                  ? "Недостаточно данных для сверки сборки Windows с Microsoft CSAF."
+                  : `Проверены исправления Windows по Microsoft CSAF. Дополнительных CVE: ${uniqueCves.size}.`
               : noCoverage
                 ? `Не удалось оценить ни один пакет из ${result.packages}.`
                 : `Проверено по локальным правилам: ${result.evaluated_packages} из ${result.packages} пакетов. Дополнительных CVE: ${uniqueCves.size}.`}
@@ -127,7 +207,9 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
               ? " Правила найдены, но по ним нельзя однозначно определить статус установленных версий."
               : ""}
             {result.platform && !result.inventory_complete
-              ? " Инвентарь пакетов неполный."
+              ? windows
+                ? " Для полной проверки нужны точная сборка и архитектура Windows."
+                : " Инвентарь пакетов неполный."
               : ""}
             {result.unknown_assessments
               ? ` Неоднозначных проверок: ${result.unknown_assessments}.`
@@ -139,6 +221,12 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
               ? ` Последняя сверка: ${formatDateTime(result.checked_at)}.`
               : ""}
           </p>
+          {source === "circl" ? <CirclCoverage result={result} /> : null}
+          {result.matches?.some((match) => match.version_basis === "pgdg_upstream") ? (
+            <p role="note">
+              Для PGDG проверена версия PostgreSQL. Уточните наличие перенесённых исправлений в конкретной сборке.
+            </p>
+          ) : null}
           {matchesWithoutVersions > 0 ? (
             <p role="note">
               Совпадений без ограничения по версии пакета:{" "}
@@ -200,7 +288,9 @@ export function AssetWazuhMatches({ assetId, onOpenPassport, source = "wazuh-cti
                   <td colSpan={3} className="empty-cell">
                     {noCoverage || missingRules
                       ? "Недостаточно данных для оценки уязвимостей."
-                      : `Среди проверенных пакетов дополнительных уязвимостей ${label} не найдено.`}
+                      : windows
+                        ? "Среди проверенных обновлений Windows дополнительных совпадений нет."
+                        : `Среди проверенных пакетов дополнительных уязвимостей ${label} не найдено.`}
                   </td>
                 </tr>
               )}

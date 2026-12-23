@@ -30,9 +30,12 @@ UPDATE_INTERVAL = 300
 OVERLAP = timedelta(days=2)
 Record = tuple[str, datetime, dict[str, Any]]
 PLATFORM_VENDORS = {"ubuntu": "canonical", "debian": "debian", "almalinux": "almalinux",
+                    "rocky linux": "rocky", "rocky": "rocky", "rockylinux": "rocky",
                     "red hat": "redhat", "redhat": "redhat", "canonical": "canonical",
                     "canonical ltd.": "canonical"}
 PLATFORM_ALIASES = {
+    **{release: {f"rocky linux {version}"} for (family, version), (_, release) in PLATFORMS.items()
+       if family == "rocky"},
     "cpe:/o:redhat:enterprise_linux:7": {"red hat enterprise linux 7", "rhel 7"},
     **{release: {f"ubuntu {version} lts"} for (family, version), (_, release) in PLATFORMS.items()
        if family == "ubuntu"},
@@ -41,6 +44,7 @@ OS_CPE_PRODUCTS = {
     "ubuntu": ("canonical", "ubuntu_linux"),
     "debian": ("debian", "debian_linux"),
     "almalinux": ("almalinux", "almalinux"),
+    "rocky": ("rocky", "rocky"),
     "centos": ("redhat", "enterprise_linux"),
 }
 DEBIAN_RELEASE = re.compile(r"[+~]deb([0-9]+)u[0-9]+(?:[+~][a-z0-9.]+)?$")
@@ -180,7 +184,7 @@ def inferred_versions(
 
 def package_providers(
     detail: dict[str, Any], fixed_releases: FixedReleases | None = None,
-    *, lookup: ReleaseLookup | None = None, cve: str = "",
+    *, lookup: ReleaseLookup | None = None, cve: str = "", retry: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     providers = []
     for affected in objects(detail.get("affected")):
@@ -209,7 +213,9 @@ def package_providers(
             ):
                 try:
                     fixed_releases = lookup(cve)
-                except requests.RequestException:
+                except (requests.RequestException, ValueError):
+                    if retry is not None:
+                        retry.add(cve)
                     LOGGER.warning("Canonical release lookup failed for %s; skipping release inference", cve)
                     fixed_releases = {}
 
@@ -274,6 +280,7 @@ def save_records(
     restore: bool = False,
 ) -> bool:
     records: dict[str, tuple[str, datetime, dict[str, Any]]] = {}
+    retry: set[str] = set()
     rules: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = {}
     for cve, updated, detail in batch:
         if stop.is_set():
@@ -281,9 +288,10 @@ def save_records(
         if cve in records and records[cve][1] > updated:
             continue
         records[cve] = (cve, updated, detail)
+        retry.discard(cve)
         groups = rules[cve] = {}
         if detail["state"] == "PUBLISHED":
-            for provider in package_providers(detail, lookup=lookup, cve=cve):
+            for provider in package_providers(detail, lookup=lookup, cve=cve, retry=retry):
                 for vendor, release, package, default, versions in extract_rules([provider]):
                     entry = {"default_status": default, "versions": versions}
                     if provider["architectures"]:
@@ -296,7 +304,8 @@ def save_records(
                     groups.setdefault(key, entries)
     if stop.is_set():
         return False
-    circl.save_batch(conn, list(records.values()), rules=rules, snapshot_rows=snapshot_rows, restore=restore)
+    circl.save_batch(conn, list(records.values()), rules=rules, snapshot_rows=snapshot_rows, restore=restore,
+                     retry=retry)
     return True
 
 
@@ -445,6 +454,8 @@ def synchronize(session: requests.Session, stop: Event) -> None:
             started = datetime.now(UTC)
             checkpoint = state["synced_at"] or snapshot_at
             import_updates(conn, session, stop, checkpoint, started, debian_rules)
+            if not stop.is_set():
+                save_records(conn, circl.pending_canonical(conn), stop, lookup=lookup, debian_rules=debian_rules)
 
 
 def watch_advisories(session: requests.Session, stop: Event) -> None:

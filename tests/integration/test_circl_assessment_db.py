@@ -19,6 +19,34 @@ def stub_debian_tracker(monkeypatch):
     monkeypatch.setattr(circl_sync, "load_debian_rules", lambda session: {})
 
 
+def test_canonical_timeout_keeps_rules_and_retries_until_success_or_rejection(test_db):
+    cve = "CVE-2099-11111"
+    stamp = datetime.now(UTC)
+    detail = {"state": "PUBLISHED", "affected": [{
+        "vendor": "Canonical", "packageName": "example", "platforms": ["Linux"],
+        "versions": [{"status": "affected", "version": "0", "lessThan": "2.0", "versionType": "dpkg"}],
+    }]}
+
+    def fail(_):
+        raise requests.Timeout()
+
+    with db.connect() as conn:
+        def save(lookup, state="PUBLISHED"):
+            assert circl_sync.save_records(conn, [(cve, stamp, dict(detail, state=state))], Event(), lookup=lookup)
+            return conn.execute("SELECT release FROM circl_package_rules").fetchall()
+
+        assert save(lambda _: {("example", "2.0"): {"noble"}}) == [{"release": "noble"}]
+        assert save(fail) == [{"release": "noble"}]
+        conn.execute("UPDATE circl_canonical_retry SET attempted_at = now() - interval '6 minutes'")
+        pending = circl_sync.circl.pending_canonical(conn)
+        assert pending == [(cve, stamp, detail)]
+        assert circl_sync.save_records(conn, pending, Event(), lookup=lambda _: {("example", "2.0"): {"jammy"}})
+        assert not conn.execute("SELECT * FROM circl_canonical_retry").fetchall()
+        assert save(fail) == [{"release": "jammy"}]
+        assert save(fail, "REJECTED") == []
+        assert not conn.execute("SELECT * FROM circl_canonical_retry").fetchall()
+
+
 def test_restore_catalog_from_passport_is_idempotent(test_db):
     cve = "CVE-2099-11111"
     stamp = datetime.now(UTC)
@@ -235,3 +263,5 @@ def test_reindex_vendor_package_scopes(
         assert different["matches"] == missing["matches"] == []
         assert different["unknown_assessments"] == 0
         assert missing["unknown_assessments"] == 1
+        assert different["skip_reasons"] == {"incompatible_build": 1}
+        assert missing["skip_reasons"] == {"ambiguous": 1}

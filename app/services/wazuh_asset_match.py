@@ -2,7 +2,7 @@
 
 import re
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
 from ctypes import CDLL, c_char_p, c_int, c_void_p
 from ctypes.util import find_library
 from datetime import datetime
@@ -14,6 +14,7 @@ import psycopg
 
 from ..persistence import connection, schema
 from ..repositories.asset_cards import wazuh_match
+from . import circl_packages, circl_windows
 
 PLATFORMS = {
     ("ubuntu", "20.04"): ("canonical", "focal"),
@@ -24,20 +25,30 @@ PLATFORMS = {
     ("debian", "13"): ("debian", "trixie"),
     ("almalinux", "8"): ("almalinux", "cpe:/o:almalinux:almalinux:8"),
     ("almalinux", "9"): ("almalinux", "cpe:/o:almalinux:almalinux:9"),
+    ("almalinux", "10"): ("almalinux", "cpe:/o:almalinux:almalinux:10"),
+    **{("rocky", v): ("rocky", f"cpe:/o:rocky:rocky:{v}") for v in ("8", "9", "10")},
     # Wazuh uses the Red Hat 7 feed for CentOS 7.
     ("centos", "7"): ("redhat", "cpe:/o:redhat:enterprise_linux:7"),
 }
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
 RPM_PACKAGE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_+.-]*")
-RPM_VENDORS = {"almalinux", "redhat"}
+RPM_VENDORS = {"almalinux", "redhat", "rocky"}
 VERSION = re.compile(r"(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~:-]*")
 RPM_VERSION = re.compile(r"(?:[0-9]+:)?[a-zA-Z0-9._+~^]+(?:-[a-zA-Z0-9._+~^]+)?")
 STATUSES = {"affected": True, "unaffected": False, "unknown": None}
 PackageRule = tuple[str, str, str, str, list[dict[str, Any]]]
 
+# Distro kernel advisories list every binary built from the kernel source.
+# Development files and companion tools cannot establish kernel exposure.
+KERNEL_AUXILIARY = re.compile(
+    r"^(?:linux-(?:libc-dev|tools|cloud-tools|perf|headers|buildinfo|doc|source)"
+    r"|kernel-(?:tools|headers|devel|doc|debug-devel))(?:-|$)"
+)
+
 
 def platform_for(os_name: str | None, os_version: str | None) -> tuple[str, str] | None:
     name = (os_name or "").strip().lower()
+    name = {"rocky linux": "rocky", "rockylinux": "rocky", "almalinux os": "almalinux"}.get(name, name)
     version = (os_version or "").strip().split(".")
     return PLATFORMS.get((name, ".".join(version[:2]) if name == "ubuntu" else version[0]))
 
@@ -166,6 +177,11 @@ def _assess_asset(
         inventory = wazuh_match.read_inventory(conn, asset_id)
     if inventory is None:
         return None
+    if source == "circl" and circl_windows.is_windows(inventory["os_name"]):
+        windows = wazuh_match.read_windows_inventory(conn, asset_id)
+        if not windows:
+            return None
+        return circl_windows.assess(conn, {**inventory, "windows": circl_windows.parse_inventory(windows)}, stop)
     platform = platform_for(inventory["os_name"], inventory["os_version"])
     packages: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     for name, version, architecture in inventory["packages"] or []:
@@ -174,41 +190,92 @@ def _assess_asset(
     read_rules = wazuh_match.read_circl_rules if source == "circl" else wazuh_match.read_rules
     ready = source != "circl" or bool(inventory["complete"])
     rules = read_rules(conn, *platform, sorted(packages)) if platform and packages and ready else []
+    if source == "circl" and platform and packages and ready:
+        names = sorted(name for name in packages if not KERNEL_AUXILIARY.match(name))
+        rules.extend(circl_packages.enrich(conn, platform, names, packages, inventory))
+    metadata = {(m.get("name"), m.get("version"), circl_packages.architecture(m.get("arch", ""))): m
+                for m in inventory.get("metadata") or []} if source == "circl" else {}
     rpm = platform is not None and platform[0] in RPM_VENDORS
     by_package = defaultdict(list)
     for rule in rules:
         by_package[rule["package_name"], rule["passport_id"]].append(rule)
     matches = []
     evaluated = set()
+    skipped: dict[tuple[str, str], str] = {}
+    if source == "circl":
+        for name, versions in packages.items():
+            reason = ("unsupported_platform" if not platform else "incomplete_inventory" if not ready
+                      else "kernel_auxiliary" if KERNEL_AUXILIARY.match(name) else "no_rule")
+            for version in versions:
+                skipped[name, version] = reason
     unknown = 0
     for (package, passport_id), applicable in by_package.items():
         if stop is not None and stop.is_set():
             return None
         for version in sorted(packages[package]):
             outcomes = []
+            unlisted = False
+            scoped: list[dict[str, Any]] = []
             for architecture in packages[package][version]:
-                per_arch = {
-                    None if row.get("architectures") and not architecture else
-                    applies_to_version(version, row["default_status"], row["versions"], rpm=rpm)
-                    for row in applicable
-                    if not row.get("architectures") or not architecture or architecture in row["architectures"]
-                }
+                per_arch: set[bool | None] = set()
+                evidence = []
+                arch = circl_packages.architecture(architecture)
+                for row in applicable:
+                    value: str | None = version
+                    if source == "circl" and platform:
+                        meta = metadata.get((package, version, arch), {})
+                        value = circl_packages.comparison_version(package, version, architecture, row, meta, platform[0])
+                    if value is None:
+                        continue
+                    if row.get("architectures"):
+                        if not arch:
+                            per_arch.add(None)
+                            continue
+                        if arch not in {circl_packages.architecture(a) for a in row["architectures"]}:
+                            continue
+                    if source == "circl" and row["versions"] and "listed_versions" in row["versions"][0]:
+                        if value not in row["versions"][0]["listed_versions"]:
+                            unlisted = True
+                            continue
+                        # Keep only the matched version in the persisted evidence.
+                        row = dict(row, versions=[{"version": value, "versionType": "dpkg",
+                                                   "status": "affected", "osv_listed": True}])
+                    per_arch.add(applies_to_version(value, row["default_status"], row["versions"], rpm=rpm))
+                    evidence.append(row)
                 if per_arch:
                     outcomes.append(per_arch)
+                if per_arch == {True} and not scoped:
+                    scoped = evidence
             if {True} in outcomes:
+                notices = sorted({row["advisory_id"] for row in scoped if "advisory_id" in row})
                 matches.append({
                     "passport_id": passport_id, "cve": passport_id.split(":", 1)[1],
                     "package": package, "version": version,
-                    "rules": [row["versions"] for row in applicable],
+                    "rules": [row["versions"] for row in scoped],
+                    **({"osv_advisories": notices} if notices else {}),
+                    **({"version_basis": "pgdg_upstream", "review_required": True}
+                       if any(r.get("pgdg") for r in scoped) else {}),
+                    **({"source_package": scoped[0]["source_package"]} if scoped[0].get("source_package") else {}),
                 })
             if any(outcome in ({True}, {False}) for outcome in outcomes):
                 evaluated.add((package, version))
+                skipped.pop((package, version), None)
+            elif (package, version) in skipped:
+                if outcomes:
+                    skipped[package, version] = "ambiguous"
+                elif unlisted and skipped[package, version] != "ambiguous":
+                    skipped[package, version] = "version_not_listed"
+                elif skipped[package, version] not in ("ambiguous", "version_not_listed"):
+                    skipped[package, version] = "incompatible_build"
             if any(outcome not in ({True}, {False}) for outcome in outcomes):
                 unknown += 1
     return {
         "source": source, "platform": platform, "inventory_at": inventory["last_seen"],
         "inventory_complete": bool(inventory["complete"]), "packages": sum(map(len, packages.values())),
         "evaluated_packages": len(evaluated), "unknown_assessments": unknown, "matches": matches,
+        **({"skip_reasons": dict(Counter(skipped.values())),
+            "invalid_package_rows": sum(not name or not version for name, version, _ in inventory["packages"] or [])}
+           if source == "circl" else {}),
     }
 
 
@@ -244,14 +311,22 @@ def load_asset_assessment(
         saved = wazuh_match.read_assessment(conn, asset_id)
         if saved is None:
             return None
+        freshness = {}
+        if source == "circl":
+            # OSV rule parsing uses this module's platform definitions.
+            from .circl_osv import SOURCES
+
+            freshness["catalogs"] = wazuh_match.circl_catalogs(conn, ["cvelistv5", *SOURCES])
         result = saved["result"]
         if result is None or (source == "circl" and "circl" not in result):
             platform = platform_for(saved["os_name"], saved["os_version"])
             return {
                 "source": source, "platform": platform, "inventory_at": saved["last_seen"],
                 "inventory_complete": False, "packages": 0, "evaluated_packages": 0,
-                "unknown_assessments": 0, "matches": [], "pending": platform is not None,
+                "unknown_assessments": 0, "matches": [], "pending": platform is not None or (
+                    source == "circl" and circl_windows.is_windows(saved["os_name"])),
                 "checked_at": None,
+                **freshness,
             }
         matches = [match for match in result["matches"] if match["passport_id"].startswith(f"{source}:")]
         summary = result.pop("circl", {})
@@ -260,5 +335,5 @@ def load_asset_assessment(
             _exclude_existing(conn, asset_id, result)
         passport_ids = sorted({match["passport_id"] for match in result["matches"]})
         passports = wazuh_match.read_passports(conn, passport_ids) if passport_ids else {}
-        return {**result, "passports": passports, "checked_at": saved["checked_at"], "pending": False,
+        return {**result, **freshness, "passports": passports, "checked_at": saved["checked_at"], "pending": False,
                 "rules_available": saved["circl_available" if source == "circl" else "wazuh_available"]}
