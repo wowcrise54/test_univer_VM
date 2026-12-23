@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.repositories.search_patterns import contains_literal
+
 import builtins
 import os
 from collections.abc import Sequence
@@ -242,7 +244,7 @@ def _has_fix_exists_sql(fix_text: str | None = None, *, wazuh: bool = False) -> 
     params: list[Any] = []
     if fix_text:
         text_filter = f"\n      AND {_passport_fix_sql('fix_passport')} ILIKE %s"
-        params.append(f"%{fix_text.strip()}%")
+        params.append(contains_literal(fix_text.strip()))
     lookup = (
         "FROM vulnerability_passports AS fix_passport WHERE fix_passport.internal_id = finding.passport_id"
         if wazuh else
@@ -538,7 +540,7 @@ def _filtered_findings_cte(
         wazuh_filters.append("finding.asset_id = ANY(%s)")
         wazuh_params.append(dashboard_edits)
     if q:
-        like = f"%{q.strip()}%"
+        like = contains_literal(q.strip())
         # One UNION branch per searched column: an OR that spans finding and
         # group columns cannot use any index, while each branch can use its own
         # trigram index (migration 0035). Matches exactly the same findings.
@@ -558,19 +560,19 @@ def _filtered_findings_cte(
         )
         wazuh_params.extend([like, like, like, like])
     if host_q:
-        like = f"%{host_q.strip()}%"
+        like = contains_literal(host_q.strip())
         filters.append(
             "(card.asset_id ILIKE %s OR card.display_name ILIKE %s OR card.hostname ILIKE %s "
             "OR card.fqdn ILIKE %s OR card.ip_address ILIKE %s)"
         )
         params.extend([like, like, like, like, like])
     if os:
-        like = f"%{os.strip()}%"
+        like = contains_literal(os.strip())
         filters.append("(card.os_name ILIKE %s OR card.os_version ILIKE %s)")
         params.extend([like, like])
     if asset_type:
         filters.append("card.asset_type ILIKE %s")
-        params.append(f"%{asset_type.strip()}%")
+        params.append(contains_literal(asset_type.strip()))
     if asset_id:
         filters.append("card.asset_id = %s")
         params.append(asset_id.strip())
@@ -1170,7 +1172,7 @@ def _with_dashboard_matches(
     prefix: list[Any] = []
     if q and "\\" not in q:
         predicates.append("search_text ILIKE %s")
-        prefix.append(f"%{q.strip()}%")
+        prefix.append(contains_literal(q.strip()))
     where = " AND ".join(predicates) or "TRUE"
     return f"""
         WITH local_cti_analytics_findings AS NOT MATERIALIZED (
@@ -1218,6 +1220,20 @@ class VulnerabilityAnalyticsRepository:
             "coverage": {"complete": row["complete"]},
             "snapshot": {"generated_at": row["built_at"].isoformat(), "stale": True},
         }
+
+    def finding(self, asset_id: str, finding_id: int) -> dict[str, Any] | None:
+        with connection.connect() as conn:
+            return conn.execute(
+                """SELECT f.id::text AS finding_id, f.name, f.cve_name AS cve, f.vulnerability_id,
+                          f.severity, f.cvss_score, f.updated_at AS last_seen, 1 AS finding_count,
+                          c.asset_id, c.display_name, c.hostname, c.ip_address, c.fqdn, c.os_name, c.os_version,
+                          array_remove(ARRAY[g.name], NULL) AS objects, ARRAY[g.source_type] AS sources
+                   FROM asset_card_vulnerabilities f
+                   JOIN asset_cards c ON c.asset_id=f.asset_id
+                   JOIN asset_card_vulnerability_groups g ON g.id=f.group_id AND g.asset_id=f.asset_id
+                   WHERE f.asset_id=%s AND f.id=%s""",
+                (asset_id, finding_id),
+            ).fetchone()
 
     def cvss(self, cve: str) -> dict[str, Any]:
         with connection.connect() as conn:

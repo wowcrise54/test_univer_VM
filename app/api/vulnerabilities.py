@@ -33,6 +33,18 @@ def _service(request: Request) -> VulnerabilityAnalyticsService:
     return request.app.state.container.services.vulnerabilities
 
 
+@router.get("/finding")
+def vulnerability_finding(
+    request: Request,
+    asset_id: Annotated[str, Query(min_length=1, max_length=500)],
+    finding: Annotated[int, Query(gt=0, le=9223372036854775807)],
+) -> dict:
+    row = _service(request).finding(asset_id, finding)
+    if row is None:
+        raise HTTPException(404, detail="Находка на этом активе больше не доступна.")
+    return row
+
+
 @router.get("/cvss")
 def vulnerability_cvss(
     request: Request,

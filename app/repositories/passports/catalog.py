@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.repositories.search_patterns import contains_literal
+
 import json
 from collections.abc import Callable
 from typing import Any
@@ -336,7 +338,7 @@ def list_vulnerability_passports(
     filters: list[str] = []
     params: list[Any] = []
     if q:
-        like = f"%{q}%"
+        like = contains_literal(q)
         filters.append(
             """
             (

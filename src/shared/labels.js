@@ -111,6 +111,7 @@ export function searchTypeLabel(type) {
     {
       asset: "Актив",
       vulnerability: "Уязвимость",
+      passport: "Паспорт",
       task: "Задача",
       case: "Кейс",
       operation: "Операция",

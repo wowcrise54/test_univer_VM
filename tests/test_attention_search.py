@@ -50,7 +50,7 @@ def test_search_escapes_wildcards_and_checks_card_permission():
     with patch("app.persistence.schema.init_db"), patch("app.persistence.connection.connect") as connect:
         connect.return_value.__enter__.return_value = connection
         AttentionRepository().search(query="host_%", kind="asset", permissions={"asset_cards.read"}, limit=20, cursor=None)
-    assert connection.execute.call_args.args[1] == ("host\\_\\%%",) * 4
+    assert connection.execute.call_args.args[1] == ("%host\\_\\%%",) * 5 + (21, 0)
 
 
 def test_blank_search_is_rejected():
