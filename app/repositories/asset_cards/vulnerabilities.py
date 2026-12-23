@@ -236,7 +236,10 @@ def load_asset_card_vulnerabilities(
                             'name', passports.name,
                             'severity', passports.severity,
                             'has_detail', passports.raw_detail_json IS NOT NULL,
-                            'match_method', link.match_method
+                            'match_method', link.match_method,
+                            'match_confidence', link.match_confidence,
+                            'version_status', link.version_status,
+                            'inferred_cve', link.inferred_cve
                         )
                         ORDER BY COALESCE(passports.name, passports.external_id, passports.internal_id), passports.internal_id
                     ) FILTER (WHERE passports.internal_id IS NOT NULL),
@@ -412,7 +415,10 @@ def list_asset_card_vulnerability_findings(
                             'name', passports.name,
                             'severity', passports.severity,
                             'has_detail', passports.raw_detail_json IS NOT NULL,
-                            'match_method', link.match_method
+                            'match_method', link.match_method,
+                            'match_confidence', link.match_confidence,
+                            'version_status', link.version_status,
+                            'inferred_cve', link.inferred_cve
                         )
                         ORDER BY COALESCE(passports.name, passports.external_id, passports.internal_id), passports.internal_id
                     ) FILTER (WHERE passports.internal_id IS NOT NULL),

@@ -38,7 +38,7 @@ DATABASE_POOL_TIMEOUT_SECONDS = max(1.0, float(os.getenv("MPVM_DATABASE_POOL_TIM
 DATABASE_POOL_MAX_WAITING = max(0, int(os.getenv("MPVM_DATABASE_POOL_MAX_WAITING", "0")))
 DATABASE_POOL_CHECK_IDLE_SECONDS = max(0.0, float(os.getenv("MPVM_DATABASE_POOL_CHECK_IDLE_SECONDS", "0")))
 
-_DB_POOL: ConnectionPool | None = None
+_DB_POOL: ConnectionPool[PooledConnection] | None = None
 
 _DB_POOL_URL: str | None = None
 
@@ -65,7 +65,7 @@ def _check_connection(conn: PooledConnection) -> None:
         ConnectionPool.check_connection(conn)
 
 
-def _get_connection_pool() -> ConnectionPool | None:
+def _get_connection_pool() -> ConnectionPool[PooledConnection] | None:
     """Return the shared pool for the current DATABASE_URL (None when disabled)."""
     global _DB_POOL, _DB_POOL_URL
     if DATABASE_POOL_MAX_SIZE <= 0:
@@ -101,7 +101,7 @@ def close_connection_pool() -> None:
     if pool is not None:
         pool.close(timeout=2)
 
-def _checkout_pooled_connection(pool: ConnectionPool) -> psycopg.Connection[dict[str, Any]]:
+def _checkout_pooled_connection(pool: ConnectionPool[PooledConnection]) -> psycopg.Connection[dict[str, Any]]:
     started = time.perf_counter()
     errors_before = pool.get_stats().get("connections_errors", 0)
     try:
@@ -122,7 +122,7 @@ def _checkout_pooled_connection(pool: ConnectionPool) -> psycopg.Connection[dict
         log_exception("database", "db.connection.failed", database=database_label())
         raise
     _close_database_circuit()
-    connection._mpvm_checkout_pool = pool  # type: ignore[attr-defined]
+    connection._mpvm_checkout_pool = pool
     log_event(
         "database",
         "db.connection.checked_out",
