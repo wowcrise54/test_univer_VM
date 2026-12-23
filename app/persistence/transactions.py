@@ -19,7 +19,7 @@ class PooledConnection(DiagnosticConnection):
     like any other connection, so the pool can still close it normally.
     """
 
-    _mpvm_checkout_pool: ConnectionPool | None = None
+    _mpvm_checkout_pool: ConnectionPool[PooledConnection] | None = None
     _mpvm_last_success: float = 0.0
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback_value: Any) -> None:

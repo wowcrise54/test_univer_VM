@@ -31,6 +31,49 @@ def _finding(conn, asset_id, group_id, instance, vulnerability_id, cve, now):
     ).fetchone()["id"]
 
 
+def test_background_repair_skips_busy_cards_preserves_links_and_retries_gaps(test_db):
+    from app.persistence import locks
+    from app.repositories.asset_cards.passport_links import repair_missing_links
+
+    with db.connect() as conn:
+        conn.execute("INSERT INTO asset_cards(asset_id,first_seen,last_seen) VALUES('a','1','1')")
+        group = conn.execute("""
+            INSERT INTO asset_card_vulnerability_groups
+                (asset_id,source_type,collection_type,collection_id,group_order,updated_at)
+            VALUES('a','os','os','g',0,'1') RETURNING id
+        """).fetchone()["id"]
+        missing = _finding(conn, "a", group, "one", "late", None, "1")
+        direct = _finding(conn, "a", group, "two", "direct", "CVE-2025-1234", "1")
+        fallback = _finding(conn, "a", group, "three", None, "CVE-2025-1234", "1")
+        existing = _finding(conn, "a", group, "four", "direct", None, "1")
+        _passport(conn, "direct", "direct", [], "1")
+        _passport(conn, "generic", "generic", ["CVE-2025-1234"], "1")
+        conn.execute("""
+            INSERT INTO asset_card_vulnerability_passports
+                (asset_vulnerability_id, passport_internal_id, match_method, linked_at)
+            VALUES (%s, 'generic', 'cve_generic', 'original')
+        """, (existing,))
+    with db.connect() as conn:
+        locks._lock_vulnerability_passport_writes(conn)
+        assert repair_missing_links(0) is None
+    with db.connect() as conn:
+        conn.execute("SELECT FROM asset_cards WHERE asset_id='a' FOR UPDATE")
+        assert repair_missing_links(0) == (fallback, 3, 0)
+    assert repair_missing_links(0, 1) == (missing, 1, 0)
+    assert repair_missing_links(missing) == (fallback, 2, 2)
+    assert repair_missing_links(fallback) == (fallback, 0, 0)
+    assert repair_missing_links(0) == (missing, 1, 0)
+    with db.connect() as conn:
+        rows = {r["asset_vulnerability_id"]: r for r in conn.execute("SELECT * FROM effective_passport_links")}
+        assert rows[existing]["linked_at"] == "original"
+        assert rows[existing]["passport_internal_id"] == "generic"
+        assert rows[direct]["match_method"] == "vulner_id"
+        assert rows[fallback]["match_method"] == "cve_generic"
+        _passport(conn, "late", "late", [], "2")
+    assert repair_missing_links(0) == (missing, 1, 1)
+    assert repair_missing_links(0) == (0, 0, 0)
+
+
 def test_link_freshness_follows_scope_and_operation_order(test_db, monkeypatch):
     from app.repositories.asset_cards import passport_links
 

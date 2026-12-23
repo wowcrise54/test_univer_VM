@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import psycopg
 from fastapi import BackgroundTasks, HTTPException
@@ -1604,7 +1604,8 @@ class AssetCardDatabaseTests(unittest.TestCase):
 
         self.assertEqual(created, 2)
         lock.assert_called_once_with(connection)
-        connection.execute.assert_called_once()
+        self.assertEqual(connection.execute.call_count, 2)
+        self.assertEqual(connection.execute.call_args_list[0], call("SET LOCAL jit=off"))
         ranking_sql = connection.execute.call_args.args[0]
         self.assertIn("SELECT count(*) AS matched FROM winners", ranking_sql)
         self.assertIn("INSERT INTO asset_passport_refresh", ranking_sql)

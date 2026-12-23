@@ -9,7 +9,9 @@ from typing import Any
 import psycopg
 
 from ...diagnostics import log_event
-from ...persistence import connection, locks, schema
+from ...persistence import codecs, connection, locks, schema
+from .passport_matching import matching_sql
+from .passport_preview import decision_sql
 
 _RECONCILE_CHUNK_FINDINGS = 5000
 
@@ -61,12 +63,16 @@ def _passport_link_scopes(
         return scopes
     if not passport_ids:
         return []
-    # A changed passport can only affect findings that name it, share a CVE with
-    # it, or are linked to it now.
+    # Include external keys and non-CVE findings, even before a first link
+    # exists. Do not make a change to an unrelated passport refresh all cards.
     finding_ids = [
         row["id"]
         for row in conn.execute(
             """
+            WITH changed AS MATERIALIZED (
+                SELECT internal_id, external_id, name FROM vulnerability_passports
+                WHERE internal_id=ANY(%s)
+            )
             SELECT finding.id
             FROM asset_card_vulnerabilities AS finding
             WHERE finding.vulnerability_id = ANY(%s)
@@ -80,9 +86,24 @@ def _passport_link_scopes(
             SELECT link.asset_vulnerability_id
             FROM asset_card_vulnerability_passports AS link
             WHERE link.passport_internal_id = ANY(%s)
+            UNION
+            SELECT f.id FROM changed p JOIN asset_card_vulnerabilities f
+                ON f.vulnerability_json::jsonb->>'vulnerability_kb'=p.external_id
+            WHERE p.external_id IS NOT NULL AND f.vulnerability_json::jsonb ? 'vulnerability_kb'
+            UNION
+            SELECT f.id FROM asset_card_vulnerabilities f
+            WHERE nullif(trim(f.cve_name),'') IS NULL AND (
+                f.name IN (SELECT name FROM changed WHERE name ~* '^(уязвимость в |vulnerability in )')
+                OR (f.name ~* 'BDU' AND substring(upper(f.name) FROM 'BDU[_: -]([0-9]{4}-[0-9]+)') IN (
+                    SELECT substring(upper(external_id) FROM 'BDU[_: -]([0-9]{4}-[0-9]+)') FROM changed
+                    UNION SELECT substring(upper(name) FROM 'BDU[_: -]([0-9]{4}-[0-9]+)') FROM changed
+                ))
+                OR (f.name ~* '(неподдерживаемая версия|конец поддержки|end.of.(life|support)|unsupported version|eol|eos)'
+                    AND EXISTS (SELECT FROM changed WHERE external_id LIKE 'EolEos.%%'))
+            )
             ORDER BY 1
             """,
-            (passport_ids, passport_ids, passport_ids),
+            (passport_ids, passport_ids, passport_ids, passport_ids),
         ).fetchall()
     ]
     return [
@@ -109,6 +130,114 @@ def reconcile_asset_card_vulnerability_passport_links(
     return _reconcile_locked(conn, passport_ids, linked_at, asset_id, progress)
 
 
+def _maintenance_lock(conn: psycopg.Connection[dict[str, Any]]) -> bool:
+    conn.execute("SET LOCAL jit=off")
+    guard = conn.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('mpvm.passport.link.repair', 0)) AS acquired"
+    ).fetchone()
+    return bool(guard and guard["acquired"] and locks.try_lock_vulnerability_passport_reads(conn))
+
+
+def review_existing_links(after_id: int, *, replace: bool = False, limit: int = 5000) -> dict[str, int] | None:
+    """Audit by default. Optional corrections only replace unambiguous winners.
+
+    Never delete a link during background maintenance. A review without a
+    trustworthy winner needs a separate decision. Skip busy cards until the
+    next pass, re-reading findings under their parent locks before any write.
+    """
+    with connection.connect() as conn:
+        if not replace:
+            conn.execute("SET TRANSACTION READ ONLY")
+        if not _maintenance_lock(conn):
+            return None
+        page = conn.execute("""
+            SELECT l.asset_vulnerability_id AS id, f.asset_id
+            FROM asset_card_vulnerability_passports l
+            JOIN asset_card_vulnerabilities f ON f.id=l.asset_vulnerability_id
+            WHERE l.asset_vulnerability_id > %s
+            ORDER BY l.asset_vulnerability_id LIMIT %s
+        """, (after_id, limit)).fetchall()
+        if not page:
+            return {"after_id": after_id, "checked": 0, "replace": 0, "review": 0, "updated": 0, "skipped": 0}
+        params: list[Any] = [after_id, page[-1]["id"]]
+        scope = "finding.id > %s AND finding.id <= %s"
+        changed = "SELECT 0 AS n"
+        if replace:
+            cards = conn.execute("""
+                SELECT asset_id FROM asset_cards WHERE asset_id = ANY(%s)
+                ORDER BY asset_id FOR SHARE SKIP LOCKED
+            """, (sorted({row["asset_id"] for row in page}),)).fetchall()
+            scope += " AND finding.asset_id = ANY(%s)"
+            params.extend(([row["asset_id"] for row in cards], codecs.now_utc()))
+            changed = """
+                UPDATE asset_card_vulnerability_passports l SET
+                    passport_internal_id=d.proposed, match_method=d.match_method,
+                    match_confidence=d.match_confidence, version_status=d.version_status, inferred_cve=d.inferred_cve,
+                    linked_at=%s, link_revision=nextval('passport_link_revision')
+                FROM decisions d
+                WHERE d.finding_id=l.asset_vulnerability_id AND l.passport_internal_id=d.previous
+                  AND d.action IN ('keep','replace')
+                  AND (l.passport_internal_id,l.match_method,l.match_confidence,l.version_status,l.inferred_cve)
+                      IS DISTINCT FROM (d.proposed,d.match_method,d.match_confidence,d.version_status,d.inferred_cve)
+                RETURNING 1 AS n
+            """
+        scope += " AND EXISTS (SELECT FROM asset_card_vulnerability_passports l WHERE l.asset_vulnerability_id=finding.id)"
+        stats = conn.execute(
+            decision_sql(scope) + f"""
+            , changed AS ({changed})
+            SELECT count(*) AS checked, count(*) FILTER(WHERE action='replace') AS replace,
+                   count(*) FILTER(WHERE action='review') AS review,
+                   (SELECT coalesce(sum(n),0) FROM changed) AS updated
+            FROM decisions
+            """, params, prepare=False,
+        ).fetchone()
+        assert stats is not None
+        return {**stats, "after_id": page[-1]["id"], "skipped": len(page) - stats["checked"]}
+
+
+def repair_missing_links(after_id: int, limit: int = 5000) -> tuple[int, int, int] | None:
+    """Return cursor, gaps inspected and links inserted, or None when busy.
+
+    Startup owns schema initialization. Each call commits a bounded batch,
+    so a restart can rediscover unfinished work directly from missing rows.
+    """
+    with connection.connect() as conn:
+        if not _maintenance_lock(conn):
+            return None
+        gaps = conn.execute("""
+            SELECT f.id, f.asset_id FROM asset_card_vulnerabilities f
+            WHERE f.id > %s AND NOT EXISTS (
+                SELECT FROM asset_card_vulnerability_passports l WHERE l.asset_vulnerability_id = f.id
+            )
+            ORDER BY f.id LIMIT %s
+        """, (after_id, limit)).fetchall()
+        if not gaps:
+            return after_id, 0, 0
+
+        # Card writers take the same catalog lock followed by a card row lock.
+        # Re-read candidates after locking, since the card may have changed.
+        cards = conn.execute("""
+            SELECT asset_id FROM asset_cards WHERE asset_id = ANY(%s)
+            ORDER BY asset_id FOR SHARE SKIP LOCKED
+        """, (sorted({row["asset_id"] for row in gaps}),)).fetchall()
+        scope = """
+            finding.id = ANY(%s) AND finding.asset_id = ANY(%s)
+            AND NOT EXISTS (SELECT FROM asset_card_vulnerability_passports l
+                            WHERE l.asset_vulnerability_id = finding.id)
+        """
+        inserted = conn.execute(
+            matching_sql(scope) + """
+            INSERT INTO asset_card_vulnerability_passports
+                (asset_vulnerability_id, passport_internal_id, match_method, linked_at, match_confidence, version_status, inferred_cve)
+            SELECT finding_id, internal_id, match_method, %s, match_confidence, version_status, inferred_cve FROM winners
+            ON CONFLICT (asset_vulnerability_id) DO NOTHING
+            """,
+            ([row["id"] for row in gaps], [row["asset_id"] for row in cards], codecs.now_utc()),
+            prepare=False,
+        ).rowcount
+        return gaps[-1]["id"], len(gaps), inserted
+
+
 def _reconcile_locked(
     conn: psycopg.Connection[dict[str, Any]],
     passport_ids: list[str] | None,
@@ -123,148 +252,14 @@ def _reconcile_locked(
         passport_ids = None
     complete = asset_id is not None or passport_ids is None
     scopes = _passport_link_scopes(conn, passport_ids, asset_id)
+    if scopes:
+        # Compiling the candidate graph can cost more than matching a whole card.
+        conn.execute("SET LOCAL jit=off")
     for done, (scope_sql, scope_params) in enumerate(scopes, start=1):
         chunk_started = time.perf_counter()
         result = conn.execute(
             f"""
-            WITH scoped_finding AS MATERIALIZED (
-                SELECT finding.id, finding.asset_id, finding.group_id,
-                       finding.vulnerability_id, finding.cve_name
-                FROM asset_card_vulnerabilities AS finding
-                WHERE {scope_sql}
-            ), group_image AS MATERIALIZED (
-                -- Parse each group's JSON once, not once per finding.
-                SELECT vulnerability_group.id,
-                       vulnerability_group.group_json::jsonb ->> 'image_os_name' AS image_os_name,
-                       vulnerability_group.group_json::jsonb ->> 'image_os_version' AS image_os_version
-                FROM asset_card_vulnerability_groups AS vulnerability_group
-                WHERE vulnerability_group.id IN (SELECT group_id FROM scoped_finding)
-            ), finding_base AS (
-                SELECT
-                    finding.id AS finding_id,
-                    NULLIF(TRIM(finding.vulnerability_id), '') AS vulnerability_id,
-                    UPPER(NULLIF(TRIM(finding.cve_name), '')) AS cve_name,
-                    LOWER(COALESCE(
-                        NULLIF(group_image.image_os_name, ''),
-                        card.os_name,
-                        ''
-                    )) AS os_name,
-                    LOWER(COALESCE(
-                        NULLIF(group_image.image_os_version, ''),
-                        card.os_version,
-                        ''
-                    )) AS os_version
-                FROM scoped_finding AS finding
-                JOIN asset_cards AS card ON card.asset_id = finding.asset_id
-                JOIN group_image ON group_image.id = finding.group_id
-            ), finding_context AS (
-                SELECT finding_base.*,
-                    SUBSTRING(
-                        os_version FROM
-                        '[0-9]+[.][0-9]+[.][0-9]+|[0-9]+[.][0-9]+|[0-9]+'
-                    ) AS os_version_token,
-                    CASE
-                        WHEN os_name ~ 'windows' THEN 'windows'
-                        WHEN os_name ~ 'ubuntu' THEN 'ubuntu'
-                        WHEN os_name ~ 'debian' THEN 'debian'
-                        WHEN os_name ~ 'red hat|redhat|rhel' THEN 'rhel'
-                        WHEN os_name ~ 'centos' THEN 'centos'
-                        WHEN os_name ~ 'rocky' THEN 'rocky'
-                        WHEN os_name ~ 'alma' THEN 'almalinux'
-                        WHEN os_name ~ 'oracle.*linux' THEN 'oraclelinux'
-                        WHEN os_name ~ 'astra' THEN 'astra'
-                        WHEN os_name ~ '(^|[^a-z])alt([^a-z]|$)' THEN 'altlinux'
-                        WHEN os_name ~ 'suse|sles|opensuse' THEN 'suse'
-                        ELSE NULL
-                    END AS os_family
-                FROM finding_base
-            ), relevant_passport AS MATERIALIZED (
-                -- Two index-driven lookups; an OR of IN-subqueries made every
-                -- chunk scan the whole passport catalog.
-                SELECT vulnerability_id AS internal_id FROM finding_base
-                WHERE vulnerability_id IS NOT NULL
-                UNION
-                SELECT matched.passport_internal_id
-                FROM (SELECT DISTINCT cve_name FROM finding_base WHERE cve_name IS NOT NULL) AS wanted
-                JOIN vulnerability_passport_cves AS matched
-                  ON matched.cve_name = wanted.cve_name
-                WHERE matched.passport_internal_id NOT LIKE 'wazuh-cti:%%'
-                  AND matched.passport_internal_id NOT LIKE 'circl:%%'
-            ), passport_context AS (
-                SELECT
-                    passport.internal_id,
-                    passport.issue_time,
-                    passport.raw_detail_json IS NOT NULL AS has_detail,
-                    LOWER(CONCAT_WS(
-                        ' ', passport.name, passport.package_id, passport.package_version
-                    )) AS label_text,
-                    COALESCE(passport_cve.cve_name, '') AS cve_name,
-                    passport_os.os_family
-                FROM relevant_passport
-                JOIN vulnerability_passports AS passport
-                  ON passport.internal_id = relevant_passport.internal_id
-                LEFT JOIN vulnerability_passport_cves AS passport_cve
-                  ON passport_cve.passport_internal_id = passport.internal_id
-                LEFT JOIN vulnerability_passport_os_family AS passport_os
-                  ON passport_os.passport_internal_id = passport.internal_id
-            ), candidates AS (
-                SELECT
-                    finding.finding_id,
-                    passport.internal_id,
-                    'vulner_id'::text AS match_method,
-                    1000 AS match_score,
-                    passport.has_detail,
-                    passport.issue_time
-                FROM finding_context AS finding
-                JOIN passport_context AS passport
-                  ON passport.internal_id = finding.vulnerability_id
-
-                UNION ALL
-
-                SELECT
-                    finding.finding_id,
-                    passport.internal_id,
-                    CASE
-                        WHEN passport.os_family = finding.os_family
-                             AND finding.os_version_token IS NOT NULL
-                             AND POSITION(finding.os_version_token IN passport.label_text) > 0
-                            THEN 'cve_os_version'
-                        WHEN passport.os_family = finding.os_family THEN 'cve_os'
-                        ELSE 'cve_generic'
-                    END AS match_method,
-                    100
-                        + CASE WHEN passport.os_family = finding.os_family THEN 50 ELSE 0 END
-                        + CASE
-                            WHEN passport.os_family = finding.os_family
-                                 AND finding.os_version_token IS NOT NULL
-                                 AND POSITION(finding.os_version_token IN passport.label_text) > 0
-                                THEN 20 ELSE 0
-                          END AS match_score,
-                    passport.has_detail,
-                    passport.issue_time
-                FROM finding_context AS finding
-                JOIN passport_context AS passport
-                  ON passport.cve_name = finding.cve_name
-                WHERE finding.cve_name IS NOT NULL
-                  AND passport.cve_name <> ''
-                  AND (
-                      passport.os_family IS NULL
-                      OR (
-                          finding.os_family IS NOT NULL
-                          AND passport.os_family = finding.os_family
-                      )
-                  )
-            ), ranked AS (
-                SELECT candidates.*,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY finding_id
-                        ORDER BY match_score DESC, has_detail DESC,
-                                 issue_time DESC NULLS LAST, internal_id
-                    ) AS candidate_rank
-                FROM candidates
-            ), winners AS MATERIALIZED (
-                SELECT finding_id, internal_id, match_method FROM ranked WHERE candidate_rank = 1
-            ), removed AS (
+            {matching_sql(scope_sql)}, removed AS (
                 -- Do not delete and recreate unchanged winners: that invalidates
                 -- the whole dashboard even for a wording-only passport update.
                 DELETE FROM asset_card_vulnerability_passports AS link
@@ -278,27 +273,34 @@ def _reconcile_locked(
                     revision = excluded.revision, linked_at = excluded.linked_at
             ), changed AS (
                 INSERT INTO asset_card_vulnerability_passports (
-                    asset_vulnerability_id, passport_internal_id, match_method, linked_at, link_revision
+                    asset_vulnerability_id, passport_internal_id, match_method, linked_at, link_revision,
+                    match_confidence, version_status, inferred_cve
                 )
                 SELECT w.finding_id, w.internal_id, w.match_method, %s,
-                       (SELECT nextval('passport_link_revision'))
+                       (SELECT nextval('passport_link_revision')), w.match_confidence, w.version_status, w.inferred_cve
                 FROM winners w
                 JOIN scoped_finding f ON f.id=w.finding_id
                 LEFT JOIN asset_card_vulnerability_passports l ON l.asset_vulnerability_id=w.finding_id
                 LEFT JOIN asset_passport_refresh r ON r.asset_id=f.asset_id AND NOT %s
-                WHERE (l.passport_internal_id, l.match_method) IS DISTINCT FROM (w.internal_id, w.match_method)
+                WHERE (l.passport_internal_id, l.match_method, l.match_confidence, l.version_status, l.inferred_cve)
+                    IS DISTINCT FROM (w.internal_id, w.match_method, w.match_confidence, w.version_status, w.inferred_cve)
                    OR (NOT %s AND CASE WHEN r.revision > l.link_revision THEN r.linked_at
                                        ELSE l.linked_at END IS DISTINCT FROM %s)
                 ON CONFLICT(asset_vulnerability_id) DO UPDATE SET
                     passport_internal_id = EXCLUDED.passport_internal_id,
                     match_method = EXCLUDED.match_method,
+                    match_confidence = EXCLUDED.match_confidence,
+                    version_status = EXCLUDED.version_status,
+                    inferred_cve = EXCLUDED.inferred_cve,
                     linked_at = EXCLUDED.linked_at,
                     link_revision = EXCLUDED.link_revision
             )
             SELECT count(*) AS matched FROM winners
             """,
             (*scope_params, asset_id, linked_at, asset_id, linked_at, complete, complete, linked_at),
+            prepare=False,
         ).fetchone()
+        assert result is not None  # SELECT count(*) always returns one row.
         matched = result["matched"]
         inserted_total += matched
         if len(scopes) > 1:
@@ -338,8 +340,9 @@ def list_asset_card_links_for_vulnerability_passport(passport_id: str) -> list[d
                 link.vulnerability_name,
                 link.vulnerability_instance_id,
                 link.match_method,
-                link.linked_at
+                link.linked_at, evidence.match_confidence, evidence.version_status, evidence.inferred_cve
             FROM effective_passport_links AS link
+            JOIN asset_card_vulnerability_passports evidence USING(asset_vulnerability_id)
             JOIN asset_cards AS card ON card.asset_id = link.asset_id
             WHERE link.passport_internal_id = %s
             ORDER BY card.display_name NULLS LAST, card.asset_id, link.cve_name NULLS LAST

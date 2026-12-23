@@ -150,6 +150,12 @@ def normalize_asset_vulnerability_item(item: dict[str, Any]) -> dict[str, Any]:
     }
     if any(docker_image.values()):
         normalized["docker_image"] = docker_image
+    for key, value in (
+        ("vulnerability_kb", first_present(item.get("vulnerabilityKb"), item.get("knowledgeBase"))),
+        ("vendor", first_present(item.get("vendor"), item.get("manufacturer"), package.get("vendor"))),
+    ):
+        if isinstance(value, str) and value.strip():
+            normalized[key] = value.strip()
     return normalized
 
 

@@ -37,7 +37,7 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20261230_0070"
+EXPECTED_HEAD = "20261231_0071"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
@@ -237,9 +237,54 @@ def test_upgrade_from_either_runtime_or_dashboard_head(migrated_db, parent):
         assert _current_revisions(url) == [EXPECTED_HEAD]
         assert {"mpvm_capacity", "mpvm_permits", "runtime_jobs", "asset_passport_refresh"} <= _tables(url)
         assert _has_column(url, "asset_card_vulnerability_passports", "link_revision")
+        assert _has_column(url, "asset_card_vulnerability_passports", "match_confidence")
+        assert _has_column(url, "asset_card_vulnerability_passports", "version_status")
+        assert _has_column(url, "asset_card_vulnerability_passports", "inferred_cve")
+        assert _has_index(url, "ix_passport_bdu")
         if parent == "20261214_0058":
             with _conn(url) as conn:
                 assert conn.execute("SELECT capacity FROM mpvm_capacity WHERE endpoint='probe'").fetchone() == (3,)
+
+
+def test_passport_evidence_upgrade_repairs_os_without_relinking(migrated_db):
+    from tests.conftest import scratch_database
+
+    with scratch_database() as name:
+        url = _scratch_url(name)
+        _run_alembic(url, "upgrade", "20261230_0070")
+        with _conn(url) as conn:
+            conn.execute("""
+                INSERT INTO vulnerability_passports
+                    (internal_id,package_id,raw_detail_json,first_seen,last_seen)
+                VALUES ('deb','vm.debian_project','{"links":["https://ubuntu.com/"]}','1','1')
+            """)
+            conn.execute("INSERT INTO asset_cards(asset_id,first_seen,last_seen) VALUES ('a','1','1')")
+            conn.execute("""
+                INSERT INTO asset_card_vulnerability_groups
+                    (asset_id,source_type,collection_type,collection_id,group_order,updated_at)
+                VALUES ('a','software','test','g',0,'1')
+            """)
+            conn.execute("""
+                INSERT INTO asset_card_vulnerabilities(asset_id,group_id,updated_at)
+                SELECT 'a',id,'1' FROM asset_card_vulnerability_groups
+            """)
+            conn.execute("""
+                INSERT INTO asset_card_vulnerability_passports
+                    (asset_vulnerability_id, passport_internal_id, match_method, linked_at)
+                SELECT id,'deb','cve_generic','original' FROM asset_card_vulnerabilities
+            """)
+            assert conn.execute("SELECT os_family FROM vulnerability_passport_os_family").fetchone() == ("ubuntu",)
+        _run_alembic(url, "upgrade", "head")
+        with _conn(url) as conn:
+            assert conn.execute("SELECT os_family FROM vulnerability_passport_os_family").fetchone() == ("debian",)
+            assert conn.execute("""
+                SELECT passport_internal_id,match_method,linked_at,match_confidence,version_status,inferred_cve
+                FROM asset_card_vulnerability_passports
+            """).fetchall() == [("deb", "cve_generic", "original", None, None, None)]
+        _run_alembic(url, "downgrade", "20261230_0070")
+        assert not _has_column(url, "asset_card_vulnerability_passports", "match_confidence")
+        with _conn(url) as conn:
+            assert conn.execute("SELECT os_family FROM vulnerability_passport_os_family").fetchone() == ("ubuntu",)
 
 
 def test_migration_roundtrip_base_to_head_and_back(migrated_db):
