@@ -6,28 +6,27 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from .. import auth as app_auth
-from ..persistence import connection
-from ..services.main_host import host
+from ..core.ports import ApiAuthPorts, Provider, unbound
+from ..repositories import access_catalog
 from .routers import auth_router
+
+ports: Provider[ApiAuthPorts] = unbound
 
 
 @auth_router.get("/bootstrap-status")
 def auth_bootstrap_status() -> dict[str, Any]:
-    with connection.connect() as conn:
-        row = conn.execute("SELECT COUNT(*) AS count FROM app_users").fetchone()
-        assert row is not None
-        configured = int(row["count"] or 0) > 0
-    return {"configured": configured}
+    return {"configured": access_catalog.has_users()}
 
 
 @auth_router.post("/login")
 def auth_login(payload: app_auth.LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+    deps = ports()
     return app_auth.login(
         payload,
         request,
         response,
-        hours=host.SETTINGS.auth_session_hours,
-        secure=host.SETTINGS.auth_cookie_secure,
+        hours=deps.SETTINGS.auth_session_hours,
+        secure=deps.SETTINGS.auth_cookie_secure,
     )
 
 

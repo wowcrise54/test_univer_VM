@@ -473,10 +473,10 @@ class AssetCardJobApiTests(unittest.TestCase):
         job = {"job_id": "job-1", "asset_id": "asset-1", "status": "queued", "stage": "queued"}
         background_tasks = BackgroundTasks()
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "get_active_asset_card_build_job", return_value=None),
-            patch.object(main.db, "asset_card_exists", return_value=False),
-            patch.object(main.db, "create_asset_card_build_job", return_value=job),
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.asset_cards.build_jobs.get_active_asset_card_build_job", return_value=None),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=False),
+            patch("app.repositories.asset_cards.build_jobs.create_asset_card_build_job", return_value=job),
         ):
             response = main.create_asset_card_build_job(
                 main.AssetCardBuildJobRequest(asset_id="asset-1"),
@@ -488,9 +488,7 @@ class AssetCardJobApiTests(unittest.TestCase):
         self.assertEqual(len(background_tasks.tasks), 1)
 
     def test_second_active_build_is_rejected(self):
-        with patch.object(
-            main.db,
-            "get_active_asset_card_build_job",
+        with patch("app.repositories.asset_cards.build_jobs.get_active_asset_card_build_job",
             return_value={"job_id": "active", "status": "running"},
         ):
             with self.assertRaises(HTTPException) as raised:
@@ -504,14 +502,12 @@ class AssetCardJobApiTests(unittest.TestCase):
         client = SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture"))
         background_tasks = BackgroundTasks()
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(
-                main.db,
-                "get_active_asset_card_build_job",
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.asset_cards.build_jobs.get_active_asset_card_build_job",
                 side_effect=[None, {"job_id": "winner", "status": "queued"}],
             ),
-            patch.object(main.db, "asset_card_exists", return_value=False),
-            patch.object(main.db, "create_asset_card_build_job", return_value=None),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=False),
+            patch("app.repositories.asset_cards.build_jobs.create_asset_card_build_job", return_value=None),
         ):
             with self.assertRaises(HTTPException) as raised:
                 main.create_asset_card_build_job(
@@ -527,9 +523,9 @@ class AssetCardJobApiTests(unittest.TestCase):
         cancel_event = threading.Event()
         cancel_event.set()
         with (
-            patch.object(main.db, "start_asset_card_build_job", return_value={"status": "running"}),
-            patch.object(main.db, "finish_asset_card_build_job") as finish,
-            patch.object(main.db, "upsert_asset_card") as save,
+            patch("app.repositories.asset_cards.build_jobs.start_asset_card_build_job", return_value={"status": "running"}),
+            patch("app.repositories.asset_cards.build_jobs.finish_asset_card_build_job") as finish,
+            patch("app.repositories.asset_cards.cards.upsert_asset_card") as save,
         ):
             main.run_asset_card_build_job(
                 job_id="job-cancelled",
@@ -560,12 +556,12 @@ class AssetCardJobApiTests(unittest.TestCase):
             return kwargs
 
         with (
-            patch.object(main.db, "start_asset_card_build_job", return_value={"status": "running"}),
-            patch.object(main.db, "update_asset_card_build_job", side_effect=record_progress),
-            patch.object(main.db, "upsert_asset_card", return_value={"asset_id": "asset-1"}),
-            patch.object(main.db, "finish_asset_card_build_job") as finish,
-            patch.object(main, "build_asset_card", side_effect=build_fixture),
-            patch.object(main, "capture_vulnerability_snapshot") as capture_snapshot,
+            patch("app.repositories.asset_cards.build_jobs.start_asset_card_build_job", return_value={"status": "running"}),
+            patch("app.repositories.asset_cards.build_jobs.update_asset_card_build_job", side_effect=record_progress),
+            patch("app.repositories.asset_cards.cards.upsert_asset_card", return_value={"asset_id": "asset-1"}),
+            patch("app.repositories.asset_cards.build_jobs.finish_asset_card_build_job") as finish,
+            patch("app.services.asset_card_builder.build_asset_card", side_effect=build_fixture),
+            patch("app.services.vulnerability_snapshots.capture_vulnerability_snapshot") as capture_snapshot,
         ):
             main.run_asset_card_build_job(
                 job_id="job-progress",
@@ -588,14 +584,14 @@ class AssetCardJobApiTests(unittest.TestCase):
         }
 
         with (
-            patch.object(main.db, "start_asset_card_build_job", return_value={"status": "running"}),
-            patch.object(main.db, "update_asset_card_build_job"),
-            patch.object(main.db, "upsert_asset_card", return_value={"asset_id": "existing-local-asset-id"}),
-            patch.object(main.db, "rebind_scan_postprocess_asset") as rebind,
-            patch.object(main.db, "finish_asset_card_build_job") as finish,
-            patch.object(main, "build_asset_card", return_value=card),
+            patch("app.repositories.asset_cards.build_jobs.start_asset_card_build_job", return_value={"status": "running"}),
+            patch("app.repositories.asset_cards.build_jobs.update_asset_card_build_job"),
+            patch("app.repositories.asset_cards.cards.upsert_asset_card", return_value={"asset_id": "existing-local-asset-id"}),
+            patch("app.repositories.scan_tasks.postprocess.rebind_scan_postprocess_asset") as rebind,
+            patch("app.repositories.asset_cards.build_jobs.finish_asset_card_build_job") as finish,
+            patch("app.services.asset_card_builder.build_asset_card", return_value=card),
             patch.object(main.CONTAINER.services.remediation, "reconcile_asset") as reconcile,
-            patch.object(main, "capture_vulnerability_snapshot") as capture_snapshot,
+            patch("app.services.vulnerability_snapshots.capture_vulnerability_snapshot") as capture_snapshot,
         ):
             main.run_asset_card_build_job(
                 job_id="job-repeat-scan",
@@ -640,14 +636,12 @@ class AssetCardBatchJobApiTests(unittest.TestCase):
             for index in range(1, 3)
         ]
         with (
-            patch.object(
-                main,
-                "require_mpvm",
+            patch("app.services.mpvm_session.require_mpvm",
                 return_value=(SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture")), "token"),
             ),
-            patch.object(main.db, "asset_card_exists", return_value=False),
-            patch.object(main.db, "create_asset_card_build_jobs", return_value=jobs, create=True),
-            patch.object(main, "run_asset_card_build_jobs", create=True),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=False),
+            patch("app.repositories.asset_cards.build_jobs.create_asset_card_build_jobs", return_value=jobs, create=True),
+            patch("app.services.asset_card_build_jobs.run_asset_card_build_jobs", create=True),
         ):
             response = self.post_batch(["asset-1", "asset-2"])
 
@@ -661,14 +655,12 @@ class AssetCardBatchJobApiTests(unittest.TestCase):
         ]
         create_jobs = MagicMock(return_value=jobs)
         with (
-            patch.object(
-                main,
-                "require_mpvm",
+            patch("app.services.mpvm_session.require_mpvm",
                 return_value=(SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture")), "token"),
             ),
-            patch.object(main.db, "asset_card_exists", return_value=False),
-            patch.object(main.db, "create_asset_card_build_jobs", create_jobs, create=True),
-            patch.object(main, "run_asset_card_build_jobs", create=True),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=False),
+            patch("app.repositories.asset_cards.build_jobs.create_asset_card_build_jobs", create_jobs, create=True),
+            patch("app.services.asset_card_build_jobs.run_asset_card_build_jobs", create=True),
         ):
             response = self.post_batch([" asset-1 ", "asset-2", "asset-1", "asset-2"])
 
@@ -684,15 +676,13 @@ class AssetCardBatchJobApiTests(unittest.TestCase):
         ]
         create_jobs = MagicMock(return_value=jobs)
         with (
-            patch.object(
-                main,
-                "require_mpvm",
+            patch("app.services.mpvm_session.require_mpvm",
                 return_value=(SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture")), "token"),
             ),
-            patch.object(main.db, "get_operation_by_idempotency_key", return_value=None),
-            patch.object(main.db, "asset_card_exists", side_effect=[False, True]),
-            patch.object(main.db, "create_asset_card_build_jobs", create_jobs, create=True),
-            patch.object(main, "run_asset_card_build_jobs", create=True),
+            patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=None),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", side_effect=[False, True]),
+            patch("app.repositories.asset_cards.build_jobs.create_asset_card_build_jobs", create_jobs, create=True),
+            patch("app.services.asset_card_build_jobs.run_asset_card_build_jobs", create=True),
         ):
             response = self.post_batch(["asset-1", "asset-2"])
 
@@ -714,16 +704,14 @@ class AssetCardBatchJobApiTests(unittest.TestCase):
         create_jobs = MagicMock(return_value=jobs)
         run_batch = MagicMock()
         with (
-            patch.object(
-                main,
-                "require_mpvm",
+            patch("app.services.mpvm_session.require_mpvm",
                 return_value=(SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture")), "token"),
             ),
-            patch.object(main.db, "get_operation_by_idempotency_key", side_effect=[None, batch_operation]),
-            patch.object(main.db, "asset_card_exists", return_value=False),
-            patch.object(main.db, "create_asset_card_build_jobs", create_jobs, create=True),
-            patch.object(main.db, "get_asset_card_build_job", side_effect=jobs),
-            patch.object(main, "run_asset_card_build_jobs", run_batch, create=True),
+            patch("app.repositories.operations.get_operation_by_idempotency_key", side_effect=[None, batch_operation]),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=False),
+            patch("app.repositories.asset_cards.build_jobs.create_asset_card_build_jobs", create_jobs, create=True),
+            patch("app.repositories.asset_cards.build_jobs.get_asset_card_build_job", side_effect=jobs),
+            patch("app.services.asset_card_build_jobs.run_asset_card_build_jobs", run_batch, create=True),
         ):
             first = self.post_batch(["asset-1", "asset-2"], headers={"X-Idempotency-Key": "batch-key"})
             second = self.post_batch(["asset-1", "asset-2"], headers={"X-Idempotency-Key": "batch-key"})
@@ -753,19 +741,15 @@ class AssetCardBatchJobApiTests(unittest.TestCase):
         create_jobs = MagicMock(return_value=None)
         run_batch = MagicMock()
         with (
-            patch.object(
-                main,
-                "require_mpvm",
+            patch("app.services.mpvm_session.require_mpvm",
                 return_value=(SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture")), "token"),
             ),
-            patch.object(main.db, "create_asset_card_build_jobs", create_jobs, create=True),
-            patch.object(
-                main.db,
-                "get_active_asset_card_build_job",
+            patch("app.repositories.asset_cards.build_jobs.create_asset_card_build_jobs", create_jobs, create=True),
+            patch("app.repositories.asset_cards.build_jobs.get_active_asset_card_build_job",
                 return_value={"job_id": "active-1", "status": "running"},
             ),
-            patch.object(main.db, "asset_card_exists", return_value=False),
-            patch.object(main, "run_asset_card_build_jobs", run_batch, create=True),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=False),
+            patch("app.services.asset_card_build_jobs.run_asset_card_build_jobs", run_batch, create=True),
         ):
             response = self.post_batch(["asset-1", "asset-2"])
 
@@ -810,7 +794,7 @@ class AssetCardBatchJobApiTests(unittest.TestCase):
             },
             daemon=True,
         )
-        with patch.object(main, "run_asset_card_build_job", side_effect=blocking_build):
+        with patch("app.services.asset_card_build_jobs.run_asset_card_build_job", side_effect=blocking_build):
             thread.start()
             try:
                 self.assertTrue(all_started.wait(timeout=2), "Two builds did not start concurrently")
@@ -839,7 +823,7 @@ class AssetCardBatchJobApiTests(unittest.TestCase):
         coordinator = getattr(main, "run_asset_card_build_jobs", None)
         self.assertTrue(callable(coordinator), "Batch coordinator run_asset_card_build_jobs is required")
 
-        with patch.object(main, "run_asset_card_build_job", side_effect=independent_build):
+        with patch("app.services.asset_card_build_jobs.run_asset_card_build_job", side_effect=independent_build):
             coordinator(
                 jobs=jobs,
                 auth=SimpleNamespace(api_url="https://fixture"),
@@ -857,11 +841,11 @@ class AssetCardBatchJobApiTests(unittest.TestCase):
         client = SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture"))
         job = {"job_id": "single-job", "asset_id": "asset-1", "status": "queued", "stage": "queued"}
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "get_active_asset_card_build_job", return_value=None),
-            patch.object(main.db, "asset_card_exists", return_value=False),
-            patch.object(main.db, "create_asset_card_build_job", return_value=job),
-            patch.object(main, "run_asset_card_build_job"),
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.asset_cards.build_jobs.get_active_asset_card_build_job", return_value=None),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=False),
+            patch("app.repositories.asset_cards.build_jobs.create_asset_card_build_job", return_value=job),
+            patch("app.services.asset_card_build_jobs.run_asset_card_build_job"),
         ):
             with patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": "operator"}):
                 result = TestClient(main.app).post(

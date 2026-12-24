@@ -11,6 +11,7 @@ def resolve_access_token(
     session: requests.Session,
     parse_response: Callable[[requests.Response, str], dict[str, Any]],
     error_type: type[RuntimeError],
+    *, on_grant: Callable[[dict[str, Any]], None] | None = None,
 ) -> str:
     """Resolve a supplied bearer token or perform the OAuth password grant."""
 
@@ -48,4 +49,6 @@ def resolve_access_token(
     token = data.get("access_token")
     if not token:
         raise error_type("OAuth response does not contain access_token.")
+    if on_grant:
+        on_grant(data)
     return str(token)

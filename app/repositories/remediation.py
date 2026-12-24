@@ -44,7 +44,19 @@ def _case(row: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _snapshot_revision(scope: str) -> int:
+    with connection.connect() as conn:
+        row = conn.execute("""
+            SELECT COALESCE(sum(CASE WHEN %s='coverage' THEN coverage ELSE remediation END),0) AS revision
+            FROM snapshot_revisions
+        """, (scope,)).fetchone()
+        return int(row["revision"]) if row else 0
+
+
 class RemediationRepository:
+    def snapshot_revision(self) -> int:
+        return _snapshot_revision("remediation")
+
     def asset_ids(self) -> list[str]:
         with connection.connect() as conn:
             rows = conn.execute("SELECT asset_id FROM asset_cards ORDER BY asset_id").fetchall()
@@ -869,6 +881,9 @@ class RemediationRepository:
 
 
 class CoverageRepository:
+    def snapshot_revision(self) -> int:
+        return _snapshot_revision("coverage")
+
     BASE_SQL = """WITH latest_operation AS (
             SELECT DISTINCT ON (subject_id) subject_id,status,operation_id FROM operations
             WHERE kind='asset_card_build' ORDER BY subject_id,created_at DESC

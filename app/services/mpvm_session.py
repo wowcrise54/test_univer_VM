@@ -6,32 +6,39 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 
+from ..core.ports import Provider, ServicesMpvmSessionPorts, unbound
 from ..mpvm_client import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
-from .main_host import host
+from ..mpvm_identity import current
+from . import personal_sessions
 
 if TYPE_CHECKING:
     from ..mpvm_client import MpVmClient
 
 
+ports: Provider[ServicesMpvmSessionPorts] = unbound
+
+
 def configure_session_from_env(*, force: bool = False) -> None:
+    deps = ports()
     api_url = os.getenv("MPVM_API_URL") or os.getenv("MP10_API_URL")
     if not api_url:
         return
     now = time.monotonic()
-    if not force and now < host.MPVM_ENV_CONNECT_RETRY_AFTER:
+    if not force and now < deps.state.MPVM_ENV_CONNECT_RETRY_AFTER:
         return
-    if not force and host.SESSION.client is not None and host.SESSION.access_token is not None:
+    if not force and deps.SESSION.client is not None and deps.SESSION.access_token is not None:
         return
-    with host.MPVM_ENV_CONNECT_LOCK:
+    with deps.MPVM_ENV_CONNECT_LOCK:
         now = time.monotonic()
-        if not force and now < host.MPVM_ENV_CONNECT_RETRY_AFTER:
+        if not force and now < deps.state.MPVM_ENV_CONNECT_RETRY_AFTER:
             return
-        if not force and host.SESSION.client is not None and host.SESSION.access_token is not None:
+        if not force and deps.SESSION.client is not None and deps.SESSION.access_token is not None:
             return
         _configure_session_from_env_unlocked()
 
 
 def _configure_session_from_env_unlocked() -> None:
+    deps = ports()
     api_url = os.getenv("MPVM_API_URL") or os.getenv("MP10_API_URL")
     if not api_url:
         return
@@ -63,21 +70,21 @@ def _configure_session_from_env_unlocked() -> None:
             verify_tls=verify_tls,
             timeout=float(os.getenv("MPVM_TIMEOUT") or os.getenv("MP10_TIMEOUT") or "120"),
         )
-        client = host.MpVmClient(auth)
-        host.SESSION.client = client
-        host.SESSION.access_token = client.ensure_access_token()
-        host.SESSION.api_url = normalized_api_url
-        host.SESSION.token_url = token_url
-        host.SESSION.username = auth.username
-        host.SESSION.verify_tls = auth.verify_tls
-        host.MPVM_ENV_CONNECT_RETRY_AFTER = 0.0
-        host.MPVM_ENV_CONNECT_ERROR = None
+        client = deps.MpVmClient(auth)
+        deps.SESSION.client = client
+        deps.SESSION.access_token = client.ensure_access_token()
+        deps.SESSION.api_url = normalized_api_url
+        deps.SESSION.token_url = token_url
+        deps.SESSION.username = auth.username
+        deps.SESSION.verify_tls = auth.verify_tls
+        deps.state.MPVM_ENV_CONNECT_RETRY_AFTER = 0.0
+        deps.state.MPVM_ENV_CONNECT_ERROR = None
     except Exception as exc:
-        host.SESSION.client = None
-        host.SESSION.access_token = None
-        host.MPVM_ENV_CONNECT_RETRY_AFTER = time.monotonic() + host.MPVM_ENV_CONNECT_BACKOFF_SECONDS
-        host.MPVM_ENV_CONNECT_ERROR = env_connect_error_message(exc)
-        host.log_exception("mpvm", "session.env_connect.failed")
+        deps.SESSION.client = None
+        deps.SESSION.access_token = None
+        deps.state.MPVM_ENV_CONNECT_RETRY_AFTER = time.monotonic() + deps.MPVM_ENV_CONNECT_BACKOFF_SECONDS
+        deps.state.MPVM_ENV_CONNECT_ERROR = env_connect_error_message(exc)
+        deps.log_exception("mpvm", "session.env_connect.failed")
 
 
 def env_connect_error_message(exc: Exception) -> str:
@@ -103,13 +110,24 @@ def env_connect_error_message(exc: Exception) -> str:
 
 
 def mpvm_session_connected() -> bool:
-    if not host.SESSION.client or not host.SESSION.access_token:
-        host.configure_session_from_env()
-    return host.SESSION.client is not None and host.SESSION.access_token is not None
+    principal = current.get()
+    if principal is not None:
+        return personal_sessions.read(principal) is not None
+    deps = ports()
+    if not deps.SESSION.client or not deps.SESSION.access_token:
+        deps.configure_session_from_env()
+    return deps.SESSION.client is not None and deps.SESSION.access_token is not None
 
 
 def require_mpvm() -> tuple[MpVmClient, str]:
-    host.mpvm_session_connected()
-    if not host.SESSION.client or not host.SESSION.access_token:
+    deps = ports()
+    principal = current.get()
+    if principal is not None:
+        auth = personal_sessions.read(principal)
+        if auth is None or not auth.access_token:
+            raise personal_sessions.ReconnectRequired()
+        return deps.MpVmClient(auth), auth.access_token
+    deps.mpvm_session_connected()
+    if not deps.SESSION.client or not deps.SESSION.access_token:
         raise HTTPException(status_code=409, detail="MP VM connection is not configured. Connect first.")
-    return host.SESSION.client, host.SESSION.access_token
+    return deps.SESSION.client, deps.SESSION.access_token

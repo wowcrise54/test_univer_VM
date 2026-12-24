@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_for_futures
 from typing import Any
+
+from ..mpvm_lanes import WorkloadExecutor, run_in_lane
 
 
 class CancellationRegistry:
@@ -55,18 +59,20 @@ class OperationRunner:
 
     def start(self) -> None:
         with self._lock:
+            if self._closed and any(not task.done() for task in self._futures):
+                raise RuntimeError("Previous operations are still running")
             self._closed = False
 
     def submit(self, queue: str, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
         with self._lock:
             if self._closed:
-                self._closed = False
+                raise RuntimeError("Operation runner is shutting down")
             executor = self._executors.get(queue)
             if executor is None:
                 workers = max(1, self._worker_limits.get(queue, 1))
-                executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=queue)
+                executor = WorkloadExecutor(max_workers=workers, thread_name_prefix=queue)
                 self._executors[queue] = executor
-            future = executor.submit(function, *args, **kwargs)
+            future = executor.submit(run_in_lane, queue, function, *args, **kwargs)
             self._futures.add(future)
         future.add_done_callback(self._forget)
         return future
@@ -79,11 +85,46 @@ class OperationRunner:
         with self._lock:
             return sum(not future.done() for future in self._futures)
 
-    def shutdown(self, *, wait: bool = False) -> None:
-        self.cancellations.cancel_all()
+    def shutdown(self, *, wait: bool = False, timeout: float | None = None) -> None:
         with self._lock:
+            pending = tuple(self._futures)
             executors = list(self._executors.values())
             self._executors.clear()
             self._closed = True
+        self.cancellations.cancel_all()
         for executor in executors:
-            executor.shutdown(wait=wait, cancel_futures=True)
+            executor.shutdown(wait=wait and timeout is None, cancel_futures=True)
+        if wait and timeout is not None:
+            running = [task for task in pending if not task.done()]
+            if running and wait_for_futures(running, timeout=timeout).not_done:
+                raise TimeoutError("Operations still active, retaining database resources")
+
+
+class EmbeddedJobs:
+    """Single-process fallback using the same queue and handlers as external workers."""
+
+    def __init__(self, runner: OperationRunner) -> None:
+        self._runner = runner
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._futures: dict[str, Future[Any]] = {}
+
+    def start(self) -> None:
+        if os.getenv("MPVM_EXTERNAL_WORKERS") == "1":
+            return
+        from ..services.job_runtime import run
+
+        with self._lock:
+            if self._stop.is_set():
+                self._stop = threading.Event()
+                self._futures.clear()
+            for role in ("scheduler", "worker"):
+                task = self._futures.get(role)
+                if task is None or task.done():
+                    self._futures[role] = self._runner.submit(
+                        f"runtime-{role}", run, role, self._stop
+                    )
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop.set()

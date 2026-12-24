@@ -1,0 +1,38 @@
+# docker compose -f docker-compose.yml -f compose.workers.yml up
+services:
+  mpvm-client:
+    environment:
+      MPVM_EXTERNAL_WORKERS: "1"
+
+  scheduler: &background
+    scale: 2
+    build: .
+    command: ["python", "-m", "app.background", "scheduler"]
+    environment:
+      MPVM_RUNTIME_HEARTBEAT_SECONDS: "${MPVM_RUNTIME_HEARTBEAT_SECONDS:-10}"
+      MPVM_GLOBAL_REQUEST_LIMIT: "${MPVM_GLOBAL_REQUEST_LIMIT:-20}"
+      MPVM_ADMISSION_TIMEOUT_SECONDS: "${MPVM_ADMISSION_TIMEOUT_SECONDS:-60}"
+      MPVM_SLOW_REQUEST_SECONDS: "${MPVM_SLOW_REQUEST_SECONDS:-15}"
+      MPVM_RUNTIME_WARNING_SECONDS: "${MPVM_RUNTIME_WARNING_SECONDS:-30}"
+      MPVM_RUNTIME_RECOVERY_SECONDS: "${MPVM_RUNTIME_RECOVERY_SECONDS:-60}"
+      MPVM_STALL_SWEEP_SECONDS: "${MPVM_STALL_SWEEP_SECONDS:-1800}"
+      MPVM_STALL_ASSESSMENT_SECONDS: "${MPVM_STALL_ASSESSMENT_SECONDS:-1800}"
+      MPVM_STALL_REMEDIATION_SECONDS: "${MPVM_STALL_REMEDIATION_SECONDS:-1800}"
+      MPVM_STALL_BACKFILL_SECONDS: "${MPVM_STALL_BACKFILL_SECONDS:-1800}"
+      MPVM_STALL_AUDIT_RETENTION_SECONDS: "${MPVM_STALL_AUDIT_RETENTION_SECONDS:-1800}"
+      MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
+    restart: unless-stopped
+    stop_grace_period: 45s
+    depends_on:
+      mpvm-client:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.background", "health"]
+      interval: 10s
+      timeout: 8s
+      retries: 3
+      start_period: 30s
+
+  worker:
+    <<: *background
+    command: ["python", "-m", "app.background", "worker"]

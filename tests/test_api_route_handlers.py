@@ -16,7 +16,7 @@ import pytest
 import requests
 from fastapi.testclient import TestClient
 
-from app import auth, db, main
+from app import auth, main
 from app.mpvm_client import MpVmApiError
 
 ADMIN = {"id": 1, "username": "admin", "display_name": "Admin", "role": "admin", "is_active": True}
@@ -31,14 +31,14 @@ def client():
 @pytest.fixture
 def repo():
     repository = MagicMock(name="AUTOMATION_REPOSITORY")
-    with patch.object(main, "AUTOMATION_REPOSITORY", repository):
+    with patch.object(main.runtime, "AUTOMATION_REPOSITORY", repository):
         yield repository
 
 
 @pytest.fixture
 def service():
     automation_service = MagicMock(name="automation_service")
-    with patch.object(main, "get_automation_service", return_value=automation_service):
+    with patch.object(main.runtime, "get_automation_service", return_value=automation_service):
         yield automation_service
 
 
@@ -154,7 +154,7 @@ def test_run_detail_cancel_and_retry(client, repo, service):
         "run_id": "run-1",
         "steps": [{"child_operation_id": None}, {"child_operation_id": "child-1"}, {"child_operation_id": "child-2"}],
     }
-    with patch.object(db, "get_operation", return_value={"can_cancel": True}), patch.object(main, "cancel_operation") as cancel:
+    with patch("app.repositories.operations.get_operation", return_value={"can_cancel": True}), patch("app.api.operations.cancel_operation") as cancel:
         result = client.post("/api/automations/runs/run-1/cancel")
     assert result.status_code == 200
     cancel.assert_called_once_with("child-1")  # only the first cancellable child is cancelled
@@ -186,7 +186,7 @@ def test_notifications(client, repo):
 @pytest.fixture
 def container():
     fake = MagicMock(name="CONTAINER")
-    with patch.object(main, "CONTAINER", fake):
+    with patch.object(main.runtime, "CONTAINER", fake):
         yield fake
 
 
@@ -214,42 +214,42 @@ def test_operation_detail_and_saved_views(client, container):
     container.repositories.operations.saved_views.return_value = [{"id": 1}]
     assert client.get("/api/saved-views?route=/operations").json() == {"rows": [{"id": 1}]}
 
-    with patch.object(db, "save_view", return_value={"id": 2}) as save:
+    with patch("app.repositories.saved_views.save_view", return_value={"id": 2}) as save:
         assert client.post("/api/saved-views", json={"route": " /operations ", "name": " Mine ", "filters": {"q": "x"}}).json() == {"id": 2}
     save.assert_called_once_with("/operations", "Mine", {"q": "x"})
 
-    with patch.object(db, "delete_saved_view", return_value=True):
+    with patch("app.repositories.saved_views.delete_saved_view", return_value=True):
         assert client.delete("/api/saved-views/2").json() == {"id": 2, "deleted": True}
-    with patch.object(db, "delete_saved_view", return_value=False):
+    with patch("app.repositories.saved_views.delete_saved_view", return_value=False):
         assert client.delete("/api/saved-views/2").status_code == 404
 
 
 @pytest.mark.parametrize(
     ("kind", "handler"),
     [
-        ("asset_card_build", "cancel_asset_card_build_job"),
-        ("passport_detail_sync", "cancel_vulnerability_passport_detail_job"),
-        ("passport_catalog_refresh", "cancel_vulnerability_passport_refresh_job"),
-        ("scan_postprocess", "cancel_scan_postprocess_run"),
+        ("asset_card_build", "app.api.asset_cards.cancel_asset_card_build_job"),
+        ("passport_detail_sync", "app.api.passports.cancel_vulnerability_passport_detail_job"),
+        ("passport_catalog_refresh", "app.api.passports.cancel_vulnerability_passport_refresh_job"),
+        ("scan_postprocess", "app.services.scan_postprocess.cancel_scan_postprocess_run"),
     ],
 )
 def test_cancel_operation_dispatches_by_kind(client, container, kind, handler):
     operation = {"operation_id": "op-1", "kind": kind, "source_id": "src-1", "can_cancel": True}
-    with patch.object(db, "get_operation", return_value=operation), patch.object(main, handler) as cancel:
+    with patch("app.repositories.operations.get_operation", return_value=operation), patch(handler) as cancel:
         assert client.post("/api/operations/op-1/cancel").status_code == 200
     cancel.assert_called_once_with("src-1")
 
 
 def test_cancel_operation_edge_cases(client, container):
-    with patch.object(db, "get_operation", return_value=None):
+    with patch("app.repositories.operations.get_operation", return_value=None):
         assert client.post("/api/operations/op-1/cancel").status_code == 404
 
     finished = {"operation_id": "op-1", "kind": "scan_postprocess", "source_id": "s", "can_cancel": False}
-    with patch.object(db, "get_operation", return_value=finished):
+    with patch("app.repositories.operations.get_operation", return_value=finished):
         assert client.post("/api/operations/op-1/cancel").json() == finished
 
     automation = {"operation_id": "op-1", "kind": "automation_run", "source_id": "run-9", "can_cancel": True}
-    with patch.object(db, "get_operation", return_value=automation), patch("app.api.operations.cancel_automation_run") as cancel_run:
+    with patch("app.repositories.operations.get_operation", return_value=automation), patch("app.api.operations.cancel_automation_run") as cancel_run:
         assert client.post("/api/operations/op-1/cancel").status_code == 200
     cancel_run.assert_called_once_with("run-9")
 
@@ -271,9 +271,9 @@ def test_cancel_bulk_refresh_cancels_children_and_marks_cancelling(client, conta
         return operation if operation_id == "op-1" else children[operation_id]
 
     with (
-        patch.object(db, "get_operation", side_effect=fake_get),
-        patch.object(db, "register_operation") as register,
-        patch.object(main, "cancel_operation") as cancel_child,
+        patch("app.repositories.operations.get_operation", side_effect=fake_get),
+        patch("app.repositories.operations.register_operation") as register,
+        patch("app.api.operations.cancel_operation") as cancel_child,
     ):
         assert client.post("/api/operations/op-1/cancel").status_code == 200
     container.operation_runner.cancellations.cancel.assert_called_once_with("asset-card-bulk-refresh", "bulk-1")
@@ -284,31 +284,31 @@ def test_cancel_bulk_refresh_cancels_children_and_marks_cancelling(client, conta
 def test_retry_operation_branches(client, container):
     base = {"operation_id": "op-1", "can_retry": True, "request": {}}
 
-    with patch.object(db, "get_operation_by_idempotency_key", return_value={"operation_id": "old"}):
+    with patch("app.repositories.operations.get_operation_by_idempotency_key", return_value={"operation_id": "old"}):
         replay = client.post("/api/operations/op-1/retry", headers={"X-Idempotency-Key": "k"})
     assert replay.json() == {"operation": {"operation_id": "old"}, "idempotent_replay": True}
 
-    with patch.object(db, "get_operation_by_idempotency_key", return_value=None):
-        with patch.object(db, "get_operation", return_value=None):
+    with patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=None):
+        with patch("app.repositories.operations.get_operation", return_value=None):
             assert client.post("/api/operations/op-1/retry").status_code == 404
-        with patch.object(db, "get_operation", return_value={**base, "can_retry": False, "kind": "x"}):
+        with patch("app.repositories.operations.get_operation", return_value={**base, "can_retry": False, "kind": "x"}):
             assert client.post("/api/operations/op-1/retry").json()["detail"]["code"] == "OPERATION_NOT_RETRYABLE"
-        with patch.object(db, "get_operation", return_value={**base, "kind": "something_else"}):
+        with patch("app.repositories.operations.get_operation", return_value={**base, "kind": "something_else"}):
             assert client.post("/api/operations/op-1/retry").status_code == 409
 
-        with patch.object(db, "get_operation", return_value={**base, "kind": "passport_detail_sync"}):
+        with patch("app.repositories.operations.get_operation", return_value={**base, "kind": "passport_detail_sync"}):
             assert client.post("/api/operations/op-1/retry").json()["detail"]["code"] == "RETRY_CONTEXT_MISSING"
 
         passport = {**base, "kind": "passport_detail_sync", "request": {"pdql": "select()"}}
-        with patch.object(db, "get_operation", return_value=passport), patch.object(main, "query_vulnerability_passports", return_value={"detail_job": None}):
+        with patch("app.repositories.operations.get_operation", return_value=passport), patch("app.api.passports.query_vulnerability_passports", return_value={"detail_job": None}):
             assert client.post("/api/operations/op-1/retry").json()["detail"]["code"] == "RETRY_NOT_REQUIRED"
 
         container.operation_runner = MagicMock()
         with (
-            patch.object(db, "get_operation", return_value=passport),
-            patch.object(main, "query_vulnerability_passports", return_value={"detail_job": {"job_id": "new-1"}}),
-            patch.object(db, "sync_operations_from_sources"),
-            patch.object(db, "set_operation_retry", return_value={"operation_id": "new-1"}) as set_retry,
+            patch("app.repositories.operations.get_operation", return_value=passport),
+            patch("app.api.passports.query_vulnerability_passports", return_value={"detail_job": {"job_id": "new-1"}}),
+            patch("app.repositories.operations.sync_operations_from_sources"),
+            patch("app.repositories.operations.set_operation_retry", return_value={"operation_id": "new-1"}) as set_retry,
         ):
             done = client.post("/api/operations/op-1/retry", headers={"X-Idempotency-Key": "k2"})
         assert done.status_code == 202 and done.json() == {"operation": {"operation_id": "new-1"}, "retry_of": "op-1"}
@@ -318,33 +318,33 @@ def test_retry_operation_branches(client, container):
 def test_retry_asset_card_build_and_automation_run(client, container, repo, service):
     card = {"operation_id": "op-1", "can_retry": True, "kind": "asset_card_build", "request": {"asset_id": "a1"}}
     with (
-        patch.object(db, "get_operation_by_idempotency_key", return_value=None),
-        patch.object(db, "get_operation", return_value=card),
-        patch.object(main, "create_asset_card_build_job", return_value={"job": {"job_id": "job-2"}}),
-        patch.object(db, "sync_operations_from_sources"),
-        patch.object(db, "set_operation_retry", return_value=None),
-        patch.object(db, "get_operation", side_effect=[card, {"operation_id": "job-2"}]),
+        patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=None),
+        patch("app.repositories.operations.get_operation", return_value=card),
+        patch("app.api.asset_cards.create_asset_card_build_job", return_value={"job": {"job_id": "job-2"}}),
+        patch("app.repositories.operations.sync_operations_from_sources"),
+        patch("app.repositories.operations.set_operation_retry", return_value=None),
+        patch("app.repositories.operations.get_operation", side_effect=[card, {"operation_id": "job-2"}]),
     ):
         assert client.post("/api/operations/op-1/retry").json()["operation"] == {"operation_id": "job-2"}
 
     run = {"operation_id": "op-2", "can_retry": True, "kind": "automation_run", "source_id": "run-1"}
-    with patch.object(db, "get_operation_by_idempotency_key", return_value=None), patch.object(db, "get_operation", return_value=run):
+    with patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=None), patch("app.repositories.operations.get_operation", return_value=run):
         repo.get_run.return_value = None
         assert client.post("/api/operations/op-2/retry").json()["detail"]["code"] == "RETRY_CONTEXT_MISSING"
         repo.get_run.return_value = {"runbook_id": "r1"}
         service.start_run.return_value = {"run_id": "run-2"}
-        with patch.object(db, "sync_operations_from_sources"), patch.object(db, "set_operation_retry", return_value={"operation_id": "run-2"}):
+        with patch("app.repositories.operations.sync_operations_from_sources"), patch("app.repositories.operations.set_operation_retry", return_value={"operation_id": "run-2"}):
             assert client.post("/api/operations/op-2/retry").status_code == 202
 
 
 def test_operation_diagnostics_archive(client, tmp_path):
-    with patch.object(db, "get_operation", return_value=None):
+    with patch("app.repositories.operations.get_operation", return_value=None):
         assert client.get("/api/operations/op-1/diagnostics").status_code == 404
 
     archive = tmp_path / "diag.zip"
     archive.write_bytes(b"PK")
     with (
-        patch.object(db, "get_operation", return_value={"operation_id": "op-1"}),
+        patch("app.repositories.operations.get_operation", return_value={"operation_id": "op-1"}),
         patch("app.api.operations.build_operation_diagnostic_archive", return_value=archive),
     ):
         response = client.get("/api/operations/op-1/diagnostics")
@@ -373,10 +373,10 @@ def refresh_repo():
 
 
 def test_passport_refresh_job_creation_guards(client, container, refresh_repo):
-    with patch.object(main, "require_mpvm", return_value=(MagicMock(), "t")):
-        with patch.object(db, "get_active_vulnerability_passport_detail_job", return_value={"job_id": "d1"}):
+    with patch("app.services.mpvm_session.require_mpvm", return_value=(MagicMock(), "t")):
+        with patch("app.repositories.passports.detail_jobs.get_active_vulnerability_passport_detail_job", return_value={"job_id": "d1"}):
             assert client.post("/api/vulnerability-passports/refresh-jobs").status_code == 409
-        with patch.object(db, "get_active_vulnerability_passport_detail_job", return_value=None):
+        with patch("app.repositories.passports.detail_jobs.get_active_vulnerability_passport_detail_job", return_value=None):
             refresh_repo.create.side_effect = psycopg.errors.UniqueViolation("busy")
             refresh_repo.latest.return_value = {"operation_id": "p0"}
             busy = client.post("/api/vulnerability-passports/refresh-jobs")
@@ -408,10 +408,10 @@ def test_passport_refresh_job_read_and_cancel(client, container, refresh_repo):
 
 
 def test_passport_trending_refresh_maps_errors(client):
-    with patch.object(main, "require_mpvm", return_value=(MagicMock(), "t")):
-        with patch.object(main, "sync_trending_vulnerability_passports", return_value={"saved": 3}):
+    with patch("app.services.mpvm_session.require_mpvm", return_value=(MagicMock(), "t")):
+        with patch("app.services.vulnerability_passport_jobs.sync_trending_vulnerability_passports", return_value={"saved": 3}):
             assert client.post("/api/vulnerability-passports/trending/refresh").json() == {"saved": 3}
-        with patch.object(main, "sync_trending_vulnerability_passports", side_effect=requests.ConnectionError("down")):
+        with patch("app.services.vulnerability_passport_jobs.sync_trending_vulnerability_passports", side_effect=requests.ConnectionError("down")):
             assert client.post("/api/vulnerability-passports/trending/refresh").status_code >= 400
 
 
@@ -421,22 +421,22 @@ def test_passport_local_list_and_detail_jobs(client, container):
     container.services.passports.list.side_effect = ValueError("bad sort")
     assert client.get("/api/vulnerability-passports/local?sort_by=x").status_code == 422
 
-    with patch.object(db, "get_active_vulnerability_passport_detail_job", return_value=None):
+    with patch("app.repositories.passports.detail_jobs.get_active_vulnerability_passport_detail_job", return_value=None):
         assert client.get("/api/vulnerability-passports/detail-jobs/active").json() == {"job": None}
-    with patch.object(db, "get_vulnerability_passport_detail_job", return_value=None):
+    with patch("app.repositories.passports.detail_jobs.get_vulnerability_passport_detail_job", return_value=None):
         assert client.get("/api/vulnerability-passports/detail-jobs/j1").status_code == 404
         assert client.post("/api/vulnerability-passports/detail-jobs/j1/cancel").status_code == 404
-    with patch.object(db, "get_vulnerability_passport_detail_job", return_value={"job_id": "j1", "status": "running"}):
+    with patch("app.repositories.passports.detail_jobs.get_vulnerability_passport_detail_job", return_value={"job_id": "j1", "status": "running"}):
         assert client.get("/api/vulnerability-passports/detail-jobs/j1").json()["job_id"] == "j1"
-        with patch.object(db, "request_vulnerability_passport_detail_job_cancel", return_value={"job_id": "j1", "status": "cancelling"}):
+        with patch("app.repositories.passports.detail_jobs.request_vulnerability_passport_detail_job_cancel", return_value={"job_id": "j1", "status": "cancelling"}):
             assert client.post("/api/vulnerability-passports/detail-jobs/j1/cancel").json()["status"] == "cancelling"
     done = {"job_id": "j1", "status": "completed"}
-    with patch.object(db, "get_vulnerability_passport_detail_job", return_value=done):
+    with patch("app.repositories.passports.detail_jobs.get_vulnerability_passport_detail_job", return_value=done):
         assert client.post("/api/vulnerability-passports/detail-jobs/j1/cancel").json() == done
 
 
 def test_passport_detail_fetch_update_delete(client, container):
-    with patch.object(db, "list_asset_card_links_for_vulnerability_passport", return_value=[{"asset_id": "a"}]):
+    with patch("app.repositories.asset_cards.passport_links.list_asset_card_links_for_vulnerability_passport", return_value=[{"asset_id": "a"}]):
         assert client.get("/api/vulnerability-passports/p1/asset-links").json()["rows"] == [{"asset_id": "a"}]
 
     container.services.passports.get.return_value = {"raw_detail": {"id": "p1"}}
@@ -445,27 +445,27 @@ def test_passport_detail_fetch_update_delete(client, container):
     container.services.passports.get.return_value = None
     mp_client = MagicMock()
     mp_client.get_vulnerability_passport.return_value = {"id": "p1"}
-    with patch.object(main, "require_mpvm", return_value=(mp_client, "t")), patch.object(db, "upsert_vulnerability_passport_detail", return_value={"saved": True}):
+    with patch("app.services.mpvm_session.require_mpvm", return_value=(mp_client, "t")), patch("app.repositories.passports.details.upsert_vulnerability_passport_detail", return_value={"saved": True}):
         fetched = client.get("/api/vulnerability-passports/p1").json()
         assert fetched["source"] == "mpvm" and fetched["passport"] == {"saved": True}
         mp_client.get_vulnerability_passport.side_effect = MpVmApiError("boom")
         assert client.get("/api/vulnerability-passports/p1").status_code >= 400
 
-    with patch.object(db, "get_vulnerability_passport", return_value=None):
+    with patch("app.repositories.passports.catalog.get_vulnerability_passport", return_value=None):
         assert client.put("/api/vulnerability-passports/p1").status_code == 404
     mp_client.get_vulnerability_passport.side_effect = None
     with (
-        patch.object(db, "get_vulnerability_passport", return_value={"id": "p1"}),
-        patch.object(main, "require_mpvm", return_value=(mp_client, "t")),
-        patch.object(db, "upsert_vulnerability_passport_detail", return_value={"saved": True}),
+        patch("app.repositories.passports.catalog.get_vulnerability_passport", return_value={"id": "p1"}),
+        patch("app.services.mpvm_session.require_mpvm", return_value=(mp_client, "t")),
+        patch("app.repositories.passports.details.upsert_vulnerability_passport_detail", return_value={"saved": True}),
     ):
         assert client.put("/api/vulnerability-passports/p1").json()["updated"] is True
         mp_client.get_vulnerability_passport.side_effect = requests.Timeout("slow")
         assert client.put("/api/vulnerability-passports/p1").status_code >= 400
 
-    with patch.object(db, "delete_vulnerability_passport", return_value=True):
+    with patch("app.repositories.passports.catalog.delete_vulnerability_passport", return_value=True):
         assert client.delete("/api/vulnerability-passports/p1").json() == {"id": "p1", "deleted": True}
-    with patch.object(db, "delete_vulnerability_passport", return_value=False):
+    with patch("app.repositories.passports.catalog.delete_vulnerability_passport", return_value=False):
         assert client.delete("/api/vulnerability-passports/p1").status_code == 404
 
 

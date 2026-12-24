@@ -128,15 +128,15 @@ def test_startup_stages_retry_database_errors_instead_of_checkpointing(stage, mo
             "total_cards": 0, "indexed_cards": 0,
             "software_inventory_total_cards": 0, "software_inventory_indexed_cards": 0,
         }])
-        monkeypatch.setattr(main.db, "asset_card_search_index_coverage", operation)
-        monkeypatch.setattr(main, "ASSET_SEARCH_BACKFILL_RUNNING", False)
+        monkeypatch.setattr("app.repositories.asset_cards.cache.asset_card_search_index_coverage", operation)
+        monkeypatch.setattr("app.services.asset_search_backfill.submit_singleton", Mock(side_effect=AssertionError))
     else:
         operation = Mock(side_effect=[failure, []])
-        monkeypatch.setattr(main, "SESSION", SimpleNamespace(client=object(), access_token="test"))
-        monkeypatch.setattr(main.db, "list_pending_asset_refresh_task_cleanups", operation)
-        monkeypatch.setattr(main.db, "list_pending_docker_group_cleanups", lambda: [])
-        monkeypatch.setattr(main.db, "list_resumable_scan_postprocess_runs", lambda: [])
-    selected = [step for step in database_startup_steps(main) if step[0] == stage]
+        monkeypatch.setattr(main.runtime, "SESSION", SimpleNamespace(client=object(), access_token="test"))
+        monkeypatch.setattr("app.repositories.scan_tasks.postprocess.list_pending_asset_refresh_task_cleanups", operation)
+        monkeypatch.setattr("app.repositories.scan_tasks.postprocess.list_pending_docker_group_cleanups", lambda: [])
+        monkeypatch.setattr("app.repositories.scan_tasks.postprocess.list_resumable_scan_postprocess_runs", lambda: [])
+    selected = [step for step in database_startup_steps(main.runtime) if step[0] == stage]
     recovery = coordinator(lambda: True, selected)
     assert recovery.check()["ready"] is False
     assert recovery.check()["ready"] is True
@@ -225,7 +225,7 @@ def test_passport_scheduler_starts_only_after_database_and_job_recovery():
     from app import main
     from app.services.startup import database_startup_steps
 
-    stages = database_startup_steps(main)
+    stages = database_startup_steps(main.runtime)
     names = [name for name, _ in stages]
     assert names[-1] == "passport_sync_scheduler"
     assert names.index("passport_jobs") < names.index("passport_sync_scheduler")
@@ -259,8 +259,8 @@ def test_shutdown_stops_passport_scheduler_before_operation_runner(monkeypatch):
 
     calls = []
     monkeypatch.setattr(main.PASSPORT_SYNC_SCHEDULER, "stop", lambda: calls.append("scheduler"))
-    monkeypatch.setattr(main, "AUTOMATION_SERVICE", None)
-    monkeypatch.setattr(main, "CONTAINER", SimpleNamespace(
+    monkeypatch.setattr(main.runtime, "AUTOMATION_SERVICE", None)
+    monkeypatch.setattr(main.runtime, "CONTAINER", SimpleNamespace(
         database_recovery=SimpleNamespace(stop=Mock()),
         shutdown=lambda: calls.append("runner"),
         operation_runner=SimpleNamespace(active_count=lambda: 0),

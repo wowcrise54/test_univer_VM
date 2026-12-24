@@ -476,13 +476,13 @@ export function GlobalSearch({ onNavigate, permissions }) {
           const data = await api(`/api/search?${params}`, {
             signal: controller.signal,
           });
-          if (requestId === requestRef.current) {
+          if (!controller.signal.aborted && requestId === requestRef.current) {
             setResults(data?.items || []);
             setNext(data?.next_cursor || null);
             if (listRef.current) listRef.current.scrollTop = 0;
           }
         } catch (cause) {
-          if (requestId === requestRef.current) {
+          if (!controller.signal.aborted && requestId === requestRef.current) {
             setResults([]);
             setError(
               cause.operatorMessage ||
@@ -491,13 +491,13 @@ export function GlobalSearch({ onNavigate, permissions }) {
             );
           }
         } finally {
-          if (requestId === requestRef.current) setLoading(false);
+          if (!controller.signal.aborted && requestId === requestRef.current)
+            setLoading(false);
         }
       },
       cursor ? 0 : 250,
     );
     return () => {
-      requestRef.current++;
       controller.abort();
       window.clearTimeout(timer);
     };

@@ -37,9 +37,9 @@ def test_precheck_persists_requested_successful_and_false_targets() -> None:
     }
 
     with (
-        patch.object(main.db, "get_scan_task", return_value={"payload": payload}),
-        patch.object(main.db, "record_scan_task"),
-        patch.object(main.db, "update_scan_task_status") as update_status,
+        patch("app.repositories.scan_tasks.tasks.get_scan_task", return_value={"payload": payload}),
+        patch("app.repositories.scan_tasks.tasks.record_scan_task"),
+        patch("app.repositories.scan_tasks.tasks.update_scan_task_status") as update_status,
     ):
         result = main.run_precheck_for_scanner_task(
             client=client,
@@ -70,9 +70,9 @@ def test_retry_false_precheck_only_requests_previous_false_targets() -> None:
         },
     }
     with (
-        patch.object(main.db, "get_scan_task", return_value=source),
-        patch.object(main.db, "record_scan_task") as record,
-        patch.object(main.db, "update_scan_task_status"),
+        patch("app.repositories.scan_tasks.tasks.get_scan_task", return_value=source),
+        patch("app.repositories.scan_tasks.tasks.record_scan_task") as record,
+        patch("app.repositories.scan_tasks.tasks.update_scan_task_status"),
     ):
         result = main.run_false_targets_precheck(
             client=client, token="token", source_precheck_task_id="precheck-1",
@@ -96,8 +96,8 @@ def test_scanner_task_results_returns_all_jobs_and_detects_precheck() -> None:
         }
     ]
     with (
-        patch.object(main.db, "get_scan_task", return_value={"name": "Precheck", "status": "started"}),
-        patch.object(main, "require_mpvm", return_value=(client, "token")),
+        patch("app.repositories.scan_tasks.tasks.get_scan_task", return_value={"name": "Precheck", "status": "started"}),
+        patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
     ):
         result = main.scanner_task_results("task-1")
 
@@ -114,8 +114,8 @@ def test_scanner_task_results_returns_empty_when_task_has_no_runs() -> None:
     client = MagicMock()
     client.get_task_runs.return_value = []
     with (
-        patch.object(main.db, "get_scan_task", return_value={"name": "Audit", "status": "created"}),
-        patch.object(main, "require_mpvm", return_value=(client, "token")),
+        patch("app.repositories.scan_tasks.tasks.get_scan_task", return_value={"name": "Audit", "status": "created"}),
+        patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
     ):
         result = main.scanner_task_results("task-1")
 
@@ -330,12 +330,12 @@ class ScanPostprocessClientTests(unittest.TestCase):
         client.session.close()
 
     def test_delete_impl_removes_local_task_when_remote_task_is_missing(self):
+        client = MagicMock()
         with (
-            patch.object(main, "require_mpvm", return_value=(MagicMock(), "token")),
-            patch.object(main.db, "delete_scan_task") as delete_local,
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
             patch.object(main.CONTAINER.services.scanner_task_folders, "unassign_task"),
         ):
-            client, _token = main.require_mpvm()
             client.delete_scanner_task.return_value = {
                 "id": "task-gone", "mode": "delete_v3", "alreadyDeleted": True,
             }
@@ -348,8 +348,8 @@ class ScanPostprocessClientTests(unittest.TestCase):
 
     def test_delete_impl_can_remove_local_task_without_contacting_mpvm(self):
         with (
-            patch.object(main, "require_mpvm") as require_mpvm,
-            patch.object(main.db, "delete_scan_task") as delete_local,
+            patch("app.services.mpvm_session.require_mpvm") as require_mpvm,
+            patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
             patch.object(main.CONTAINER.services.scanner_task_folders, "unassign_task"),
         ):
             result = main.delete_scanner_task_impl(
@@ -364,8 +364,8 @@ class ScanPostprocessClientTests(unittest.TestCase):
         client = MagicMock()
         client.list_remote_scanner_tasks.return_value = {"items": []}
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "delete_scan_task") as delete_local,
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
             patch.object(main.CONTAINER.services.scanner_task_folders, "unassign_task"),
         ):
             result = main.delete_scanner_task_impl(
@@ -382,8 +382,8 @@ class ScanPostprocessClientTests(unittest.TestCase):
         client.list_remote_scanner_tasks.return_value = {"items": [{"id": "task-1"}]}
         client.delete_scanner_task.return_value = {"id": "task-1", "mode": "delete_v3"}
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "delete_scan_task") as delete_local,
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
             patch.object(main.CONTAINER.services.scanner_task_folders, "unassign_task"),
         ):
             result = main.delete_scanner_task_impl(
@@ -400,8 +400,8 @@ class ScanPostprocessClientTests(unittest.TestCase):
         client.list_remote_scanner_tasks.side_effect = [first_page, {"items": [{"id": "task-target"}]}]
         client.delete_scanner_task.return_value = {"id": "task-target", "mode": "delete_v3"}
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "delete_scan_task"),
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.tasks.delete_scan_task"),
             patch.object(main.CONTAINER.services.scanner_task_folders, "unassign_task"),
         ):
             result = main.delete_scanner_task_impl(
@@ -416,8 +416,8 @@ class ScanPostprocessClientTests(unittest.TestCase):
         client = MagicMock()
         client.list_remote_scanner_tasks.side_effect = mpvm_client.MpVmApiError("temporary failure")
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "delete_scan_task") as delete_local,
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
         ):
             with self.assertRaises(HTTPException) as raised:
                 main.delete_scanner_task_impl(
@@ -505,7 +505,7 @@ class ScanAssetResolutionTests(unittest.TestCase):
     def test_exact_ip_from_successful_job_does_not_require_update_time(self):
         record = {"AssetId": "11111111-1111-1111-1111-111111111111", "IpAddress": "10.0.0.1"}
         client = MagicMock()
-        with patch.object(main, "query_scanned_asset_records", return_value=[record]):
+        with patch("app.mpvm.scan_results.query_scanned_asset_records", return_value=[record]):
             assets, error = main.resolve_scanned_target_once(
                 client=client,
                 token="token",
@@ -573,8 +573,8 @@ class ScanAssetProcessingOrderTests(unittest.TestCase):
         empty = ({"status": "empty", "vulnerabilities_count": 0}, None)
         ready = ({"status": "containers", "vulnerabilities_count": 1}, None)
         with (
-            patch.object(main, "build_docker_vulnerability_source", side_effect=[empty, ready]) as docker_probe,
-            patch.object(main.db, "update_scan_postprocess_item"),
+            patch("app.mpvm.docker_vulnerabilities.build_docker_vulnerability_source", side_effect=[empty, ready]) as docker_probe,
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_item"),
         ):
             result = main.refresh_docker_containers_for_scanned_asset(
                 client=client,
@@ -598,15 +598,13 @@ class ScanAssetProcessingOrderTests(unittest.TestCase):
         client = MagicMock()
 
         with (
-            patch.object(
-                main,
-                "build_docker_vulnerability_source",
+            patch("app.mpvm.docker_vulnerabilities.build_docker_vulnerability_source",
                 return_value=(
                     {"status": "unavailable", "vulnerabilities_count": 0},
                     "Docker PDQL unavailable",
                 ),
             ),
-            patch.object(main.db, "update_scan_postprocess_item"),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_item"),
         ):
             with self.assertRaisesRegex(RuntimeError, "Docker PDQL unavailable"):
                 main.refresh_docker_containers_for_scanned_asset(
@@ -647,15 +645,18 @@ class ScanAssetProcessingOrderTests(unittest.TestCase):
             "removal_operation_id": None,
         }
         with (
-            patch.object(main, "MpVmClient", RemovalClient),
+            patch("app.mpvm_client.MpVmClient", RemovalClient),
+            patch("app.repositories.external_operations.reserve", return_value=None),
+            patch("app.repositories.external_operations.submitted"),
+            patch("app.repositories.external_operations.finish"),
             patch.object(
                 scan_postprocess,
                 "refresh_docker_containers_for_scanned_asset",
                 side_effect=lambda **_kwargs: events.append("docker_refreshed"),
             ),
             patch.object(scan_postprocess, "build_scanned_asset_card", side_effect=lambda **_kwargs: events.append("card_saved") or "build-1"),
-            patch.object(main.db, "update_scan_postprocess_item", return_value=item),
-            patch.object(main.db, "delete_asset_card") as local_delete,
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_item", return_value=item),
+            patch("app.repositories.asset_cards.cards.delete_asset_card") as local_delete,
         ):
             main.process_scanned_asset_item(item=item, auth=SimpleNamespace(), token="token")
 
@@ -672,10 +673,10 @@ class ScanAssetProcessingOrderTests(unittest.TestCase):
         item = {"id": 1, "postprocess_run_id": "post-1", "asset_id": "asset-1", "removal_operation_id": None}
         updates: list[dict] = []
         with (
-            patch.object(main, "MpVmClient", return_value=client),
+            patch("app.mpvm_client.MpVmClient", return_value=client),
             patch.object(scan_postprocess, "refresh_docker_containers_for_scanned_asset"),
             patch.object(scan_postprocess, "build_scanned_asset_card", side_effect=RuntimeError("build failed")),
-            patch.object(main.db, "update_scan_postprocess_item", side_effect=lambda _id, **kwargs: updates.append(kwargs) or item),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_item", side_effect=lambda _id, **kwargs: updates.append(kwargs) or item),
         ):
             main.process_scanned_asset_item(item=item, auth=SimpleNamespace(), token="token")
 
@@ -701,9 +702,9 @@ class ScanAssetProcessingOrderTests(unittest.TestCase):
         }
         updates: list[dict] = []
         with (
-            patch.object(main, "MpVmClient", return_value=client),
+            patch("app.mpvm_client.MpVmClient", return_value=client),
             patch.object(scan_postprocess, "build_scanned_asset_card") as build,
-            patch.object(main.db, "update_scan_postprocess_item", side_effect=lambda _id, **kwargs: updates.append(kwargs) or item),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_item", side_effect=lambda _id, **kwargs: updates.append(kwargs) or item),
         ):
             main.process_scanned_asset_item(item=item, auth=SimpleNamespace(), token="token")
 
@@ -739,14 +740,12 @@ class StartScannerTaskApiTests(unittest.TestCase):
             return {"id": "task-1", "status": "validation_failed", "error": "invalid"}
 
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "get_scan_task", return_value={"payload": payload}),
-            patch.object(
-                main.db,
-                "record_scan_task",
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.tasks.get_scan_task", return_value={"payload": payload}),
+            patch("app.repositories.scan_tasks.tasks.record_scan_task",
                 side_effect=lambda **_kwargs: events.append("record") or {},
             ) as record_task,
-            patch.object(main, "start_scanner_task_impl", side_effect=start_after_put),
+            patch("app.services.scanner_task_launch.start_scanner_task_impl", side_effect=start_after_put),
         ):
             result = main._start_scanner_task_request(
                 "task-1",
@@ -766,9 +765,9 @@ class StartScannerTaskApiTests(unittest.TestCase):
         client.update_scanner_task.side_effect = requests.RequestException("PUT failed")
 
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "get_scan_task", return_value={"payload": {"name": "Client task"}}),
-            patch.object(main, "start_scanner_task_impl") as start_impl,
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.tasks.get_scan_task", return_value={"payload": {"name": "Client task"}}),
+            patch("app.services.scanner_task_launch.start_scanner_task_impl") as start_impl,
         ):
             with self.assertRaises(HTTPException):
                 main._start_scanner_task_request(
@@ -808,9 +807,9 @@ class StartScannerTaskApiTests(unittest.TestCase):
 
         client = LifecycleClient()
         with (
-            patch.object(main, "DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS", 0),
-            patch.object(main.db, "update_scan_task_status"),
-            patch.object(main.db, "update_scan_postprocess_docker_group"),
+            patch.object(main.runtime, "DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS", 0),
+            patch("app.repositories.scan_tasks.tasks.update_scan_task_status"),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_docker_group"),
         ):
             result = main.start_scanner_task_impl(
                 client=client,
@@ -839,9 +838,9 @@ class StartScannerTaskApiTests(unittest.TestCase):
                 raise RuntimeError("db unavailable")
 
         with (
-            patch.object(main, "prepare_docker_dynamic_group_for_scan", return_value=group),
-            patch.object(main.db, "update_scan_postprocess_docker_group", side_effect=fail_active_group_update),
-            patch.object(main.db, "update_scan_task_status", side_effect=RuntimeError("db unavailable")),
+            patch("app.services.docker_scan_groups.prepare_docker_dynamic_group_for_scan", return_value=group),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_docker_group", side_effect=fail_active_group_update),
+            patch("app.repositories.scan_tasks.tasks.update_scan_task_status", side_effect=RuntimeError("db unavailable")),
             patch.object(main.SCAN_LOG, "exception"),
         ):
             result = main.start_scanner_task_impl(
@@ -870,14 +869,14 @@ class StartScannerTaskApiTests(unittest.TestCase):
             }
 
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main, "sync_scanner_task_configuration_before_start", return_value={"status": "updated"}),
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.services.scanner_task_launch.sync_scanner_task_configuration_before_start", return_value={"status": "updated"}),
             patch.object(main.uuid, "uuid4", return_value="post-1"),
-            patch.object(main, "start_scanner_task_impl", side_effect=start_and_persist),
-            patch.object(main.db, "create_scan_postprocess_run", return_value=postprocess),
-            patch.object(main.db, "get_scan_postprocess_run", return_value=postprocess),
-            patch.object(main, "schedule_scan_postprocess", side_effect=RuntimeError("runner unavailable")),
-            patch.object(main, "finish_provisional_scan_start_failure") as finish_start_failure,
+            patch("app.services.scanner_task_launch.start_scanner_task_impl", side_effect=start_and_persist),
+            patch("app.repositories.scan_tasks.postprocess.create_scan_postprocess_run", return_value=postprocess),
+            patch("app.repositories.scan_tasks.postprocess.get_scan_postprocess_run", return_value=postprocess),
+            patch("app.services.scan_postprocess.schedule_scan_postprocess", side_effect=RuntimeError("runner unavailable")),
+            patch("app.services.docker_scan_groups.finish_provisional_scan_start_failure") as finish_start_failure,
         ):
             with self.assertRaisesRegex(RuntimeError, "runner unavailable"):
                 main._start_scanner_task_request(
@@ -893,9 +892,9 @@ class StartScannerTaskApiTests(unittest.TestCase):
         client = SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture"))
         postprocess = {"run_id": "post-1", "status": "monitoring", "stage": "waiting_for_run"}
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main, "sync_scanner_task_configuration_before_start", return_value={"status": "updated"}),
-            patch.object(main, "start_scanner_task_impl", return_value={
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.services.scanner_task_launch.sync_scanner_task_configuration_before_start", return_value={"status": "updated"}),
+            patch("app.services.scanner_task_launch.start_scanner_task_impl", return_value={
                 "id": "task-1",
                 "status": "started",
                 "started_from": "2026-01-01T00:00:00+00:00",
@@ -905,7 +904,7 @@ class StartScannerTaskApiTests(unittest.TestCase):
                 },
             }),
             patch.object(main.uuid, "uuid4", return_value="post-1"),
-            patch.object(main.db, "create_scan_postprocess_run", return_value=postprocess) as create_run,
+            patch("app.repositories.scan_tasks.postprocess.create_scan_postprocess_run", return_value=postprocess) as create_run,
         ):
             result = main.start_scanner_task("task-1", background, main.StartScannerTaskRequest())
 
@@ -918,16 +917,16 @@ class StartScannerTaskApiTests(unittest.TestCase):
         client = SimpleNamespace(auth=SimpleNamespace(api_url="https://fixture"))
         postprocess = {"run_id": "post-http", "status": "monitoring", "stage": "waiting_for_run"}
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main, "sync_scanner_task_configuration_before_start", return_value={"status": "updated"}),
-            patch.object(main, "start_scanner_task_impl", return_value={
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.services.scanner_task_launch.sync_scanner_task_configuration_before_start", return_value={"status": "updated"}),
+            patch("app.services.scanner_task_launch.start_scanner_task_impl", return_value={
                 "id": "task-http",
                 "status": "started",
                 "started_from": "2026-01-01T00:00:00+00:00",
             }),
             patch.object(main.uuid, "uuid4", return_value="post-http"),
-            patch.object(main.db, "create_scan_postprocess_run", return_value=postprocess),
-            patch.object(main, "schedule_scan_postprocess") as schedule,
+            patch("app.repositories.scan_tasks.postprocess.create_scan_postprocess_run", return_value=postprocess),
+            patch("app.services.scan_postprocess.schedule_scan_postprocess") as schedule,
             patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": "operator"}),
         ):
             response = TestClient(main.app).post(
@@ -954,24 +953,24 @@ class StartScannerTaskApiTests(unittest.TestCase):
                 self.session = FakeSession()
 
         with (
-            patch.object(main, "require_mpvm", return_value=(endpoint_client, "token")),
-            patch.object(main, "sync_scanner_task_configuration_before_start", return_value={"status": "updated"}),
-            patch.object(main, "start_scanner_task_impl", return_value={
+            patch("app.services.mpvm_session.require_mpvm", return_value=(endpoint_client, "token")),
+            patch("app.services.scanner_task_launch.sync_scanner_task_configuration_before_start", return_value={"status": "updated"}),
+            patch("app.services.scanner_task_launch.start_scanner_task_impl", return_value={
                 "id": "task-full",
                 "status": "started",
                 "started_from": "2026-01-01T00:00:00+00:00",
             }),
             patch.object(main.uuid, "uuid4", return_value="post-full"),
-            patch.object(main.db, "create_scan_postprocess_run", return_value=postprocess),
-            patch.object(main, "schedule_scan_postprocess", side_effect=lambda run_id, run_auth, run_token: main.run_scan_postprocess(run_id=run_id, auth=run_auth, token=run_token)),
-            patch.object(main, "MpVmClient", OrchestratorClient),
-            patch.object(main.db, "claim_scan_postprocess_run", return_value=claimed),
+            patch("app.repositories.scan_tasks.postprocess.create_scan_postprocess_run", return_value=postprocess),
+            patch("app.services.scan_postprocess.schedule_scan_postprocess", side_effect=lambda run_id, run_auth, run_token: main.run_scan_postprocess(run_id=run_id, auth=run_auth, token=run_token)),
+            patch("app.mpvm_client.MpVmClient", OrchestratorClient),
+            patch("app.repositories.scan_tasks.postprocess.claim_scan_postprocess_run", return_value=claimed),
             patch.object(scan_postprocess, "monitor_successful_scan_jobs", return_value={"successful_job_count": 1, "total_job_count": 1, "asset_count": 1}),
-            patch.object(main.db, "refresh_scan_postprocess_counts", return_value={"completed_count": 1, "failed_count": 0}),
-            patch.object(main.db, "update_scan_postprocess_run"),
-            patch.object(main.db, "finish_scan_postprocess_run") as finish_run,
-            patch.object(main.db, "update_scan_task_status"),
-            patch.object(main, "capture_vulnerability_snapshot") as capture_snapshot,
+            patch("app.repositories.scan_tasks.postprocess.refresh_scan_postprocess_counts", return_value={"completed_count": 1, "failed_count": 0}),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_run"),
+            patch("app.repositories.scan_tasks.postprocess.finish_scan_postprocess_run") as finish_run,
+            patch("app.repositories.scan_tasks.tasks.update_scan_task_status"),
+            patch("app.services.vulnerability_snapshots.capture_vulnerability_snapshot") as capture_snapshot,
             patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": "operator"}),
         ):
             response = TestClient(main.app).post("/api/scanner-tasks/task-full/start", json={})
@@ -989,10 +988,10 @@ class DockerGroupCleanupTests(unittest.TestCase):
             "options": {"docker_dynamic_group": {"name": "docker containers [mpvm scan] post-1"}},
         }
         with (
-            patch.object(main.db, "get_scan_postprocess_run", return_value=run),
+            patch("app.repositories.scan_tasks.postprocess.get_scan_postprocess_run", return_value=run),
             patch.object(codecs, "now_utc", return_value="2026-07-17T10:00:00+00:00"),
-            patch.object(main, "schedule_scan_docker_group_cleanup", return_value=True),
-            patch.object(main.db, "finish_scan_postprocess_run") as finish,
+            patch("app.services.docker_scan_groups.schedule_scan_docker_group_cleanup", return_value=True),
+            patch("app.repositories.scan_tasks.postprocess.finish_scan_postprocess_run") as finish,
         ):
             main.finish_provisional_scan_start_failure(
                 run_id="post-1",
@@ -1054,9 +1053,9 @@ class DockerGroupCleanupTests(unittest.TestCase):
                 return []
 
         with (
-            patch.object(main, "MpVmClient", ActiveScanClient),
-            patch.object(main.db, "get_scan_postprocess_run", return_value=run),
-            patch.object(main.db, "update_scan_postprocess_docker_group") as update_group,
+            patch("app.mpvm_client.MpVmClient", ActiveScanClient),
+            patch("app.repositories.scan_tasks.postprocess.get_scan_postprocess_run", return_value=run),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_docker_group") as update_group,
         ):
             main.run_scan_docker_group_cleanup(
                 run_id="post-active",
@@ -1089,7 +1088,7 @@ class DockerGroupCleanupTests(unittest.TestCase):
             )
         )
 
-        with patch.object(main.db, "update_scan_postprocess_docker_group") as update_group:
+        with patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_docker_group") as update_group:
             confirmed = main.confirm_docker_scan_terminal_for_cleanup(
                 client=client,
                 token="token",
@@ -1169,8 +1168,8 @@ class DockerGroupCleanupTests(unittest.TestCase):
         main.DOCKER_GROUP_CLEANUP_FUTURES.pop("post-1", None)
         try:
             with (
-                patch.object(main.db, "get_scan_postprocess_run", return_value=run),
-                patch.object(main.db, "update_scan_postprocess_docker_group", return_value=run) as update_group,
+                patch("app.repositories.scan_tasks.postprocess.get_scan_postprocess_run", return_value=run),
+                patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_docker_group", return_value=run) as update_group,
                 patch.object(main.CONTAINER.operation_runner.cancellations, "register", return_value=threading.Event()),
                 patch.object(main.CONTAINER.operation_runner, "submit", return_value=future) as submit,
             ):
@@ -1230,9 +1229,9 @@ class DockerGroupCleanupTests(unittest.TestCase):
                 events.append(f"absent:{group_id}")
 
         with (
-            patch.object(main, "MpVmClient", CleanupClient),
-            patch.object(main.db, "get_scan_postprocess_run", return_value=run),
-            patch.object(main.db, "update_scan_postprocess_docker_group") as update_group,
+            patch("app.mpvm_client.MpVmClient", CleanupClient),
+            patch("app.repositories.scan_tasks.postprocess.get_scan_postprocess_run", return_value=run),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_docker_group") as update_group,
         ):
             main.run_scan_docker_group_cleanup(
                 run_id="post-1",
@@ -1248,20 +1247,20 @@ class DockerGroupCleanupTests(unittest.TestCase):
 
 class AssetCardRefreshScanTests(unittest.TestCase):
     def test_cancelled_child_operation_cancels_automation_step_without_retry(self):
-        with patch.object(main.db, "get_operation", return_value={"status": "cancelled"}):
+        with patch("app.repositories.operations.get_operation", return_value={"status": "cancelled"}):
             with self.assertRaises(main.AutomationStepCancelled):
                 main.wait_for_automation_operation("refresh-run-1", 1)
 
     def test_automation_asset_card_step_uses_refresh_scan_pipeline(self):
         registered: list[str] = []
         with (
-            patch.object(main, "refresh_asset_card_by_scan", return_value={
+            patch("app.api.asset_cards.refresh_asset_card_by_scan", return_value={
                 "postprocess_run_id": "refresh-run-1",
                 "operation_id": "refresh-run-1",
             }) as refresh_scan,
-            patch.object(main, "run_background_tasks"),
-            patch.object(main, "wait_for_automation_operation", return_value={"status": "completed"}) as wait_operation,
-            patch.object(main, "create_asset_card_build_job") as direct_build,
+            patch("app.services.asset_card_refresh.run_background_tasks"),
+            patch("app.services.asset_card_refresh.wait_for_automation_operation", return_value={"status": "completed"}) as wait_operation,
+            patch("app.api.asset_cards.create_asset_card_build_job") as direct_build,
         ):
             result = main.execute_automation_step(
                 "asset_card_build",
@@ -1315,8 +1314,8 @@ class AssetCardRefreshScanTests(unittest.TestCase):
 
         with (
             patch.object(coverage, "list_assets", return_value=page) as list_assets,
-            patch.object(main, "resolve_asset_card_refresh_template", return_value={"mp_task_id": "template-task"}),
-            patch.object(main, "refresh_one_asset_card_for_automation", side_effect=refresh_one) as refresh,
+            patch("app.services.asset_card_refresh.resolve_asset_card_refresh_template", return_value={"mp_task_id": "template-task"}),
+            patch("app.services.asset_card_refresh.refresh_one_asset_card_for_automation", side_effect=refresh_one) as refresh,
         ):
             result = main.execute_automation_step(
                 "asset_card_build",
@@ -1368,8 +1367,8 @@ class AssetCardRefreshScanTests(unittest.TestCase):
 
         with (
             patch.object(cards, "list", return_value=page) as list_cards,
-            patch.object(main, "resolve_asset_card_refresh_template", return_value={"mp_task_id": "template-task"}),
-            patch.object(main, "refresh_one_asset_card_for_automation", side_effect=refresh_one),
+            patch("app.services.asset_card_refresh.resolve_asset_card_refresh_template", return_value={"mp_task_id": "template-task"}),
+            patch("app.services.asset_card_refresh.refresh_one_asset_card_for_automation", side_effect=refresh_one),
         ):
             result = main.refresh_asset_card_batch(
                 selection="all",
@@ -1398,9 +1397,9 @@ class AssetCardRefreshScanTests(unittest.TestCase):
         future = unittest.mock.MagicMock()
         with (
             patch.object(main.uuid, "uuid4", return_value="bulk-1"),
-            patch.object(main.db, "get_operation_by_idempotency_key", return_value=None),
-            patch.object(main, "resolve_asset_card_refresh_template", return_value={"mp_task_id": "template-task"}),
-            patch.object(main.db, "register_operation", return_value=operation) as register,
+            patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=None),
+            patch("app.services.asset_card_refresh.resolve_asset_card_refresh_template", return_value={"mp_task_id": "template-task"}),
+            patch("app.repositories.operations.register_operation", return_value=operation) as register,
             patch.object(main.CONTAINER.operation_runner.cancellations, "register", return_value=threading.Event()),
             patch.object(main.CONTAINER.operation_runner, "submit", return_value=future) as submit,
         ):
@@ -1437,10 +1436,10 @@ class AssetCardRefreshScanTests(unittest.TestCase):
 
         cancel_parent = main.cancel_operation
         with (
-            patch.object(main.db, "get_operation", side_effect=get_operation),
-            patch.object(main.db, "register_operation", return_value=parent),
+            patch("app.repositories.operations.get_operation", side_effect=get_operation),
+            patch("app.repositories.operations.register_operation", return_value=parent),
             patch.object(main.CONTAINER.operation_runner.cancellations, "cancel", return_value=True),
-            patch.object(main, "cancel_operation") as cancel_child,
+            patch("app.api.operations.cancel_operation") as cancel_child,
         ):
             result = cancel_parent("bulk-1")
 
@@ -1468,13 +1467,11 @@ class AssetCardRefreshScanTests(unittest.TestCase):
 
     def test_bulk_refresh_fails_preflight_once_when_no_template_exists(self):
         with (
-            patch.object(main.db, "get_operation_by_idempotency_key", return_value=None),
-            patch.object(
-                main,
-                "resolve_asset_card_refresh_template",
+            patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=None),
+            patch("app.services.asset_card_refresh.resolve_asset_card_refresh_template",
                 side_effect=main.HTTPException(status_code=409, detail={"code": "SCANNER_TASK_TEMPLATE_REQUIRED"}),
             ),
-            patch.object(main.db, "register_operation") as register,
+            patch("app.repositories.operations.register_operation") as register,
             patch.object(main.CONTAINER.operation_runner, "submit") as submit,
         ):
             with self.assertRaises(main.HTTPException) as raised:
@@ -1534,15 +1531,15 @@ class AssetCardRefreshScanTests(unittest.TestCase):
             "stage": "waiting_for_run",
         }
         with (
-            patch.object(main.db, "get_operation_by_idempotency_key", return_value=None),
-            patch.object(main.db, "get_asset_card", return_value={"asset_id": "asset-old", "ip_address": "10.0.0.7", "display_name": "host-7"}),
-            patch.object(main.db, "get_active_asset_card_refresh", return_value=None),
-            patch.object(main, "resolve_asset_card_refresh_template", return_value=template),
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main.db, "record_scan_task") as record_task,
-            patch.object(main, "start_scanner_task_impl", return_value={"id": "refresh-task-1", "status": "started", "started_from": "2026-01-01T00:00:00+00:00"}),
+            patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=None),
+            patch("app.repositories.asset_cards.cards.get_asset_card", return_value={"asset_id": "asset-old", "ip_address": "10.0.0.7", "display_name": "host-7"}),
+            patch("app.repositories.asset_cards.build_jobs.get_active_asset_card_refresh", return_value=None),
+            patch("app.services.asset_card_refresh.resolve_asset_card_refresh_template", return_value=template),
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.repositories.scan_tasks.tasks.record_scan_task") as record_task,
+            patch("app.services.scanner_task_launch.start_scanner_task_impl", return_value={"id": "refresh-task-1", "status": "started", "started_from": "2026-01-01T00:00:00+00:00"}),
             patch.object(main.uuid, "uuid4", return_value="refresh-run-1"),
-            patch.object(main.db, "create_scan_postprocess_run", return_value=postprocess) as create_run,
+            patch("app.repositories.scan_tasks.postprocess.create_scan_postprocess_run", return_value=postprocess) as create_run,
         ):
             result = main.refresh_asset_card_by_scan(
                 "asset-old",
@@ -1563,9 +1560,9 @@ class AssetCardRefreshScanTests(unittest.TestCase):
     def test_successful_refresh_replaces_old_card_only_after_new_card_exists(self):
         items = [{"status": "completed", "asset_id": "asset-new"}]
         with (
-            patch.object(main.db, "list_scan_postprocess_items", return_value=items),
-            patch.object(main.db, "asset_card_exists", return_value=True),
-            patch.object(main.db, "delete_asset_card", return_value=True) as delete_card,
+            patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=items),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=True),
+            patch("app.repositories.asset_cards.cards.delete_asset_card", return_value=True) as delete_card,
         ):
             result = main.finalize_asset_card_refresh("run-1", {"refresh_asset_id": "asset-old"})
 
@@ -1574,9 +1571,9 @@ class AssetCardRefreshScanTests(unittest.TestCase):
 
     def test_failed_refresh_keeps_old_card(self):
         with (
-            patch.object(main.db, "list_scan_postprocess_items", return_value=[{"status": "build_failed", "asset_id": "asset-new"}]),
-            patch.object(main.db, "asset_card_exists", return_value=False),
-            patch.object(main.db, "delete_asset_card") as delete_card,
+            patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=[{"status": "build_failed", "asset_id": "asset-new"}]),
+            patch("app.repositories.asset_cards.cards.asset_card_exists", return_value=False),
+            patch("app.repositories.asset_cards.cards.delete_asset_card") as delete_card,
         ):
             result = main.finalize_asset_card_refresh("run-1", {"refresh_asset_id": "asset-old"})
 
@@ -1587,7 +1584,7 @@ class AssetCardRefreshScanTests(unittest.TestCase):
         client = MagicMock()
         client.delete_scanner_task.return_value = {"id": "refresh-task-1", "mode": "delete_v3"}
         with (
-            patch.object(main.db, "delete_scan_task") as delete_local,
+            patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
             patch.object(scan_postprocess, "update_refresh_task_cleanup_message") as update_message,
         ):
             deleted = main.cleanup_auto_created_refresh_task(
@@ -1606,7 +1603,7 @@ class AssetCardRefreshScanTests(unittest.TestCase):
         client = MagicMock()
         client.delete_scanner_task.side_effect = mpvm_client.MpVmApiError("temporary failure")
         with (
-            patch.object(main.db, "delete_scan_task") as delete_local,
+            patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
             patch.object(scan_postprocess, "update_refresh_task_cleanup_message") as update_message,
         ):
             deleted = main.cleanup_auto_created_refresh_task(
@@ -1639,15 +1636,15 @@ class AssetCardRefreshScanTests(unittest.TestCase):
                 self.session = FakeSession()
 
         with (
-            patch.object(main, "MpVmClient", RefreshClient),
-            patch.object(main.db, "claim_scan_postprocess_run", return_value=claimed),
+            patch("app.mpvm_client.MpVmClient", RefreshClient),
+            patch("app.repositories.scan_tasks.postprocess.claim_scan_postprocess_run", return_value=claimed),
             patch.object(scan_postprocess, "monitor_successful_scan_jobs", side_effect=lambda **_kwargs: events.append("card_actions") or {"successful_job_count": 1, "total_job_count": 1}),
-            patch.object(main.db, "refresh_scan_postprocess_counts", return_value={"completed_count": 1, "failed_count": 0}),
+            patch("app.repositories.scan_tasks.postprocess.refresh_scan_postprocess_counts", return_value={"completed_count": 1, "failed_count": 0}),
             patch.object(scan_postprocess, "finalize_asset_card_refresh", return_value={"previous_asset_id": "asset-old", "asset_id": "asset-new"}),
-            patch.object(main.db, "update_scan_task_status", side_effect=lambda *_args, **_kwargs: events.append("task_status")),
+            patch("app.repositories.scan_tasks.tasks.update_scan_task_status", side_effect=lambda *_args, **_kwargs: events.append("task_status")),
             patch.object(scan_postprocess, "cleanup_auto_created_refresh_task", side_effect=lambda **_kwargs: events.append("task_deleted") or True),
-            patch.object(main.db, "finish_scan_postprocess_run", side_effect=lambda *_args, **_kwargs: events.append("terminal")),
-            patch.object(main, "capture_vulnerability_snapshot", side_effect=lambda *_args, **_kwargs: events.append("snapshot")),
+            patch("app.repositories.scan_tasks.postprocess.finish_scan_postprocess_run", side_effect=lambda *_args, **_kwargs: events.append("terminal")),
+            patch("app.services.vulnerability_snapshots.capture_vulnerability_snapshot", side_effect=lambda *_args, **_kwargs: events.append("snapshot")),
         ):
             main.run_scan_postprocess(run_id="refresh-run-1", auth=SimpleNamespace(), token="token")
 
@@ -1666,11 +1663,11 @@ class AssetCardRefreshScanTests(unittest.TestCase):
                 self.session = FakeSession()
 
         with (
-            patch.object(main, "MpVmClient", ScanClient),
-            patch.object(main.db, "claim_scan_postprocess_run", return_value=claimed),
+            patch("app.mpvm_client.MpVmClient", ScanClient),
+            patch("app.repositories.scan_tasks.postprocess.claim_scan_postprocess_run", return_value=claimed),
             patch.object(scan_postprocess, "monitor_successful_scan_jobs", return_value={"successful_job_count": 0, "total_job_count": 2}),
-            patch.object(main.db, "update_scan_task_status") as update_task,
-            patch.object(main.db, "finish_scan_postprocess_run") as finish,
+            patch("app.repositories.scan_tasks.tasks.update_scan_task_status") as update_task,
+            patch("app.repositories.scan_tasks.postprocess.finish_scan_postprocess_run") as finish,
         ):
             main.run_scan_postprocess(run_id="post-1", auth=SimpleNamespace(), token="token")
 
@@ -1690,12 +1687,12 @@ class AssetCardRefreshScanTests(unittest.TestCase):
                 self.session = FakeSession()
 
         with (
-            patch.object(main, "MpVmClient", ScanClient),
-            patch.object(main.db, "claim_scan_postprocess_run", return_value=claimed),
+            patch("app.mpvm_client.MpVmClient", ScanClient),
+            patch("app.repositories.scan_tasks.postprocess.claim_scan_postprocess_run", return_value=claimed),
             patch.object(scan_postprocess, "monitor_successful_scan_jobs", return_value={"successful_job_count": 2, "total_job_count": 2}),
-            patch.object(main.db, "refresh_scan_postprocess_counts", return_value={"completed_count": 0, "failed_count": 2}),
-            patch.object(main.db, "update_scan_task_status") as update_task,
-            patch.object(main.db, "finish_scan_postprocess_run") as finish,
+            patch("app.repositories.scan_tasks.postprocess.refresh_scan_postprocess_counts", return_value={"completed_count": 0, "failed_count": 2}),
+            patch("app.repositories.scan_tasks.tasks.update_scan_task_status") as update_task,
+            patch("app.repositories.scan_tasks.postprocess.finish_scan_postprocess_run") as finish,
         ):
             main.run_scan_postprocess(run_id="post-1", auth=SimpleNamespace(), token="token")
 
@@ -1726,9 +1723,9 @@ class ScanJobLiveMonitoringTests(unittest.TestCase):
         }
         with self.assertLogs("uvicorn.error", level="INFO") as captured_logs:
             with (
-                patch.object(main.db, "list_scan_postprocess_items", return_value=[]),
-                patch.object(main.db, "upsert_scan_postprocess_item", return_value=item),
-                patch.object(main.db, "update_scan_postprocess_run") as update_run,
+                patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=[]),
+                patch("app.repositories.scan_tasks.postprocess.upsert_scan_postprocess_item", return_value=item),
+                patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_run") as update_run,
                 patch.object(scan_postprocess, "resolve_scanned_target_once", return_value=([{
                     "asset_id": "asset-1",
                     "target": "10.0.0.1",
@@ -1736,7 +1733,7 @@ class ScanJobLiveMonitoringTests(unittest.TestCase):
                     "display_name": "Host 1",
                 }], "")),
                 patch.object(scan_postprocess, "process_scanned_asset_item") as process_item,
-                patch.object(main.db, "refresh_scan_postprocess_counts"),
+                patch("app.repositories.scan_tasks.postprocess.refresh_scan_postprocess_counts"),
                 patch.object(main.time, "sleep"),
             ):
                 result = main.monitor_successful_scan_jobs(
@@ -1787,16 +1784,14 @@ class ScanJobLiveMonitoringTests(unittest.TestCase):
 
         with self.assertLogs("uvicorn.error", level="INFO") as captured_logs:
             with (
-                patch.object(main.db, "list_scan_postprocess_items", return_value=[]),
-                patch.object(
-                    main.db,
-                    "upsert_scan_postprocess_item",
+                patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=[]),
+                patch("app.repositories.scan_tasks.postprocess.upsert_scan_postprocess_item",
                     side_effect=[RuntimeError("database unavailable"), item],
                 ) as upsert_item,
-                patch.object(main.db, "update_scan_postprocess_run"),
+                patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_run"),
                 patch.object(scan_postprocess, "resolve_scanned_target_once", return_value=([asset], "")) as resolve_target,
                 patch.object(scan_postprocess, "process_scanned_asset_item") as process_item,
-                patch.object(main.db, "refresh_scan_postprocess_counts"),
+                patch("app.repositories.scan_tasks.postprocess.refresh_scan_postprocess_counts"),
                 patch.object(main.time, "sleep"),
             ):
                 result = main.monitor_successful_scan_jobs(
@@ -1865,11 +1860,11 @@ class ScanJobLiveMonitoringTests(unittest.TestCase):
             return {"id": int(suffix), "postprocess_run_id": "post-1", **values}
 
         with (
-            patch.object(main, "SCAN_TARGET_RESOLUTION_WORKERS", 3),
-            patch.object(main.db, "list_scan_postprocess_items", return_value=[]),
-            patch.object(main.db, "upsert_scan_postprocess_item", side_effect=save_item),
-            patch.object(main.db, "update_scan_postprocess_run"),
-            patch.object(main.db, "refresh_scan_postprocess_counts"),
+            patch.object(main.runtime, "SCAN_TARGET_RESOLUTION_WORKERS", 3),
+            patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=[]),
+            patch("app.repositories.scan_tasks.postprocess.upsert_scan_postprocess_item", side_effect=save_item),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_run"),
+            patch("app.repositories.scan_tasks.postprocess.refresh_scan_postprocess_counts"),
             patch.object(scan_postprocess, "resolve_scanned_target_once", side_effect=resolve_target),
             patch.object(scan_postprocess, "process_scanned_asset_item"),
         ):
@@ -1935,11 +1930,11 @@ class ScanJobLiveMonitoringTests(unittest.TestCase):
                 intervals[asset_id]["finished"] = time.perf_counter()
 
         with (
-            patch.object(main, "SCAN_ASSET_PROCESS_WORKERS", 4),
-            patch.object(main.db, "list_scan_postprocess_items", return_value=[]),
-            patch.object(main.db, "upsert_scan_postprocess_item", side_effect=save_item),
-            patch.object(main.db, "update_scan_postprocess_run"),
-            patch.object(main.db, "refresh_scan_postprocess_counts"),
+            patch.object(main.runtime, "SCAN_ASSET_PROCESS_WORKERS", 4),
+            patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=[]),
+            patch("app.repositories.scan_tasks.postprocess.upsert_scan_postprocess_item", side_effect=save_item),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_run"),
+            patch("app.repositories.scan_tasks.postprocess.refresh_scan_postprocess_counts"),
             patch.object(scan_postprocess, "resolve_scanned_target_once", return_value=(assets, "")),
             patch.object(scan_postprocess, "process_scanned_asset_item", side_effect=process_item),
         ):

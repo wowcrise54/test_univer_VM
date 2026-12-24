@@ -1,6 +1,13 @@
-"""Batch access catalog operations using the caller's transaction."""
+"""User and role catalog operations."""
 
 from typing import Any
+
+from ..persistence import connection
+
+
+def has_users() -> bool:
+    with connection.connect() as conn:
+        return conn.execute("SELECT 1 FROM app_users LIMIT 1").fetchone() is not None
 
 
 def seed_permissions(conn: Any, permissions: dict[str, tuple[str, str]]) -> None:

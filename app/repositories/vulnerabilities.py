@@ -1,194 +1,41 @@
 from __future__ import annotations
 
-from app.repositories.search_patterns import contains_literal
-
 import builtins
 import os
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from typing import Any, Literal
 
+from app.repositories.search_patterns import contains_literal
+
 from ..persistence import connection, schema
-from ..persistence.codecs import decimal_to_number, json_loads
+from ..persistence.codecs import decimal_to_number
+from .vulnerability_rows import _decode_host, _decode_trending_passport, _decode_vulnerability
+from .vulnerability_selectors import (
+    VULNERABILITY_SELECTOR_REFERENCE_SQL as VULNERABILITY_SELECTOR_REFERENCE_SQL,
+)
+from .vulnerability_selectors import (
+    VULNERABILITY_SELECTOR_SQL,
+    VULNERABILITY_SEVERITIES,
+    _normalized_severity,
+    _severity_rank,
+)
+from .vulnerability_snapshots import (
+    CAPTURE_SNAPSHOT_SQL as CAPTURE_SNAPSHOT_SQL,
+)
+from .vulnerability_snapshots import (
+    SNAPSHOT_SELECT_COLUMNS as SNAPSHOT_SELECT_COLUMNS,
+)
+from .vulnerability_snapshots import (
+    VULNERABILITY_TRENDS_RETENTION_DAYS as VULNERABILITY_TRENDS_RETENTION_DAYS,
+)
+from .vulnerability_snapshots import (
+    VULNERABILITY_TRENDS_SCOPE as VULNERABILITY_TRENDS_SCOPE,
+)
+from .vulnerability_snapshots import (
+    VulnerabilitySnapshotRepository,
+)
 
 VulnerabilitySource = Literal["os", "software", "docker", "wazuh", "circl"]
-VULNERABILITY_SEVERITIES = ("critical", "high", "medium", "low", "unknown")
-VULNERABILITY_TRENDS_SCOPE = "all_asset_cards"
-VULNERABILITY_TRENDS_RETENTION_DAYS = 90
-_RETENTION_ADVISORY_LOCK_KEY = 530_951_729_318_346
-
-
-def _normalized_severity(expression: str) -> str:
-    return (
-        "CASE "
-        f"WHEN LOWER(TRIM(COALESCE({expression}, ''))) IN ('critical', 'high', 'medium', 'low') "
-        f"THEN LOWER(TRIM({expression})) ELSE 'unknown' END"
-    )
-
-
-def _severity_rank(expression: str) -> str:
-    normalized = _normalized_severity(expression)
-    return (
-        f"CASE {normalized} WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END"
-    )
-
-
-# The selector is stored on each finding (migration 0036, filled by a trigger
-# from vulnerability_selector()); every query here aliases the findings table as
-# ``finding``. The reference expression below is the formula the SQL function
-# implements and is only used to prove the two stay identical.
-VULNERABILITY_SELECTOR_SQL = "finding.selector"
-
-VULNERABILITY_SELECTOR_REFERENCE_SQL = """
-CASE
-    WHEN NULLIF(TRIM(finding.vulnerability_id), '') IS NOT NULL
-        THEN 'id:' || TRIM(finding.vulnerability_id)
-            || CASE WHEN vulnerability_group.source_type = 'docker'
-                THEN '|source:docker' ELSE '' END
-    WHEN NULLIF(TRIM(finding.cve_name), '') IS NOT NULL
-        THEN 'cve:' || UPPER(TRIM(finding.cve_name))
-            || CASE WHEN vulnerability_group.source_type = 'docker'
-                THEN '|source:docker' ELSE '' END
-    WHEN NULLIF(TRIM(finding.name), '') IS NOT NULL
-        THEN 'name:' || LOWER(REGEXP_REPLACE(TRIM(finding.name), '\\s+', ' ', 'g'))
-            || '|source:' || vulnerability_group.source_type
-            || '|object:' || LOWER(REGEXP_REPLACE(TRIM(COALESCE(vulnerability_group.name, '')), '\\s+', ' ', 'g'))
-    ELSE 'instance:' || TRIM(finding.vulnerability_instance_id)
-END
-""".strip()
-
-
-CAPTURE_SNAPSHOT_SQL = f"""
-WITH findings AS (
-    SELECT
-        {VULNERABILITY_SELECTOR_SQL} AS selector,
-        finding.asset_id,
-        finding.cve_name AS cve,
-        {_normalized_severity("finding.severity")} AS severity,
-        {_severity_rank("finding.severity")} AS severity_rank
-    FROM asset_card_vulnerabilities AS finding
-    JOIN asset_card_vulnerability_groups AS vulnerability_group
-        ON vulnerability_group.id = finding.group_id
-    JOIN asset_cards AS card
-        ON card.asset_id = finding.asset_id
-    WHERE COALESCE(
-        NULLIF(TRIM(finding.vulnerability_id), ''),
-        NULLIF(TRIM(finding.cve_name), ''),
-        NULLIF(TRIM(finding.name), ''),
-        NULLIF(TRIM(finding.vulnerability_instance_id), '')
-    ) IS NOT NULL
-    UNION ALL
-    SELECT selector, asset_id, cve_name, {_normalized_severity("severity")}, {_severity_rank("severity")}
-    FROM local_cti_analytics_findings
-),
-coverage AS (
-    SELECT
-        COUNT(DISTINCT card.asset_id) AS cards_total,
-        (SELECT COUNT(DISTINCT asset_id) FROM findings) AS cards_with_findings,
-        COUNT(DISTINCT vulnerability_group.id)
-            FILTER (WHERE vulnerability_group.truncated) AS truncated_groups,
-        MIN(card.last_seen) AS oldest_at,
-        MAX(card.last_seen) AS freshest_at
-    FROM asset_cards AS card
-    LEFT JOIN asset_card_vulnerability_groups AS vulnerability_group
-        ON vulnerability_group.asset_id = card.asset_id
-),
-vulnerability_rollup AS (
-    SELECT selector, MIN(severity_rank) AS severity_rank
-    FROM findings
-    GROUP BY selector
-),
-totals AS (
-    SELECT
-        COUNT(DISTINCT asset_id) AS affected_hosts,
-        COUNT(*) AS findings,
-        COUNT(DISTINCT selector) AS unique_vulnerabilities,
-        COUNT(DISTINCT UPPER(TRIM(cve)))
-            FILTER (WHERE NULLIF(TRIM(cve), '') IS NOT NULL) AS unique_cves,
-        COUNT(DISTINCT asset_id) FILTER (WHERE severity_rank <= 2) AS high_risk_hosts,
-        (SELECT COUNT(*) FROM vulnerability_rollup WHERE severity_rank = 5)
-            AS unrated_vulnerabilities
-    FROM findings
-),
-severity_names(severity, severity_rank) AS (
-    VALUES ('critical', 1), ('high', 2), ('medium', 3), ('low', 4), ('unknown', 5)
-),
-severity_rollup AS (
-    SELECT
-        severity,
-        COUNT(*) AS findings,
-        COUNT(DISTINCT asset_id) AS affected_hosts,
-        COUNT(DISTINCT selector) AS unique_vulnerabilities
-    FROM findings
-    GROUP BY severity
-),
-inserted_snapshot AS (
-    INSERT INTO vulnerability_aggregate_snapshots (
-        scope, trigger_kind, trigger_id, captured_at,
-        hosts_total, affected_hosts, findings, unique_vulnerabilities,
-        unique_cves, high_risk_hosts, unrated_vulnerabilities,
-        coverage_cards_total, coverage_cards_with_findings,
-        coverage_truncated_groups, coverage_complete,
-        coverage_oldest_at, coverage_freshest_at
-    )
-    SELECT
-        %s, %s, %s, %s,
-        coverage.cards_total, totals.affected_hosts, totals.findings,
-        totals.unique_vulnerabilities, totals.unique_cves,
-        totals.high_risk_hosts, totals.unrated_vulnerabilities,
-        coverage.cards_total, coverage.cards_with_findings,
-        coverage.truncated_groups, coverage.truncated_groups = 0,
-        coverage.oldest_at, coverage.freshest_at
-    FROM coverage CROSS JOIN totals
-    ON CONFLICT (trigger_kind, trigger_id) DO NOTHING
-    RETURNING *
-),
-inserted_severity AS (
-    INSERT INTO vulnerability_aggregate_snapshot_severity (
-        snapshot_id, severity, findings, affected_hosts, unique_vulnerabilities
-    )
-    SELECT
-        inserted_snapshot.id,
-        severity_names.severity,
-        COALESCE(severity_rollup.findings, 0),
-        COALESCE(severity_rollup.affected_hosts, 0),
-        COALESCE(severity_rollup.unique_vulnerabilities, 0)
-    FROM inserted_snapshot
-    CROSS JOIN severity_names
-    LEFT JOIN severity_rollup USING (severity)
-    ON CONFLICT (snapshot_id, severity) DO NOTHING
-    RETURNING snapshot_id
-)
-SELECT inserted_snapshot.*,
-       (SELECT COUNT(*) FROM inserted_severity) AS inserted_severity_count
-FROM inserted_snapshot
-"""
-
-
-SNAPSHOT_SELECT_COLUMNS = """
-snapshot.id,
-snapshot.scope,
-snapshot.trigger_kind,
-snapshot.trigger_id,
-snapshot.captured_at,
-snapshot.hosts_total,
-snapshot.affected_hosts,
-snapshot.findings,
-snapshot.unique_vulnerabilities,
-snapshot.unique_cves,
-snapshot.high_risk_hosts,
-snapshot.unrated_vulnerabilities,
-snapshot.coverage_cards_total,
-snapshot.coverage_cards_with_findings,
-snapshot.coverage_truncated_groups,
-snapshot.coverage_complete,
-snapshot.coverage_oldest_at,
-snapshot.coverage_freshest_at,
-severity.severity,
-severity.findings AS severity_findings,
-severity.affected_hosts AS severity_affected_hosts,
-severity.unique_vulnerabilities AS severity_unique_vulnerabilities
-""".strip()
 
 
 def _page_bounds(limit: int, offset: int, *, maximum: int = 500) -> tuple[int, int]:
@@ -853,202 +700,6 @@ def dashboard_primary_source_sql(*, incremental: bool = False) -> str:
     """
 
 
-def _decode_vulnerability(row: dict[str, Any]) -> dict[str, Any]:
-    cvss_score = decimal_to_number(row.get("cvss_score"))
-    passports = list(row.get("passports") or [])
-    short_description = next(
-        (
-            str(passport.get("short_description")).strip()
-            for passport in passports
-            if isinstance(passport, dict) and passport.get("short_description")
-        ),
-        None,
-    )
-    return {
-        "selector": row.get("selector"),
-        "vulnerability_id": row.get("vulnerability_id"),
-        "cve": row.get("cve"),
-        "name": row.get("name"),
-        "severity": row.get("severity") or "unknown",
-        "cvss_score": cvss_score,
-        "max_cvss": cvss_score,
-        "affected_hosts": int(row.get("affected_hosts") or 0),
-        "findings": int(row.get("findings") or 0),
-        "affected_objects": int(row.get("affected_objects") or 0),
-        "components": list(row.get("components") or []),
-        "sources": list(row.get("sources") or []),
-        "docker_containers": list(row.get("docker_containers") or []),
-        "docker_images": list(row.get("docker_images") or []),
-        "passports": passports,
-        "short_description": short_description,
-        "how_to_fix": (row.get("how_to_fix") or "").strip() or None,
-        "has_fix": bool((row.get("how_to_fix") or "").strip()),
-        "last_seen": row.get("last_seen"),
-    }
-
-
-def _decode_trending_passport(row: dict[str, Any]) -> dict[str, Any]:
-    cves = json_loads(row.get("cves_json"), [])
-    cves = cves if isinstance(cves, list) else []
-    cve = None
-    for item in cves:
-        if isinstance(item, str) and item.strip():
-            cve = item.strip()
-            break
-        if isinstance(item, dict):
-            cve = next(
-                (
-                    str(item.get(key)).strip()
-                    for key in ("display_name", "displayName", "cve", "name", "value", "id")
-                    if item.get(key)
-                ),
-                None,
-            )
-            if cve:
-                break
-    external_id = row.get("external_id")
-    if not cve and str(external_id or "").upper().startswith("CVE-"):
-        cve = str(external_id)
-
-    score = decimal_to_number(row.get("score_numeric"))
-    if score is None:
-        score = row.get("score")
-    severity = str(row.get("severity") or "").strip().lower()
-    if severity not in {"critical", "high", "medium", "low"}:
-        numeric_score = decimal_to_number(row.get("score_numeric"))
-        if numeric_score is None:
-            severity = "unknown"
-        elif numeric_score >= 9:
-            severity = "critical"
-        elif numeric_score >= 7:
-            severity = "high"
-        elif numeric_score >= 4:
-            severity = "medium"
-        else:
-            severity = "low"
-
-    vendors = json_loads(row.get("vendors_json"), [])
-    components = json_loads(row.get("affected_components_json"), [])
-    sources = list(row.get("sources") or [])
-    contexts = []
-    if "docker" in sources:
-        contexts.append("docker")
-    if any(source in {"os", "software"} for source in sources):
-        contexts.append("software_os")
-    return {
-        "internal_id": row.get("internal_id"),
-        "external_id": external_id,
-        "cve": cve,
-        "name": row.get("name"),
-        "severity": severity,
-        "score": score,
-        "description": row.get("description"),
-        "issue_time": row.get("issue_time"),
-        "is_trend_since": row.get("is_trend_since"),
-        "vendors": vendors if isinstance(vendors, list) else [],
-        "affected_components": components if isinstance(components, list) else [],
-        "affected_hosts": int(row.get("affected_hosts") or 0),
-        "affected_hosts_total": int(row.get("affected_hosts_total") or 0),
-        "docker_affected_hosts": int(row.get("docker_affected_hosts") or 0),
-        "software_os_affected_hosts": int(row.get("software_os_affected_hosts") or 0),
-        "findings": int(row.get("findings") or 0),
-        "findings_total": int(row.get("findings_total") or 0),
-        "docker_findings": int(row.get("docker_findings") or 0),
-        "software_os_findings": int(row.get("software_os_findings") or 0),
-        "sources": sources,
-        "contexts": contexts,
-        "docker_containers": list(row.get("docker_containers") or []),
-        "docker_images": list(row.get("docker_images") or []),
-        "synced_at": row.get("synced_at"),
-    }
-
-
-def _decode_host(row: dict[str, Any]) -> dict[str, Any]:
-    cvss_score = decimal_to_number(row.get("cvss_score"))
-    remediation = None
-    if row.get("remediation_case_id"):
-        remediation = {
-            "case_id": row.get("remediation_case_id"),
-            "version": int(row.get("remediation_version") or 0),
-            "status": row.get("remediation_status"),
-            "assignee": row.get("remediation_assignee"),
-            "due_at": row.get("remediation_due_at"),
-            "resolved_at": row.get("remediation_resolved_at"),
-            "overdue": bool(row.get("remediation_overdue")),
-        }
-    return {
-        "asset_id": row.get("asset_id"),
-        "display_name": row.get("display_name"),
-        "hostname": row.get("hostname"),
-        "fqdn": row.get("fqdn"),
-        "ip_address": row.get("ip_address"),
-        "os_name": row.get("os_name"),
-        "os_version": row.get("os_version"),
-        "asset_type": row.get("asset_type"),
-        "severity": row.get("severity") or "unknown",
-        "cvss_score": cvss_score,
-        "max_cvss": cvss_score,
-        "finding_count": int(row.get("finding_count") or 0),
-        "unique_vulnerabilities": int(row.get("unique_vulnerabilities") or 0),
-        "high_risk_vulnerabilities": int(row.get("high_risk_vulnerabilities") or 0),
-        "objects": list(row.get("objects") or []),
-        "sources": list(row.get("sources") or []),
-        "docker_containers": list(row.get("docker_containers") or []),
-        "docker_images": list(row.get("docker_images") or []),
-        "last_seen": row.get("last_seen"),
-        "remediation": remediation,
-    }
-
-
-def _decode_snapshot_rows(rows: list[Any]) -> list[dict[str, Any]]:
-    snapshots: dict[int, dict[str, Any]] = {}
-    for raw_row in rows:
-        row = dict(raw_row)
-        snapshot_id = int(row["id"])
-        snapshot = snapshots.get(snapshot_id)
-        if snapshot is None:
-            snapshot = {
-                "id": snapshot_id,
-                "scope": row.get("scope") or VULNERABILITY_TRENDS_SCOPE,
-                "trigger_kind": row.get("trigger_kind"),
-                "trigger_id": row.get("trigger_id"),
-                "captured_at": row.get("captured_at"),
-                "totals": {
-                    "hosts_total": int(row.get("hosts_total") or 0),
-                    "affected_hosts": int(row.get("affected_hosts") or 0),
-                    "findings": int(row.get("findings") or 0),
-                    "unique_vulnerabilities": int(row.get("unique_vulnerabilities") or 0),
-                    "unique_cves": int(row.get("unique_cves") or 0),
-                    "high_risk_hosts": int(row.get("high_risk_hosts") or 0),
-                    "unrated_vulnerabilities": int(row.get("unrated_vulnerabilities") or 0),
-                },
-                "by_severity": {
-                    severity: {
-                        "findings": 0,
-                        "affected_hosts": 0,
-                        "unique_vulnerabilities": 0,
-                    }
-                    for severity in VULNERABILITY_SEVERITIES
-                },
-                "coverage": {
-                    "cards_total": int(row.get("coverage_cards_total") or 0),
-                    "cards_with_findings": int(row.get("coverage_cards_with_findings") or 0),
-                    "truncated_groups": int(row.get("coverage_truncated_groups") or 0),
-                    "complete": bool(row.get("coverage_complete")),
-                    "oldest_at": row.get("coverage_oldest_at"),
-                    "freshest_at": row.get("coverage_freshest_at"),
-                },
-            }
-            snapshots[snapshot_id] = snapshot
-
-        severity = row.get("severity")
-        if severity in VULNERABILITY_SEVERITIES:
-            snapshot["by_severity"][severity] = {
-                "findings": int(row.get("severity_findings") or 0),
-                "affected_hosts": int(row.get("severity_affected_hosts") or 0),
-                "unique_vulnerabilities": int(row.get("severity_unique_vulnerabilities") or 0),
-            }
-    return list(snapshots.values())
 
 
 _VALID_FINDING_SQL = """COALESCE(
@@ -1194,7 +845,7 @@ def _has_current_wazuh_matches(conn: Any) -> bool:
     return bool(row and row["present"])
 
 
-class VulnerabilityAnalyticsRepository:
+class VulnerabilityAnalyticsRepository(VulnerabilitySnapshotRepository):
     """Analytics over the latest asset cards and their retained aggregates."""
 
     def dashboard_primary(self) -> dict[str, Any] | None:
@@ -1262,179 +913,6 @@ class VulnerabilityAnalyticsRepository:
             ).fetchone()
             score = decimal_to_number(row["score"]) if row else None
             return {"cve": cve, "cvss_score": score, "source": "passport" if score is not None else None}
-
-    def capture_snapshot(
-        self,
-        *,
-        trigger_kind: str,
-        trigger_id: str,
-        captured_at: datetime | None = None,
-        scope: str = VULNERABILITY_TRENDS_SCOPE,
-        retention_days: int = VULNERABILITY_TRENDS_RETENTION_DAYS,
-    ) -> dict[str, Any]:
-        clean_kind = trigger_kind.strip()
-        clean_id = trigger_id.strip()
-        clean_scope = scope.strip()
-        if not clean_kind or not clean_id:
-            raise ValueError("trigger_kind and trigger_id must not be empty")
-        if not clean_scope:
-            raise ValueError("scope must not be empty")
-        if retention_days < 1:
-            raise ValueError("retention_days must be positive")
-
-        capture_time = captured_at or datetime.now(UTC)
-        if capture_time.tzinfo is None:
-            capture_time = capture_time.replace(tzinfo=UTC)
-        else:
-            capture_time = capture_time.astimezone(UTC)
-
-        schema.init_db()
-        with connection.connect() as conn:
-            inserted = conn.execute(
-                CAPTURE_SNAPSHOT_SQL,
-                (clean_scope, clean_kind, clean_id, capture_time),
-            ).fetchone()
-            created = inserted is not None
-            if inserted is not None:
-                self._prune_retained_snapshots(
-                    conn,
-                    snapshot_id=int(inserted["id"]),
-                    captured_at=capture_time,
-                    retention_days=retention_days,
-                    scope=clean_scope,
-                )
-            snapshot = self._snapshot_by_trigger(conn, clean_kind, clean_id)
-
-        if snapshot is None:
-            raise RuntimeError("Snapshot insert did not return or persist a row")
-        return {"created": created, "snapshot": snapshot}
-
-    def ensure_baseline(
-        self,
-        *,
-        captured_at: datetime | None = None,
-        trigger_id: str = "vulnerability-trends-v1",
-    ) -> dict[str, Any]:
-        # ON CONFLICT alone still computes the full inventory before discovering
-        # the existing baseline. The unique key also guards concurrent first runs.
-        schema.init_db()
-        with connection.connect() as conn:
-            existing = self._snapshot_by_trigger(conn, "baseline", trigger_id.strip())
-        if existing is not None:
-            return {"created": False, "snapshot": existing}
-        return self.capture_snapshot(
-            trigger_kind="baseline",
-            trigger_id=trigger_id,
-            captured_at=captured_at,
-        )
-
-    def trend_snapshots(
-        self,
-        *,
-        from_at: datetime,
-        to_at: datetime,
-        scope: str = VULNERABILITY_TRENDS_SCOPE,
-    ) -> list[dict[str, Any]]:
-        schema.init_db()
-        with connection.connect() as conn:
-            rows = conn.execute(
-                f"""
-                WITH range_snapshots AS (
-                    SELECT source.*
-                    FROM vulnerability_aggregate_snapshots AS source
-                    WHERE source.scope = %s
-                      AND source.captured_at >= %s
-                      AND source.captured_at <= %s
-                ),
-                predecessor AS (
-                    SELECT source.*
-                    FROM vulnerability_aggregate_snapshots AS source
-                    WHERE source.scope = %s
-                      AND source.captured_at < %s
-                    ORDER BY source.captured_at DESC, source.id DESC
-                    LIMIT 1
-                ),
-                selected_snapshots AS (
-                    SELECT * FROM range_snapshots
-                    UNION ALL
-                    SELECT * FROM predecessor
-                )
-                SELECT {SNAPSHOT_SELECT_COLUMNS}
-                FROM selected_snapshots AS snapshot
-                LEFT JOIN vulnerability_aggregate_snapshot_severity AS severity
-                    ON severity.snapshot_id = snapshot.id
-                ORDER BY
-                    snapshot.captured_at ASC,
-                    snapshot.id ASC,
-                    CASE severity.severity
-                        WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3
-                        WHEN 'low' THEN 4 ELSE 5
-                    END
-                """,
-                (scope, from_at, to_at, scope, from_at),
-            ).fetchall()
-        return _decode_snapshot_rows(rows)
-
-    def _snapshot_by_trigger(
-        self,
-        conn: Any,
-        trigger_kind: str,
-        trigger_id: str,
-    ) -> dict[str, Any] | None:
-        rows = conn.execute(
-            f"""
-            SELECT {SNAPSHOT_SELECT_COLUMNS}
-            FROM vulnerability_aggregate_snapshots AS snapshot
-            LEFT JOIN vulnerability_aggregate_snapshot_severity AS severity
-                ON severity.snapshot_id = snapshot.id
-            WHERE snapshot.trigger_kind = %s AND snapshot.trigger_id = %s
-            ORDER BY CASE severity.severity
-                WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3
-                WHEN 'low' THEN 4 ELSE 5
-            END
-            """,
-            (trigger_kind, trigger_id),
-        ).fetchall()
-        decoded = _decode_snapshot_rows(rows)
-        return decoded[0] if decoded else None
-
-    def _prune_retained_snapshots(
-        self,
-        conn: Any,
-        *,
-        snapshot_id: int,
-        captured_at: datetime,
-        retention_days: int,
-        scope: str,
-    ) -> None:
-        lock_row = conn.execute(
-            "SELECT pg_try_advisory_xact_lock(%s) AS acquired",
-            (_RETENTION_ADVISORY_LOCK_KEY,),
-        ).fetchone()
-        if not lock_row or not bool(lock_row.get("acquired")):
-            return
-        due_row = conn.execute(
-            """
-            SELECT NOT EXISTS (
-                SELECT 1
-                FROM vulnerability_aggregate_snapshots
-                WHERE scope = %s
-                  AND id <> %s
-                  AND captured_at >= date_trunc('day', %s::timestamptz)
-                  AND captured_at < date_trunc('day', %s::timestamptz) + INTERVAL '1 day'
-            ) AS due
-            """,
-            (scope, snapshot_id, captured_at, captured_at),
-        ).fetchone()
-        if due_row and bool(due_row.get("due")):
-            conn.execute(
-                """
-                DELETE FROM vulnerability_aggregate_snapshots
-                WHERE scope = %s
-                  AND captured_at < %s::timestamptz - make_interval(days => %s)
-                """,
-                (scope, captured_at, retention_days),
-            )
 
     def summary(
         self,

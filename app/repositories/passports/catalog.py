@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from app.repositories.search_patterns import contains_literal
-
 import json
 from collections.abc import Callable
 from typing import Any
+
+from app.repositories.search_patterns import contains_literal
 
 from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value
@@ -15,7 +15,13 @@ from ..asset_cards.passport_links import reconcile_asset_card_vulnerability_pass
 from ..circl import for_passport
 from ..circl_osv import for_passport as osv_for_passport
 from ..passport_replacements import rebind_reissued_findings
-from .counts import cached_passport_total, invalidate_passport_totals, passport_total_key, remember_passport_total
+from .counts import (
+    cached_passport_total,
+    invalidate_passport_totals,
+    observe_revision,
+    passport_total_key,
+    remember_passport_total,
+)
 from .replacements import _plan_passport_id_replacements
 from .serializers import decode_vulnerability_passport, decode_vulnerability_passport_summary
 
@@ -384,9 +390,12 @@ def list_vulnerability_passports(
 
     with connection.connect() as conn:
         revision = conn.execute(
-            "SELECT passport_revision FROM circl_sync_state WHERE source = 'cvelistv5'",
+            """SELECT (SELECT passport_revision FROM circl_sync_state WHERE source='cvelistv5') AS passport_revision,
+                      coalesce(sum(passports),0) AS shared_revision FROM snapshot_revisions""",
         ).fetchone()
-        counts_key = passport_total_key(q, severity, pdql_token, revision["passport_revision"] if revision else 0)
+        shared_revision = int(revision["shared_revision"]) if revision else 0
+        observe_revision(shared_revision)
+        counts_key = passport_total_key(q, severity, pdql_token, (revision["passport_revision"] or 0) if revision else 0)
         total = cached_passport_total(counts_key)
         if total is None:
             # The total only changes when the catalog changes (every write
@@ -394,7 +403,7 @@ def list_vulnerability_passports(
             total_row = conn.execute(f"SELECT COUNT(*) AS count FROM vulnerability_passports {where}", params).fetchone()
             assert total_row is not None
             total = int(total_row["count"] or 0)
-            remember_passport_total(counts_key, total)
+            remember_passport_total(counts_key, total, shared_revision)
         if offset >= total:
             # Page is past the end of the result set: answer empty without
             # running the stage-1/stage-2 queries (offset beyond total used

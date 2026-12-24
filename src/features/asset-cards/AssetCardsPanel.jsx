@@ -11,21 +11,21 @@ import {
   ActionMenu,
   Button,
   ConfirmDialog,
-  CopyableId,
   Disclosure,
   Field,
   Panel,
   Toggle,
 } from "../../shared/ui.jsx";
+import {
+  assetCardJobStageLabel,
+  assetCardJobStatusLabel,
+  filterAssetCandidates,
+} from "./cardPresentation.js";
 import { AssetCard, assetCardStats } from "./AssetCard.jsx";
 import { PassportCard, PassportModal } from "../passports/PassportCard.jsx";
 import { TaskPostprocessPanel } from "../tasks/TaskPostprocessPanel.jsx";
-import { FreshnessBadge } from "../../shared/badges.jsx";
-import {
-  clampNumber,
-  formatDateTime,
-  normalizeSearchText,
-} from "../../shared/values.js";
+import { AssetCardTable } from "./AssetCardTable.jsx";
+import { clampNumber, formatDateTime } from "../../shared/values.js";
 
 const ACTIVE_ASSET_CARD_JOB_STATUSES = new Set([
   "queued",
@@ -47,7 +47,13 @@ const ACTIVE_BULK_REFRESH_STATUSES = new Set([
   "recovering",
 ]);
 
-export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUser }) {
+export function AssetCardsPanel({
+  defaults,
+  busy,
+  runBusy,
+  showAlert,
+  currentUser,
+}) {
   const [form, setForm] = useState({
     pdql: "",
     utc_offset: "+05:00",
@@ -284,8 +290,8 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
           `/api/scanner-tasks/${encodeURIComponent(assetRefreshRun.mp_task_id)}/postprocess-runs/latest`,
         );
         if (!alive) return;
-        setAssetRefreshRun(nextRun);
         if (ACTIVE_SCAN_POSTPROCESS_STATUSES.has(nextRun.status)) {
+          setAssetRefreshRun(nextRun);
           timerId = window.setTimeout(poll, 3000);
           return;
         }
@@ -319,6 +325,7 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
             "error",
           );
         }
+        if (alive) setAssetRefreshRun(nextRun);
       } catch (_error) {
         if (alive) timerId = window.setTimeout(poll, 5000);
       }
@@ -328,7 +335,12 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
       alive = false;
       window.clearTimeout(timerId);
     };
-  }, [assetRefreshRun?.mp_task_id, refreshLocalCards, showAlert]);
+  }, [
+    assetRefreshRun?.mp_task_id,
+    assetRefreshRun?.status,
+    refreshLocalCards,
+    showAlert,
+  ]);
 
   useEffect(() => {
     if (
@@ -764,129 +776,20 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
         </Button>
       </div>
       <div className="table-shell">
-        <table className="asset-card-list-table">
-          <thead>
-            <tr>
-              <SortableHeader
-                column="display_name"
-                sort={cardSort}
-                onSort={changeCardSort}
-              >
-                Актив
-              </SortableHeader>
-              <SortableHeader
-                column="ip_address"
-                sort={cardSort}
-                onSort={changeCardSort}
-              >
-                IP / FQDN
-              </SortableHeader>
-              <SortableHeader
-                column="os_name"
-                sort={cardSort}
-                onSort={changeCardSort}
-              >
-                Платформа
-              </SortableHeader>
-              <SortableHeader
-                column="last_seen"
-                sort={cardSort}
-                onSort={changeCardSort}
-                initialDirection="desc"
-              >
-                Обновлено
-              </SortableHeader>
-              <th>Действия</th>
-            </tr>
-          </thead>
-          <tbody>
-            {cards.length ? (
-              cards.map((row) => {
-                const stats = assetCardStats(row);
-                return (
-                  <tr key={row.asset_id}>
-                    <td className="wide-cell">
-                      <strong>
-                        {row.display_name || row.hostname || row.asset_id}
-                      </strong>
-                      <span>
-                        <CopyableId value={row.asset_id} label="ID актива" />
-                      </span>
-                    </td>
-                    <td>
-                      {[row.ip_address, row.fqdn].filter(Boolean).join(" / ") ||
-                        "—"}
-                    </td>
-                    <td>
-                      {[row.os_name, row.os_version]
-                        .filter(Boolean)
-                        .join(" ") || "—"}
-                      <small className="table-cell-meta">
-                        {row.asset_type || "Тип не указан"} ·{" "}
-                        {formatCount(stats.table_rows)} строк ·{" "}
-                        {formatCount(stats.collections)} коллекций
-                      </small>
-                    </td>
-                    <td>
-                      <FreshnessBadge
-                        value={row.last_seen}
-                        freshForHours={14 * 24}
-                        staleAfterHours={14 * 24}
-                      />
-                    </td>
-                    <td>
-                      <div className="row-actions">
-                        <Button
-                          variant="tiny"
-                          busy={
-                            busy.assetCardOpen &&
-                            selectedCard?.asset_id === row.asset_id
-                          }
-                          onClick={() => openLocalCard(row)}
-                        >
-                          Открыть
-                        </Button>
-                        {canBuildAssetCards || canManageAssetCards ? (
-                          <ActionMenu label="Ещё">
-                            {canBuildAssetCards ? (
-                              <Button
-                                variant="tiny"
-                                disabled={
-                                  assetCardJobActive || assetRefreshActive
-                                }
-                                busy={busy[`assetCardUpdate:${row.asset_id}`]}
-                                onClick={() => updateLocalCard(row)}
-                              >
-                                Обновить
-                              </Button>
-                            ) : null}
-                            {canManageAssetCards ? (
-                              <Button
-                                variant="tiny-danger"
-                                busy={busy[`assetCardDelete:${row.asset_id}`]}
-                                onClick={() => setPendingCardDelete(row)}
-                              >
-                                Удалить
-                              </Button>
-                            ) : null}
-                          </ActionMenu>
-                        ) : null}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })
-            ) : (
-              <tr>
-                <td colSpan={5} className="empty-cell">
-                  {canBuildAssetCards
-                    ? "Соберите карточку или загрузите сохранённые из БД."
-                    : "Загрузите сохранённые карточки из БД."}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+        <AssetCardTable
+          cards={cards}
+          cardSort={cardSort}
+          changeCardSort={changeCardSort}
+          busy={busy}
+          selectedCard={selectedCard}
+          openLocalCard={openLocalCard}
+          canBuildAssetCards={canBuildAssetCards}
+          canManageAssetCards={canManageAssetCards}
+          assetCardJobActive={assetCardJobActive}
+          assetRefreshActive={assetRefreshActive}
+          updateLocalCard={updateLocalCard}
+          setPendingCardDelete={setPendingCardDelete}
+        />
       </div>
       {canBuildAssetCards ? (
         <Disclosure className="asset-card-build" title="Сбор из MP VM">
@@ -1185,7 +1088,9 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
                 >
                   <span style={{ width: `${progress}%` }} />
                 </div>
-                {job.message ? <small>{messageLabel(job.message)}</small> : null}
+                {job.message ? (
+                  <small>{messageLabel(job.message)}</small>
+                ) : null}
               </div>
             );
           })}
@@ -1240,7 +1145,9 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
           >
             <span style={{ width: `${assetCardJobProgress}%` }} />
           </div>
-          {assetCardJob.message ? <small>{messageLabel(assetCardJob.message)}</small> : null}
+          {assetCardJob.message ? (
+            <small>{messageLabel(assetCardJob.message)}</small>
+          ) : null}
         </section>
       ) : null}
 
@@ -1417,7 +1324,6 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
         </details>
       ) : null}
 
-
       {assetWindowOpen ? (
         <PassportModal
           title="Карточка актива"
@@ -1470,68 +1376,5 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
         onConfirm={() => deleteLocalCard(pendingCardDelete)}
       />
     </Panel>
-  );
-}
-
-function filterAssetCandidates(rows, query) {
-  const normalizedQuery = normalizeSearchText(query);
-  if (!normalizedQuery) return rows;
-  return rows.filter((row) =>
-    buildAssetCandidateSearchText(row).includes(normalizedQuery),
-  );
-}
-
-function buildAssetCandidateSearchText(row) {
-  return normalizeSearchText(
-    [
-      row.asset_id,
-      row.display_name,
-      row.os_name,
-      row.creation_time,
-      row.update_time,
-      JSON.stringify(row.raw_record || {}),
-    ]
-      .filter(Boolean)
-      .join(" "),
-  );
-}
-
-function assetCardJobStatusLabel(status) {
-  return (
-    {
-      queued: "в очереди",
-      running: "выполняется",
-      cancelling: "останавливается",
-      cancelled: "остановлена",
-      completed: "завершена",
-      failed: "ошибка",
-      interrupted: "прервана перезапуском",
-    }[status] ||
-    status ||
-    "неизвестно"
-  );
-}
-
-function assetCardJobStageLabel(stage) {
-  return (
-    {
-      queued: "ожидание",
-      starting: "подготовка",
-      collecting: "сбор данных",
-      timeline: "timeline token",
-      root: "корневой объект",
-      tree_and_vulnerabilities: "дерево и уязвимости",
-      tree_ready: "дерево собрано, загружаются уязвимости",
-      vulnerabilities_ready: "уязвимости собраны, загружается дерево",
-      assembling: "сборка результата",
-      saving: "сохранение",
-      cancelling: "остановка",
-      cancelled: "остановлено",
-      completed: "готово",
-      failed: "ошибка",
-      interrupted: "прервано",
-    }[stage] ||
-    stage ||
-    "неизвестно"
   );
 }

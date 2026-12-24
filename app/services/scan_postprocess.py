@@ -6,16 +6,16 @@ import re
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import psycopg
 import requests
 from fastapi import HTTPException
 
-from .. import db
 from ..api.schemas import ASSET_CARD_MAX_DEPTH
 from ..core import get_settings
+from ..core.ports import Provider, ServicesScanPostprocessPorts, unbound
 from ..diagnostics import log_event, new_trace_id, redact
 from ..mpvm.common import as_dict
 from ..mpvm.docker_vulnerabilities import docker_dynamic_group_from_options
@@ -33,12 +33,23 @@ from ..mpvm_client import (
     is_host_discovery_profile,
     status_strings,
 )
+from ..mpvm_identity import current as current_principal
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..persistence import codecs
-from .main_host import host
+from ..repositories.asset_cards import build_jobs as build_jobs_repo
+from ..repositories.asset_cards import cards as cards_repo
+from ..repositories.personal_sessions import pause_scan
+from ..repositories.scan_tasks import evidence as evidence_repo
+from ..repositories.scan_tasks import postprocess as postprocess_repo
+from ..repositories.scan_tasks import tasks as tasks_repo
+from . import asset_removal
+from .execution_mode import external, owns
+from .personal_sessions import ReconnectRequired
 from .stale_scan_assets import cleanup_stale_scan_assets
 
-# Defaults are bound when the function is defined, so they cannot come from the
-# lazily resolved app.main; they are derived from the same cached settings.
+ports: Provider[ServicesScanPostprocessPorts] = unbound
+
+
 _DEFAULT_DOCKER_GROUP_ITERATIONS = min(10, get_settings().docker_dynamic_group_iterations)
 _DEFAULT_DOCKER_GROUP_SETTLE_SECONDS = min(300, get_settings().docker_dynamic_group_settle_seconds)
 _DEFAULT_DOCKER_GROUP_TIMEOUT_SECONDS = min(900, get_settings().docker_dynamic_group_timeout_seconds)
@@ -72,41 +83,46 @@ SCAN_POSTPROCESS_CANCEL_EVENTS: dict[str, threading.Event] = {}
 
 
 def cancel_scan_postprocess_run(run_id: str) -> dict[str, Any]:
-    run = db.request_scan_postprocess_cancel(run_id)
+    deps = ports()
+    run = postprocess_repo.request_scan_postprocess_cancel(run_id)
     if not run:
-        current = db.get_scan_postprocess_run(run_id)
+        current = postprocess_repo.get_scan_postprocess_run(run_id)
         if current:
             return current
         raise HTTPException(status_code=404, detail="Scan post-processing run not found.")
 
     with SCAN_POSTPROCESS_FUTURES_LOCK:
-        SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event()).set()
+        if not external() or run_id in SCAN_POSTPROCESS_CANCEL_EVENTS:
+            SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event()).set()
 
     # Stop both the remote scan and a currently running local card build. The
     # worker also observes the durable flag, so this remains safe across races
     # and application restarts.
     try:
-        client, token = host.require_mpvm()
-        client.stop_scanner_task_best_effort(token, str(run["mp_task_id"]))
+        if not external():
+            client, token = deps.require_mpvm()
+            client.stop_scanner_task_best_effort(token, str(run["mp_task_id"]))
     except (HTTPException, MpVmApiError, requests.RequestException):
         scan_log(logging.WARNING, "cancel_remote_stop_deferred", postprocess_run_id=run_id)
-    for item in db.list_scan_postprocess_items(run_id):
+    for item in postprocess_repo.list_scan_postprocess_items(run_id):
         build_job_id = str(item.get("build_job_id") or "").strip()
         if build_job_id:
-            build_job = db.get_asset_card_build_job(build_job_id)
+            build_job = build_jobs_repo.get_asset_card_build_job(build_job_id)
             if build_job and build_job.get("status") in {"queued", "running", "cancelling"}:
-                host.cancel_asset_card_build_job(build_job_id)
-    return db.get_scan_postprocess_run(run_id) or run
+                deps.cancel_asset_card_build_job(build_job_id)
+    return postprocess_repo.get_scan_postprocess_run(run_id) or run
 
 
 def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None:
+    if not owns("remote"):
+        return
     with SCAN_POSTPROCESS_FUTURES_LOCK:
         current = SCAN_POSTPROCESS_FUTURES.get(run_id)
         if current and not current.done():
             scan_log(logging.DEBUG, "schedule_skipped_already_running", postprocess_run_id=run_id)
             return
         SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event())
-        future = host.CONTAINER.operation_runner.submit(
+        future = ports().CONTAINER.operation_runner.submit(
             "scan-postprocess",
             run_scan_postprocess,
             run_id=run_id,
@@ -125,49 +141,69 @@ def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None
     future.add_done_callback(forget)
 
 
-def resume_scan_postprocess_runs(*, strict: bool = False) -> None:
-    if not host.SESSION.client or not host.SESSION.access_token:
+def resume_scan_postprocess_runs(*, strict: bool = False, cleanup: bool = True) -> None:
+    if not owns("remote"):
+        return
+    deps = ports()
+    if current_principal.get() is not None:
+        client, token = deps.require_mpvm()
+    else:
+        client, token = deps.SESSION.client, deps.SESSION.access_token
+    if not client or not token:
         scan_log(logging.DEBUG, "resume_skipped_no_session")
         return
     try:
-        refresh_cleanup_runs = db.list_pending_asset_refresh_task_cleanups()
-        docker_cleanup_runs = db.list_pending_docker_group_cleanups()
-        runs = db.list_resumable_scan_postprocess_runs()
+        refresh_cleanup_runs = postprocess_repo.list_pending_asset_refresh_task_cleanups() if cleanup else []
+        docker_cleanup_runs = postprocess_repo.list_pending_docker_group_cleanups() if cleanup else []
+        runs = postprocess_repo.list_resumable_scan_postprocess_runs()
     except psycopg.Error:
         if strict:
             raise
         SCAN_LOG.exception("[scan-postprocess] failed to list resumable runs")
         return
+    if not (runs or refresh_cleanup_runs or docker_cleanup_runs):
+        return
     scan_log(logging.INFO, "refresh_task_cleanup_resume", pending_count=len(refresh_cleanup_runs))
     for cleanup_run in refresh_cleanup_runs:
         cleanup_auto_created_refresh_task(
-            client=host.SESSION.client,
-            token=host.SESSION.access_token,
+            client=client,
+            token=token,
             run_id=str(cleanup_run["run_id"]),
             task_id=str(cleanup_run["mp_task_id"]),
         )
     scan_log(logging.INFO, "docker_group_cleanup_resume", pending_count=len(docker_cleanup_runs))
     for cleanup_run in docker_cleanup_runs:
-        host.schedule_scan_docker_group_cleanup(
+        deps.schedule_scan_docker_group_cleanup(
             run_id=str(cleanup_run["run_id"]),
-            auth=host.SESSION.client.auth,
-            token=host.SESSION.access_token,
+            auth=client.auth,
+            token=token,
             options=cleanup_run.get("options"),
         )
     scan_log(logging.INFO, "resume_scan", resumable_count=len(runs))
     for run in runs:
-        host.schedule_scan_postprocess(str(run["run_id"]), host.SESSION.client.auth, host.SESSION.access_token)
+        deps.schedule_scan_postprocess(str(run["run_id"]), client.auth, token)
 
 
 def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
     with SCAN_POSTPROCESS_FUTURES_LOCK:
         SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event())
     worker_id = str(uuid.uuid4())
-    claimed = db.claim_scan_postprocess_run(run_id, worker_id)
+    claimed = postprocess_repo.claim_scan_postprocess_run(run_id, worker_id)
     if not claimed:
         scan_log(logging.INFO, "claim_skipped", postprocess_run_id=run_id, worker_id=worker_id)
         return
-    client = host.MpVmClient(auth)
+    token_owner = postprocess_repo.owner.set((run_id, worker_id))
+    try:
+        _process_claimed(run_id, auth, token, claimed, worker_id)
+    finally:
+        postprocess_repo.owner.reset(token_owner)
+
+
+def _process_claimed(
+    run_id: str, auth: AuthConfig, token: str, claimed: dict[str, Any], worker_id: str,
+) -> None:
+    deps = ports()
+    client = deps.MpVmClient(auth)
     task_id = str(claimed["mp_task_id"])
     options = as_dict(claimed.get("options"))
     started_from = str(claimed["started_from"])
@@ -175,6 +211,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
     poll_seconds = max(1.0, float(options.get("task_poll_seconds") or 15))
     require_clean_jobs = bool(options.get("require_clean_jobs"))
     scan_finished_at: str | None = None
+    paused = False
     scan_log(
         logging.INFO,
         "run_started",
@@ -216,7 +253,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
                 task_id=task_id,
                 total_job_count=monitoring["total_job_count"],
             )
-            db.update_scan_task_status(
+            tasks_repo.update_scan_task_status(
                 task_id,
                 "postprocess_completed_with_errors",
                 {"postprocess_run_id": run_id, "reason": "no successful targets"},
@@ -227,28 +264,28 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
                 else None
             )
             cleanup_text = " Refresh task deleted." if cleanup_deleted else " Refresh task deletion is pending." if cleanup_deleted is False else ""
-            host.schedule_scan_docker_group_cleanup(
+            deps.schedule_scan_docker_group_cleanup(
                 run_id=run_id,
                 auth=auth,
                 token=token,
                 options=options,
                 scan_finished_at=scan_finished_at,
             )
-            db.finish_scan_postprocess_run(
+            postprocess_repo.finish_scan_postprocess_run(
                 run_id,
                 status="completed_with_errors",
                 stage="completed_with_errors",
                 message=f"The scanner run has no jobs with errorStatus=success.{cleanup_text}{cleanup_summary}",
             )
             if removed_count:
-                host.capture_vulnerability_snapshot("scan_postprocess", run_id)
+                deps.capture_vulnerability_snapshot("scan_postprocess", run_id)
             return
 
-        summary = db.refresh_scan_postprocess_counts(run_id) or {}
+        summary = postprocess_repo.refresh_scan_postprocess_counts(run_id) or {}
         failed_count = int(summary.get("failed_count") or 0)
         completed_count = int(summary.get("completed_count") or 0)
         if completed_count and scan_finished_at:
-            db.record_completed_scan_evidence(
+            evidence_repo.record_completed_scan_evidence(
                 run_id,
                 mp_task_id=task_id,
                 scanned_at=scan_finished_at,
@@ -258,7 +295,7 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
         message = f"Completed {completed_count} asset(s); failures: {failed_count}.{cleanup_summary}"
         if refresh_result:
             message += f" Asset card refreshed as {refresh_result['asset_id']}."
-        db.update_scan_task_status(
+        tasks_repo.update_scan_task_status(
             task_id,
             "postprocess_completed_with_errors" if failed_count else "postprocess_completed",
             {"postprocess_run_id": run_id, "completed_count": completed_count, "failed_count": failed_count},
@@ -271,16 +308,16 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
                 message += " Refresh task deletion is pending."
                 if final_status == "completed":
                     final_status = "completed_with_errors"
-        host.schedule_scan_docker_group_cleanup(
+        deps.schedule_scan_docker_group_cleanup(
             run_id=run_id,
             auth=auth,
             token=token,
             options=options,
             scan_finished_at=scan_finished_at,
         )
-        db.finish_scan_postprocess_run(run_id, status=final_status, stage=final_status, message=message)
+        postprocess_repo.finish_scan_postprocess_run(run_id, status=final_status, stage=final_status, message=message)
         if completed_count or removed_count:
-            host.capture_vulnerability_snapshot("scan_postprocess", run_id)
+            deps.capture_vulnerability_snapshot("scan_postprocess", run_id)
         scan_log(
             logging.INFO if final_status == "completed" else logging.ERROR,
             "run_finished",
@@ -304,21 +341,25 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
             if cleanup_deleted is False
             else ""
         )
-        db.update_scan_task_status(task_id, "postprocess_cancelled", {"postprocess_run_id": run_id})
-        host.schedule_scan_docker_group_cleanup(
+        tasks_repo.update_scan_task_status(task_id, "postprocess_cancelled", {"postprocess_run_id": run_id})
+        deps.schedule_scan_docker_group_cleanup(
             run_id=run_id,
             auth=auth,
             token=token,
             options=options,
             scan_finished_at=scan_finished_at or codecs.now_utc(),
         )
-        db.finish_scan_postprocess_run(
+        postprocess_repo.finish_scan_postprocess_run(
             run_id,
             status="cancelled",
             stage="cancelled",
             message=f"Scan post-processing cancelled.{cleanup_text}",
         )
         scan_log(logging.INFO, "run_cancelled", postprocess_run_id=run_id, task_id=task_id)
+    except ReconnectRequired:
+        paused = True
+        pause_scan(run_id, worker_id)
+        return
     except Exception as exc:
         error = str(exc)[:4000]
         SCAN_LOG.exception(
@@ -329,26 +370,26 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
             error,
         )
         try:
-            partial_items = db.list_scan_postprocess_items(run_id)
+            partial_items = postprocess_repo.list_scan_postprocess_items(run_id)
         except Exception:
             partial_items = []
         final_status = "completed_with_errors" if partial_items else "failed"
         task_status = "postprocess_completed_with_errors" if partial_items else "postprocess_failed"
-        db.update_scan_task_status(task_id, task_status, {"postprocess_run_id": run_id, "error": error})
+        tasks_repo.update_scan_task_status(task_id, task_status, {"postprocess_run_id": run_id, "error": error})
         cleanup_deleted = (
             cleanup_auto_created_refresh_task(client=client, token=token, run_id=run_id, task_id=task_id)
             if options.get("auto_created_refresh_task")
             else None
         )
         cleanup_text = " Refresh task deleted." if cleanup_deleted else " Refresh task deletion is pending." if cleanup_deleted is False else ""
-        host.schedule_scan_docker_group_cleanup(
+        deps.schedule_scan_docker_group_cleanup(
             run_id=run_id,
             auth=auth,
             token=token,
             options=options,
             scan_finished_at=scan_finished_at or codecs.now_utc(),
         )
-        db.finish_scan_postprocess_run(
+        postprocess_repo.finish_scan_postprocess_run(
             run_id,
             status=final_status,
             stage=final_status,
@@ -360,7 +401,8 @@ def run_scan_postprocess(*, run_id: str, auth: AuthConfig, token: str) -> None:
             error=error,
         )
     finally:
-        cleanup_finished_task_prechecks(client=client, token=token, task_id=task_id)
+        if not paused:
+            cleanup_finished_task_prechecks(client=client, token=token, task_id=task_id)
         client.session.close()
         with SCAN_POSTPROCESS_FUTURES_LOCK:
             SCAN_POSTPROCESS_CANCEL_EVENTS.pop(run_id, None)
@@ -397,7 +439,7 @@ def cleanup_auto_created_refresh_task(
 ) -> bool:
     try:
         response = client.delete_scanner_task(token, task_id, mode="delete_v3")
-        db.delete_scan_task(task_id)
+        tasks_repo.delete_scan_task(task_id)
         update_refresh_task_cleanup_message(run_id, f"Refresh task {task_id} deleted from MP VM.")
         scan_log(
             logging.INFO,
@@ -425,12 +467,12 @@ def cleanup_auto_created_refresh_task(
 
 
 def update_refresh_task_cleanup_message(run_id: str, cleanup_message: str) -> None:
-    run = db.get_scan_postprocess_run(run_id)
+    run = postprocess_repo.get_scan_postprocess_run(run_id)
     if not run:
         return
     base_message = str(run.get("message") or "").split(" Refresh task cleanup:", 1)[0].strip()
     prefix = f"{base_message} " if base_message else ""
-    db.update_scan_postprocess_run(run_id, message=f"{prefix}Refresh task cleanup: {cleanup_message}"[:4000])
+    postprocess_repo.update_scan_postprocess_run(run_id, message=f"{prefix}Refresh task cleanup: {cleanup_message}"[:4000])
 
 
 def finalize_asset_card_refresh(run_id: str, options: dict[str, Any]) -> dict[str, Any] | None:
@@ -440,8 +482,8 @@ def finalize_asset_card_refresh(run_id: str, options: dict[str, Any]) -> dict[st
     completed_ids = sorted(
         {
             str(item.get("asset_id"))
-            for item in db.list_scan_postprocess_items(run_id)
-            if item.get("status") == "completed" and item.get("asset_id") and db.asset_card_exists(str(item["asset_id"]))
+            for item in postprocess_repo.list_scan_postprocess_items(run_id)
+            if item.get("status") == "completed" and item.get("asset_id") and cards_repo.asset_card_exists(str(item["asset_id"]))
         }
     )
     if source_asset_id in completed_ids:
@@ -459,7 +501,7 @@ def finalize_asset_card_refresh(run_id: str, options: dict[str, Any]) -> dict[st
         )
         return None
     if refreshed_asset_id != source_asset_id:
-        db.delete_asset_card(source_asset_id)
+        cards_repo.delete_asset_card(source_asset_id)
     scan_log(
         logging.INFO,
         "asset_refresh_replaced",
@@ -483,6 +525,7 @@ def monitor_successful_scan_jobs(
     require_clean_jobs: bool,
     docker_group_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    deps = ports()
     monitor_started = time.perf_counter()
     scan_deadline = time.monotonic() + timeout_seconds
     resolution_deadline: float | None = None
@@ -491,7 +534,7 @@ def monitor_successful_scan_jobs(
     successful_jobs: list[dict[str, Any]] = []
     pending_targets: dict[str, str | None] = {}
     target_errors: dict[str, str] = {}
-    existing_items = db.list_scan_postprocess_items(postprocess_run_id)
+    existing_items = postprocess_repo.list_scan_postprocess_items(postprocess_run_id)
     seen_asset_ids = {str(item["asset_id"]) for item in existing_items if item.get("asset_id")}
     resolved_job_targets = {
         (str(item.get("mp_job_id") or ""), str(item.get("target") or ""))
@@ -520,7 +563,7 @@ def monitor_successful_scan_jobs(
         if worker_client is None:
             # Unit-test callers sometimes use a lightweight auth stub. Production
             # always supplies AuthConfig and receives one isolated Session per worker.
-            worker_client = host.MpVmClient(auth) if isinstance(auth, AuthConfig) else client
+            worker_client = deps.MpVmClient(auth) if isinstance(auth, AuthConfig) else client
             worker_state.client = worker_client
             if worker_client is not client:
                 with resolution_lock:
@@ -532,7 +575,7 @@ def monitor_successful_scan_jobs(
         nonlocal resolution_queue_wait_ms, resolution_request_count
         queued_at = time.perf_counter()
         try:
-            with host.BACKGROUND_REQUEST_SEMAPHORE:
+            with deps.BACKGROUND_REQUEST_SEMAPHORE:
                 started = time.perf_counter()
                 with resolution_lock:
                     resolution_queue_wait_ms += (started - queued_at) * 1000
@@ -569,7 +612,7 @@ def monitor_successful_scan_jobs(
         # Scanner-task assets are built in discrete waves. Do not queue the next
         # wave until every card in the current group has reached a terminal
         # state; this keeps task processing predictable and bounds DB/MP VM load.
-        if len(asset_futures) >= host.SCAN_ASSET_PROCESS_WORKERS:
+        if len(asset_futures) >= deps.SCAN_ASSET_PROCESS_WORKERS:
             drain_asset_batch()
         asset_futures.add(
             executor.submit(
@@ -582,10 +625,10 @@ def monitor_successful_scan_jobs(
         )
 
     with ThreadPoolExecutor(
-        max_workers=host.SCAN_ASSET_PROCESS_WORKERS,
+        max_workers=deps.SCAN_ASSET_PROCESS_WORKERS,
         thread_name_prefix="scan-asset-process",
     ) as asset_executor, ThreadPoolExecutor(
-        max_workers=host.SCAN_TARGET_RESOLUTION_WORKERS,
+        max_workers=deps.SCAN_TARGET_RESOLUTION_WORKERS,
         thread_name_prefix="scan-target-resolution",
     ) as resolution_executor:
         for item in existing_items:
@@ -606,7 +649,7 @@ def monitor_successful_scan_jobs(
 
         while True:
             raise_if_scan_postprocess_cancelled(postprocess_run_id)
-            with host.BACKGROUND_REQUEST_SEMAPHORE:
+            with deps.BACKGROUND_REQUEST_SEMAPHORE:
                 runs = client.get_task_runs(token, task_id, time_from=started_from)
             if not runs and not logged_waiting_for_run:
                 logged_waiting_for_run = True
@@ -633,7 +676,7 @@ def monitor_successful_scan_jobs(
                             run_error_status=latest_run.get("errorStatus"),
                             run_started_at=latest_run.get("startedAt"),
                         )
-                    with host.BACKGROUND_REQUEST_SEMAPHORE:
+                    with deps.BACKGROUND_REQUEST_SEMAPHORE:
                         latest_jobs, successful_jobs = client.split_successful_run_jobs(
                             token,
                             mp_run_id,
@@ -706,8 +749,8 @@ def monitor_successful_scan_jobs(
                     run_started_at = str(latest_run.get("startedAt") or started_from)
                     resolution_results: list[tuple[str, str | None, list[dict[str, Any]], str]] = []
                     target_items = list(pending_targets.items())
-                    for offset in range(0, len(target_items), host.SCAN_TARGET_RESOLUTION_WORKERS):
-                        window = target_items[offset:offset + host.SCAN_TARGET_RESOLUTION_WORKERS]
+                    for offset in range(0, len(target_items), deps.SCAN_TARGET_RESOLUTION_WORKERS):
+                        window = target_items[offset:offset + deps.SCAN_TARGET_RESOLUTION_WORKERS]
                         window_futures = [
                             resolution_executor.submit(resolve_target, target, job_id, run_started_at)
                             for target, job_id in window
@@ -735,7 +778,7 @@ def monitor_successful_scan_jobs(
                                 target_scheduled = True
                                 continue
                             try:
-                                item = db.upsert_scan_postprocess_item(
+                                item = postprocess_repo.upsert_scan_postprocess_item(
                                     postprocess_run_id,
                                     item_key=f"asset:{asset_id}",
                                     mp_job_id=asset.get("mp_job_id"),
@@ -797,7 +840,7 @@ def monitor_successful_scan_jobs(
                     if terminal and scan_finished_at is None:
                         scan_finished_at = str(latest_run.get("finishedAt") or codecs.now_utc())
                         if docker_dynamic_group_from_options(docker_group_options):
-                            host.remember_docker_scan_finished_at(postprocess_run_id, scan_finished_at, confirmed=True)
+                            deps.remember_docker_scan_finished_at(postprocess_run_id, scan_finished_at, confirmed=True)
                         scan_log(
                             logging.INFO,
                             "mp_run_finished",
@@ -807,14 +850,14 @@ def monitor_successful_scan_jobs(
                             scan_finished_at=scan_finished_at,
                         )
                     if terminal and resolution_deadline is None:
-                        resolution_deadline = time.monotonic() + host.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
+                        resolution_deadline = time.monotonic() + deps.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
                     progress = (
                         mp_run_id, run_started_at, bool(seen_asset_ids), len(latest_jobs),
                         len(successful_jobs), len(successful_scan_target_jobs(successful_jobs)), len(seen_asset_ids),
                     )
                     if progress != last_persisted_progress:
                         last_persisted_progress = progress
-                        db.update_scan_postprocess_run(
+                        postprocess_repo.update_scan_postprocess_run(
                             postprocess_run_id,
                             mp_run_id=mp_run_id,
                             run_started_at=run_started_at,
@@ -852,8 +895,8 @@ def monitor_successful_scan_jobs(
                     task_id=task_id,
                     timeout_seconds=timeout_seconds,
                 )
-                resolution_deadline = now + host.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
-            sleep_seconds = min(poll_seconds, host.SCAN_ASSET_RESOLUTION_POLL_SECONDS)
+                resolution_deadline = now + deps.SCAN_ASSET_RESOLUTION_TIMEOUT_SECONDS
+            sleep_seconds = min(poll_seconds, deps.SCAN_ASSET_RESOLUTION_POLL_SECONDS)
             cancel_event = scan_postprocess_cancel_event(postprocess_run_id)
             if cancel_event:
                 if cancel_event.wait(sleep_seconds):
@@ -862,7 +905,7 @@ def monitor_successful_scan_jobs(
                 time.sleep(sleep_seconds)
 
         for target, pending_job_id in pending_targets.items():
-            item = db.upsert_scan_postprocess_item(
+            item = postprocess_repo.upsert_scan_postprocess_item(
                 postprocess_run_id,
                 item_key=f"target:{target}",
                 mp_job_id=pending_job_id,
@@ -872,7 +915,7 @@ def monitor_successful_scan_jobs(
                 status="resolution_failed",
                 stage="resolution_failed",
             )
-            db.update_scan_postprocess_item(
+            postprocess_repo.update_scan_postprocess_item(
                 int(item["id"]),
                 status="resolution_failed",
                 stage="resolution_failed",
@@ -902,7 +945,7 @@ def monitor_successful_scan_jobs(
     if scan_finished_at is None:
         scan_finished_at = codecs.now_utc()
         if docker_dynamic_group_from_options(docker_group_options):
-            host.remember_docker_scan_finished_at(postprocess_run_id, scan_finished_at, confirmed=False)
+            deps.remember_docker_scan_finished_at(postprocess_run_id, scan_finished_at, confirmed=False)
     return {
         "confirmed_finished_at": latest_run.get("finishedAt")
         if status_strings(latest_run.get("status")) in ({"finished"}, {"completed"})
@@ -918,8 +961,8 @@ def monitor_successful_scan_jobs(
         "scan_finished_at": scan_finished_at,
         "stats": {
             "elapsed_ms": round((time.perf_counter() - monitor_started) * 1000, 2),
-            "asset_process_workers": host.SCAN_ASSET_PROCESS_WORKERS,
-            "target_resolution_workers": host.SCAN_TARGET_RESOLUTION_WORKERS,
+            "asset_process_workers": deps.SCAN_ASSET_PROCESS_WORKERS,
+            "target_resolution_workers": deps.SCAN_TARGET_RESOLUTION_WORKERS,
             "target_resolution_peak_active": resolution_peak_active,
             "target_resolution_requests": resolution_request_count,
             "target_resolution_errors": resolution_error_count,
@@ -937,7 +980,7 @@ def resolve_scanned_target_once(
     mp_job_id: str | None,
     run_started_at: str,
 ) -> tuple[list[dict[str, Any]], str]:
-    records = host.query_scanned_asset_records(client, token, target)
+    records = ports().query_scanned_asset_records(client, token, target)
     require_freshness = "/" in target
     assets = [
         normalize_scanned_asset_record(record, target=target, mp_job_id=mp_job_id)
@@ -992,7 +1035,7 @@ def refresh_docker_containers_for_scanned_asset(
                 time.sleep(settle_seconds)
         raise_if_scan_postprocess_cancelled(parent_operation_id)
         docker_source: dict[str, Any] | None = None
-        db.update_scan_postprocess_item(
+        postprocess_repo.update_scan_postprocess_item(
             item_id,
             status="preparing",
             stage="probing_docker_containers",
@@ -1009,7 +1052,7 @@ def refresh_docker_containers_for_scanned_asset(
             iterations=iterations,
         )
         try:
-            docker_source, warning = host.build_docker_vulnerability_source(
+            docker_source, warning = ports().build_docker_vulnerability_source(
                 token=token,
                 asset_id=asset_id,
                 asset_type="Host",
@@ -1054,11 +1097,13 @@ def refresh_docker_containers_for_scanned_asset(
 
 
 def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token: str) -> None:
+    deps = ports()
     item_id = int(item["id"])
     asset_id = str(item["asset_id"])
     removal_operation_id = item.get("removal_operation_id")
-    card_saved = bool(removal_operation_id)
-    client = host.MpVmClient(auth)
+    key = f"scan:{item.get('postprocess_run_id')}:{item_id}"
+    card_saved = bool(removal_operation_id) or item.get("status") == "card_saved"
+    client = deps.MpVmClient(auth)
     context = {
         "postprocess_run_id": item.get("postprocess_run_id"),
         "item_id": item_id,
@@ -1074,6 +1119,8 @@ def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token:
     )
     try:
         raise_if_scan_postprocess_cancelled(str(item.get("postprocess_run_id") or ""))
+        if card_saved and not removal_operation_id:
+            removal_operation_id = asset_removal.start(client, token, [asset_id], key, resume_only=True)
         if not removal_operation_id:
             refresh_docker_containers_for_scanned_asset(
                 client=client,
@@ -1090,7 +1137,7 @@ def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token:
                 token=token,
                 parent_operation_id=str(item.get("postprocess_run_id") or ""),
             )
-            item = db.update_scan_postprocess_item(
+            item = postprocess_repo.update_scan_postprocess_item(
                 item_id,
                 status="card_saved",
                 stage="card_saved",
@@ -1101,8 +1148,8 @@ def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token:
             card_saved = True
             raise_if_scan_postprocess_cancelled(str(item.get("postprocess_run_id") or ""))
             scan_log(logging.INFO, "asset_card_saved", **context, build_job_id=build_job_id)
-            removal_operation_id = client.remove_assets(token, [asset_id])
-            db.update_scan_postprocess_item(
+            removal_operation_id = asset_removal.start(client, token, [asset_id], key)
+            postprocess_repo.update_scan_postprocess_item(
                 item_id,
                 status="deleting",
                 stage="deleting_in_mpvm",
@@ -1125,13 +1172,14 @@ def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token:
         ok, message, _raw = client.wait_for_asset_removal(
             token,
             str(removal_operation_id),
-            timeout_seconds=host.SCAN_ASSET_REMOVAL_TIMEOUT_SECONDS,
-            poll_seconds=host.SCAN_ASSET_REMOVAL_POLL_SECONDS,
+            timeout_seconds=deps.SCAN_ASSET_REMOVAL_TIMEOUT_SECONDS,
+            poll_seconds=deps.SCAN_ASSET_REMOVAL_POLL_SECONDS,
             cancel_event=scan_postprocess_cancel_event(str(item.get("postprocess_run_id") or "")),
         )
         raise_if_scan_postprocess_cancelled(str(item.get("postprocess_run_id") or ""))
+        asset_removal.record_result(key, str(removal_operation_id), ok, _raw)
         if not ok:
-            db.update_scan_postprocess_item(
+            postprocess_repo.update_scan_postprocess_item(
                 item_id,
                 status="removal_failed",
                 stage="removal_failed",
@@ -1148,7 +1196,7 @@ def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token:
                 raw_response=_raw,
             )
             return
-        db.update_scan_postprocess_item(
+        postprocess_repo.update_scan_postprocess_item(
             item_id,
             status="completed",
             stage="completed",
@@ -1164,7 +1212,7 @@ def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token:
             message=message,
         )
     except ScanPostprocessCancelled:
-        db.update_scan_postprocess_item(
+        postprocess_repo.update_scan_postprocess_item(
             item_id,
             status="cancelled",
             stage="cancelled",
@@ -1174,7 +1222,7 @@ def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token:
         raise
     except Exception as exc:
         status = "removal_failed" if card_saved else "build_failed"
-        db.update_scan_postprocess_item(
+        postprocess_repo.update_scan_postprocess_item(
             item_id,
             status=status,
             stage=status,
@@ -1198,7 +1246,7 @@ def process_scanned_asset_item_with_progress(
     postprocess_run_id: str,
 ) -> None:
     process_scanned_asset_item(item=item, auth=auth, token=token)
-    db.refresh_scan_postprocess_counts(postprocess_run_id)
+    postprocess_repo.refresh_scan_postprocess_counts(postprocess_run_id)
 
 
 def complete_for_removal(stats: Any, asset_id: str, build_job_id: str | None = None) -> bool:
@@ -1219,6 +1267,7 @@ def build_scanned_asset_card(
     token: str,
     parent_operation_id: str,
 ) -> str:
+    deps = ports()
     request = {
         "asset_id": asset_id,
         "timeline_timestamp": None,
@@ -1230,7 +1279,7 @@ def build_scanned_asset_card(
     logged_active_job_id: str | None = None
     while True:
         raise_if_scan_postprocess_cancelled(parent_operation_id)
-        active = db.get_active_asset_card_build_job()
+        active = build_jobs_repo.get_active_asset_card_build_job()
         if active:
             active_job_id = str(active.get("job_id") or "")
             if logged_active_job_id != active_job_id:
@@ -1249,11 +1298,11 @@ def build_scanned_asset_card(
         build_job_id = str(uuid.uuid4())
         build_trace_id = new_trace_id()
         try:
-            job = db.create_asset_card_build_job(
+            job = build_jobs_repo.create_asset_card_build_job(
                 build_job_id,
                 trace_id=build_trace_id,
                 asset_id=asset_id,
-                operation="refresh" if db.asset_card_exists(asset_id) else "create",
+                operation="refresh" if cards_repo.asset_card_exists(asset_id) else "create",
                 request=request,
             )
             if job is None:
@@ -1281,15 +1330,15 @@ def build_scanned_asset_card(
                 asset_id=asset_id,
             )
             time.sleep(2)
-    db.update_scan_postprocess_item(
+    postprocess_repo.update_scan_postprocess_item(
         item_id,
         status="building",
         stage="building_card",
         build_job_id=build_job_id,
         started_at=codecs.now_utc(),
     )
-    cancel_event = host.register_asset_card_build_job(build_job_id)
-    host.run_asset_card_build_job(
+    cancel_event = deps.register_asset_card_build_job(build_job_id)
+    deps.run_asset_card_build_job(
         job_id=build_job_id,
         auth=auth,
         token=token,
@@ -1297,7 +1346,7 @@ def build_scanned_asset_card(
         cancel_event=cancel_event,
         trace_id=build_trace_id,
     )
-    job = db.get_asset_card_build_job(build_job_id)
+    job = build_jobs_repo.get_asset_card_build_job(build_job_id)
     if not job or job.get("status") != "completed":
         scan_log(
             logging.ERROR,
@@ -1310,7 +1359,7 @@ def build_scanned_asset_card(
         )
         raise RuntimeError((job or {}).get("message") or "Asset card build did not complete.")
     canonical_asset_id = str(job.get("asset_id") or asset_id)
-    saved = db.get_asset_card_summary(canonical_asset_id)
+    saved = cards_repo.get_asset_card_summary(canonical_asset_id)
     if not saved:
         scan_log(
             logging.ERROR,

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import csv
-import io
 import ipaddress
 import json
 import os
@@ -19,7 +17,24 @@ from requests.adapters import HTTPAdapter
 
 from .diagnostics import log_event, redact
 from .mpvm import build_retry_adapter, build_session, resolve_access_token
-
+from .mpvm.export_csv import (
+    asset_id_from_csv_row as asset_id_from_csv_row,
+)
+from .mpvm.export_csv import (
+    csv_dict_reader as csv_dict_reader,
+)
+from .mpvm.export_csv import (
+    extract_asset_ids_from_csv as extract_asset_ids_from_csv,
+)
+from .mpvm.export_csv import (
+    extract_ips_from_csv as extract_ips_from_csv,
+)
+from .mpvm.export_csv import (
+    extract_uuid as extract_uuid,
+)
+from .mpvm.export_csv import (
+    normalize_csv_key as normalize_csv_key,
+)
 
 ASSET_GRID_PATH = "/api/assets_temporal_readmodel/v1/assets_grid"
 ASSET_GRID_DATA_PATH = "/api/assets_temporal_readmodel/v1/assets_grid/data"
@@ -155,6 +170,7 @@ class AuthConfig:
 class MpVmClient:
     def __init__(self, auth: AuthConfig) -> None:
         self.auth = auth
+        self.refresh_token: str | None = None
         self.session = build_session(verify_tls=auth.verify_tls)
 
     @staticmethod
@@ -162,7 +178,10 @@ class MpVmClient:
         return build_retry_adapter()
 
     def ensure_access_token(self) -> str:
-        return resolve_access_token(self.auth, self.session, self._json_response, MpVmApiError)
+        def remember(data: dict[str, Any]) -> None:
+            self.refresh_token = data.get("refresh_token")
+
+        return resolve_access_token(self.auth, self.session, self._json_response, MpVmApiError, on_grant=remember)
 
     def create_pdql_token(
         self,
@@ -439,12 +458,16 @@ class MpVmClient:
             timeout=self.auth.timeout,
             stream=True,
         )
-        self._raise_for_status(response, "export CSV")
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("wb") as output_file:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    output_file.write(chunk)
+        try:
+            self._raise_for_status(response, "export CSV")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with output_path.open("wb") as output_file:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        output_file.write(chunk)
+        finally:
+            if response.raw is not None:
+                response.close()
 
     def list_credentials(self, access_token: str) -> list[dict[str, Any]]:
         return ensure_list(self.get_json(access_token, CREDENTIALS_PATH), "credentials")
@@ -1334,66 +1357,6 @@ def pdql_quote(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def extract_asset_ids_from_csv(csv_text: str) -> list[str]:
-    reader = csv_dict_reader(csv_text)
-    asset_ids: list[str] = []
-    for row in reader:
-        asset_id = asset_id_from_csv_row(row)
-        if asset_id:
-            asset_ids.append(asset_id)
-    return dedupe_keep_order(asset_ids)
-
-
-def extract_ips_from_csv(csv_text: str) -> list[str]:
-    reader = csv_dict_reader(csv_text)
-    ips: list[str] = []
-    for row in reader:
-        for key, value in row.items():
-            normalized_key = normalize_csv_key(key)
-            if normalized_key in {"hostipaddress", "ipaddress", "ip"} and value:
-                try:
-                    ips.append(str(ipaddress.ip_address(value.strip())))
-                except ValueError:
-                    pass
-    return dedupe_keep_order(ips)
-
-
-def csv_dict_reader(csv_text: str) -> csv.DictReader:
-    if not csv_text.strip():
-        return csv.DictReader(io.StringIO(""))
-    try:
-        dialect = csv.Sniffer().sniff(csv_text[:4096], delimiters=",;\t")
-    except csv.Error:
-        dialect = csv.excel
-    return csv.DictReader(io.StringIO(csv_text), dialect=dialect)
-
-
-def asset_id_from_csv_row(row: dict[str, str | None]) -> str | None:
-    preferred_keys = {"assetid", "@host", "hostid", "id"}
-    for key, value in row.items():
-        if normalize_csv_key(key) in preferred_keys:
-            asset_id = extract_uuid(value)
-            if asset_id:
-                return asset_id
-    for value in row.values():
-        asset_id = extract_uuid(value)
-        if asset_id:
-            return asset_id
-    return None
-
-
-def extract_uuid(value: Any) -> str | None:
-    if value is None:
-        return None
-    match = re.search(
-        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
-        str(value),
-    )
-    return match.group(0) if match else None
-
-
-def normalize_csv_key(value: str | None) -> str:
-    return re.sub(r"[^a-z0-9@]+", "", (value or "").strip("\ufeff").casefold())
 
 
 def parse_asset_removal_operation(data: dict[str, Any]) -> tuple[bool, bool, str]:

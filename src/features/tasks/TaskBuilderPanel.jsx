@@ -129,12 +129,14 @@ export function TaskBuilderPanel({
     const onlyAgent = scannerAgents.length === 1 ? scannerAgents[0] : null;
     if (!onlyScope && !onlyAgent) return;
     setForm((current) => {
-      const scopeId = onlyScope?.id && !current.scope_id
-        ? String(onlyScope.id)
-        : current.scope_id;
-      const agentIds = onlyAgent?.id && !current.agent_ids?.trim()
-        ? String(onlyAgent.id)
-        : current.agent_ids;
+      const scopeId =
+        onlyScope?.id && !current.scope_id
+          ? String(onlyScope.id)
+          : current.scope_id;
+      const agentIds =
+        onlyAgent?.id && !current.agent_ids?.trim()
+          ? String(onlyAgent.id)
+          : current.agent_ids;
       if (scopeId === current.scope_id && agentIds === current.agent_ids) {
         return current;
       }
@@ -169,20 +171,34 @@ export function TaskBuilderPanel({
             : {}),
           timeZone: form.time_zone || "+05:00",
           type: form.schedule_type,
-          ...(form.schedule_type === "Daily" || form.schedule_type === "Weekly" || form.schedule_type === "Fortnightly"
+          ...(form.schedule_type === "Daily" ||
+          form.schedule_type === "Weekly" ||
+          form.schedule_type === "Fortnightly"
             ? { atTime: timeWithSeconds(form.schedule_at_time) }
             : {}),
-          ...(form.schedule_type === "Weekly" || form.schedule_type === "Fortnightly"
+          ...(form.schedule_type === "Weekly" ||
+          form.schedule_type === "Fortnightly"
             ? { daysOfWeek: form.schedule_days_of_week }
             : {}),
           ...(form.schedule_type === "Periodic"
-            ? { interval: Number(form.schedule_interval), intervalUnit: form.schedule_interval_unit }
+            ? {
+                interval: Number(form.schedule_interval),
+                intervalUnit: form.schedule_interval_unit,
+              }
             : {}),
           ...(form.schedule_type === "RepeatableDaily"
-            ? { startTime: timeWithSeconds(form.schedule_start_time), endTime: timeWithSeconds(form.schedule_end_time), interval: Number(form.schedule_interval), intervalUnit: "Minutes" }
+            ? {
+                startTime: timeWithSeconds(form.schedule_start_time),
+                endTime: timeWithSeconds(form.schedule_end_time),
+                interval: Number(form.schedule_interval),
+                intervalUnit: "Minutes",
+              }
             : {}),
           ...(form.schedule_type === "Monthly"
-            ? { dayOfMonth: Number(form.schedule_day_of_month), atTime: timeWithSeconds(form.schedule_at_time) }
+            ? {
+                dayOfMonth: Number(form.schedule_day_of_month),
+                atTime: timeWithSeconds(form.schedule_at_time),
+              }
             : {}),
           ...(form.schedule_type === "CronScheduler"
             ? { cronExpression: form.schedule_cron_expression }
@@ -261,10 +277,13 @@ export function TaskBuilderPanel({
   const updateTask = () =>
     runBusy("updateTask", async () => {
       if (!selectedTaskId) throw new Error("Сначала выберите задачу.");
-      const result = await api(`/api/scanner-tasks/${encodeURIComponent(selectedTaskId)}`, {
-        method: "PUT",
-        body: JSON.stringify(payload()),
-      });
+      const result = await api(
+        `/api/scanner-tasks/${encodeURIComponent(selectedTaskId)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(payload()),
+        },
+      );
       showAlert(`Задача изменена: ${selectedTaskId}`, "success");
       await refreshTasks();
       onSaved?.(result);
@@ -287,11 +306,14 @@ export function TaskBuilderPanel({
         taskId = created.mp_task_id;
         setSelectedTaskId(taskId);
       }
-      const result = await api(`/api/scanner-tasks/${encodeURIComponent(taskId)}/start`, {
-        method: "POST",
-        headers: { "X-Idempotency-Key": createIdempotencyKey("scan-start") },
-        body: JSON.stringify(startPayload()),
-      });
+      const result = await api(
+        `/api/scanner-tasks/${encodeURIComponent(taskId)}/start`,
+        {
+          method: "POST",
+          headers: { "X-Idempotency-Key": createIdempotencyKey("scan-start") },
+          body: JSON.stringify(startPayload()),
+        },
+      );
       showAlert(startSuccessText(result), "success");
       await refreshTasks();
       onSaved?.({ mp_task_id: taskId });
@@ -301,7 +323,13 @@ export function TaskBuilderPanel({
   return (
     <Panel
       id="task-builder"
-      title={copyTask ? "Копирование задачи" : selectedTaskId ? "Изменение задачи" : "Новая задача"}
+      title={
+        copyTask
+          ? "Копирование задачи"
+          : selectedTaskId
+            ? "Изменение задачи"
+            : "Новая задача"
+      }
       className="task-builder task-builder--editor"
     >
       <div className="form-grid form-grid--two task-primary-fields">
@@ -413,7 +441,9 @@ export function TaskBuilderPanel({
               </div>
             ) : (
               <div className="task-agent-picker__empty">
-                <span>Список коллекторов пока пуст. Можно указать UUID вручную.</span>
+                <span>
+                  Список коллекторов пока пуст. Можно указать UUID вручную.
+                </span>
                 <textarea
                   aria-label="Коллекторы"
                   rows={2}
@@ -427,18 +457,30 @@ export function TaskBuilderPanel({
         </div>
       </Disclosure>
 
-      <section className="task-settings-card" aria-labelledby="task-schedule-title">
+      <section
+        className="task-settings-card"
+        aria-labelledby="task-schedule-title"
+      >
         <div className="task-settings-card__header">
           <div>
             <h3 id="task-schedule-title">Расписание</h3>
             <p>Автоматический запуск задачи по часовому поясу</p>
           </div>
-          <Toggle label="Включить" checked={form.schedule_enabled} onChange={(value) => update("schedule_enabled", value)} />
+          <Toggle
+            label="Включить"
+            checked={form.schedule_enabled}
+            onChange={(value) => update("schedule_enabled", value)}
+          />
         </div>
         {form.schedule_enabled ? (
           <div className="form-grid form-grid--two">
             <Field label="Тип расписания">
-              <select value={form.schedule_type} onChange={(event) => update("schedule_type", event.target.value)}>
+              <select
+                value={form.schedule_type}
+                onChange={(event) =>
+                  update("schedule_type", event.target.value)
+                }
+              >
                 <option value="Daily">Ежедневно</option>
                 <option value="Periodic">Периодически</option>
                 <option value="RepeatableDaily">Повторять в течение дня</option>
@@ -449,71 +491,289 @@ export function TaskBuilderPanel({
               </select>
             </Field>
             <Field label="Начать с">
-              <input aria-label="Начать расписание с" type="datetime-local" value={form.schedule_from_date} onChange={(event) => update("schedule_from_date", event.target.value)} />
+              <input
+                aria-label="Начать расписание с"
+                type="datetime-local"
+                value={form.schedule_from_date}
+                onChange={(event) =>
+                  update("schedule_from_date", event.target.value)
+                }
+              />
             </Field>
             <Field label="Завершить после">
-              <input aria-label="Завершить расписание после" type="datetime-local" value={form.schedule_to_date} onChange={(event) => update("schedule_to_date", event.target.value)} />
+              <input
+                aria-label="Завершить расписание после"
+                type="datetime-local"
+                value={form.schedule_to_date}
+                onChange={(event) =>
+                  update("schedule_to_date", event.target.value)
+                }
+              />
             </Field>
-            {["Daily", "Weekly", "Fortnightly", "Monthly"].includes(form.schedule_type) ? (
-              <Field label="Время запуска"><input type="time" value={form.schedule_at_time} onChange={(event) => update("schedule_at_time", event.target.value)} /></Field>
+            {["Daily", "Weekly", "Fortnightly", "Monthly"].includes(
+              form.schedule_type,
+            ) ? (
+              <Field label="Время запуска">
+                <input
+                  type="time"
+                  value={form.schedule_at_time}
+                  onChange={(event) =>
+                    update("schedule_at_time", event.target.value)
+                  }
+                />
+              </Field>
             ) : null}
             {["Weekly", "Fortnightly"].includes(form.schedule_type) ? (
-              <fieldset className="task-weekday-picker"><legend>Дни недели</legend>{WEEKDAYS.map(([value, label]) => (
-                <label key={value}><input type="checkbox" checked={form.schedule_days_of_week.includes(value)} onChange={(event) => update("schedule_days_of_week", event.target.checked ? [...form.schedule_days_of_week, value] : form.schedule_days_of_week.filter((day) => day !== value))} /> {label}</label>
-              ))}</fieldset>
+              <fieldset className="task-weekday-picker">
+                <legend>Дни недели</legend>
+                {WEEKDAYS.map(([value, label]) => (
+                  <label key={value}>
+                    <input
+                      type="checkbox"
+                      checked={form.schedule_days_of_week.includes(value)}
+                      onChange={(event) =>
+                        update(
+                          "schedule_days_of_week",
+                          event.target.checked
+                            ? [...form.schedule_days_of_week, value]
+                            : form.schedule_days_of_week.filter(
+                                (day) => day !== value,
+                              ),
+                        )
+                      }
+                    />{" "}
+                    {label}
+                  </label>
+                ))}
+              </fieldset>
             ) : null}
             {["Periodic", "RepeatableDaily"].includes(form.schedule_type) ? (
-              <Field label="Интервал"><input type="number" min="1" value={form.schedule_interval} onChange={(event) => update("schedule_interval", event.target.value)} /></Field>
+              <Field label="Интервал">
+                <input
+                  type="number"
+                  min="1"
+                  value={form.schedule_interval}
+                  onChange={(event) =>
+                    update("schedule_interval", event.target.value)
+                  }
+                />
+              </Field>
             ) : null}
             {form.schedule_type === "Periodic" ? (
-              <Field label="Единица интервала"><select value={form.schedule_interval_unit} onChange={(event) => update("schedule_interval_unit", event.target.value)}><option value="Minutes">Минуты</option><option value="Hours">Часы</option><option value="Days">Дни</option></select></Field>
+              <Field label="Единица интервала">
+                <select
+                  value={form.schedule_interval_unit}
+                  onChange={(event) =>
+                    update("schedule_interval_unit", event.target.value)
+                  }
+                >
+                  <option value="Minutes">Минуты</option>
+                  <option value="Hours">Часы</option>
+                  <option value="Days">Дни</option>
+                </select>
+              </Field>
             ) : null}
             {form.schedule_type === "RepeatableDaily" ? (
-              <><Field label="Повторять с"><input type="time" value={form.schedule_start_time} onChange={(event) => update("schedule_start_time", event.target.value)} /></Field><Field label="Повторять до"><input type="time" value={form.schedule_end_time} onChange={(event) => update("schedule_end_time", event.target.value)} /></Field></>
+              <>
+                <Field label="Повторять с">
+                  <input
+                    type="time"
+                    value={form.schedule_start_time}
+                    onChange={(event) =>
+                      update("schedule_start_time", event.target.value)
+                    }
+                  />
+                </Field>
+                <Field label="Повторять до">
+                  <input
+                    type="time"
+                    value={form.schedule_end_time}
+                    onChange={(event) =>
+                      update("schedule_end_time", event.target.value)
+                    }
+                  />
+                </Field>
+              </>
             ) : null}
             {form.schedule_type === "Monthly" ? (
-              <Field label="День месяца"><input type="number" min="1" max="31" value={form.schedule_day_of_month} onChange={(event) => update("schedule_day_of_month", event.target.value)} /></Field>
+              <Field label="День месяца">
+                <input
+                  type="number"
+                  min="1"
+                  max="31"
+                  value={form.schedule_day_of_month}
+                  onChange={(event) =>
+                    update("schedule_day_of_month", event.target.value)
+                  }
+                />
+              </Field>
             ) : null}
             {form.schedule_type === "CronScheduler" ? (
-              <Field label="Cron"><input value={form.schedule_cron_expression} onChange={(event) => update("schedule_cron_expression", event.target.value)} /></Field>
+              <Field label="Cron">
+                <input
+                  value={form.schedule_cron_expression}
+                  onChange={(event) =>
+                    update("schedule_cron_expression", event.target.value)
+                  }
+                />
+              </Field>
             ) : null}
           </div>
         ) : null}
       </section>
 
-      <section className="task-settings-card" aria-labelledby="task-denied-title">
+      <section
+        className="task-settings-card"
+        aria-labelledby="task-denied-title"
+      >
         <div className="task-settings-card__header">
           <div>
             <h3 id="task-denied-title">Запрещённое время сканирования</h3>
             <p>Периоды, в которые MP VM не будет выполнять сканирование</p>
           </div>
-          <Toggle label="Включить" checked={form.denied_scan_enabled} onChange={(value) => {
-            update("denied_scan_enabled", value);
-            if (value && !form.denied_periods.length) update("denied_periods", [{ daysOfWeek: ["saturday", "sunday"], timeZone: form.time_zone, isAllDay: false, fromTime: "00:00:00", toTime: "06:00:00" }]);
-          }} />
+          <Toggle
+            label="Включить"
+            checked={form.denied_scan_enabled}
+            onChange={(value) => {
+              update("denied_scan_enabled", value);
+              if (value && !form.denied_periods.length)
+                update("denied_periods", [
+                  {
+                    daysOfWeek: ["saturday", "sunday"],
+                    timeZone: form.time_zone,
+                    isAllDay: false,
+                    fromTime: "00:00:00",
+                    toTime: "06:00:00",
+                  },
+                ]);
+            }}
+          />
         </div>
         {form.denied_scan_enabled ? (
           <div className="task-denied-periods">
             {form.denied_periods.map((period, index) => (
               <div className="task-denied-period" key={`denied-${index}`}>
-                <div className="task-settings-card__header"><strong>Период {index + 1}</strong><Button variant="ghost" onClick={() => update("denied_periods", form.denied_periods.filter((_, periodIndex) => periodIndex !== index))}>Удалить</Button></div>
-                <fieldset className="task-weekday-picker"><legend>Дни недели</legend>{WEEKDAYS.map(([value, label]) => (
-                  <label key={value}><input type="checkbox" checked={period.daysOfWeek.includes(value)} onChange={(event) => update("denied_periods", form.denied_periods.map((entry, periodIndex) => periodIndex !== index ? entry : { ...entry, daysOfWeek: event.target.checked ? [...entry.daysOfWeek, value] : entry.daysOfWeek.filter((day) => day !== value) }))} /> {label}</label>
-                ))}</fieldset>
-                <Toggle label="Весь день" checked={period.isAllDay} onChange={(value) => update("denied_periods", form.denied_periods.map((entry, periodIndex) => periodIndex === index ? { ...entry, isAllDay: value } : entry))} />
-                {!period.isAllDay ? <div className="form-grid form-grid--two"><Field label="С"><input type="time" value={period.fromTime} onChange={(event) => update("denied_periods", form.denied_periods.map((entry, periodIndex) => periodIndex === index ? { ...entry, fromTime: event.target.value } : entry))} /></Field><Field label="По"><input type="time" value={period.toTime} onChange={(event) => update("denied_periods", form.denied_periods.map((entry, periodIndex) => periodIndex === index ? { ...entry, toTime: event.target.value } : entry))} /></Field></div> : null}
+                <div className="task-settings-card__header">
+                  <strong>Период {index + 1}</strong>
+                  <Button
+                    variant="ghost"
+                    onClick={() =>
+                      update(
+                        "denied_periods",
+                        form.denied_periods.filter(
+                          (_, periodIndex) => periodIndex !== index,
+                        ),
+                      )
+                    }
+                  >
+                    Удалить
+                  </Button>
+                </div>
+                <fieldset className="task-weekday-picker">
+                  <legend>Дни недели</legend>
+                  {WEEKDAYS.map(([value, label]) => (
+                    <label key={value}>
+                      <input
+                        type="checkbox"
+                        checked={period.daysOfWeek.includes(value)}
+                        onChange={(event) =>
+                          update(
+                            "denied_periods",
+                            form.denied_periods.map((entry, periodIndex) =>
+                              periodIndex !== index
+                                ? entry
+                                : {
+                                    ...entry,
+                                    daysOfWeek: event.target.checked
+                                      ? [...entry.daysOfWeek, value]
+                                      : entry.daysOfWeek.filter(
+                                          (day) => day !== value,
+                                        ),
+                                  },
+                            ),
+                          )
+                        }
+                      />{" "}
+                      {label}
+                    </label>
+                  ))}
+                </fieldset>
+                <Toggle
+                  label="Весь день"
+                  checked={period.isAllDay}
+                  onChange={(value) =>
+                    update(
+                      "denied_periods",
+                      form.denied_periods.map((entry, periodIndex) =>
+                        periodIndex === index
+                          ? { ...entry, isAllDay: value }
+                          : entry,
+                      ),
+                    )
+                  }
+                />
+                {!period.isAllDay ? (
+                  <div className="form-grid form-grid--two">
+                    <Field label="С">
+                      <input
+                        type="time"
+                        value={period.fromTime}
+                        onChange={(event) =>
+                          update(
+                            "denied_periods",
+                            form.denied_periods.map((entry, periodIndex) =>
+                              periodIndex === index
+                                ? { ...entry, fromTime: event.target.value }
+                                : entry,
+                            ),
+                          )
+                        }
+                      />
+                    </Field>
+                    <Field label="По">
+                      <input
+                        type="time"
+                        value={period.toTime}
+                        onChange={(event) =>
+                          update(
+                            "denied_periods",
+                            form.denied_periods.map((entry, periodIndex) =>
+                              periodIndex === index
+                                ? { ...entry, toTime: event.target.value }
+                                : entry,
+                            ),
+                          )
+                        }
+                      />
+                    </Field>
+                  </div>
+                ) : null}
               </div>
             ))}
-            <Button variant="secondary" onClick={() => update("denied_periods", [...form.denied_periods, { daysOfWeek: ["saturday", "sunday"], timeZone: form.time_zone, isAllDay: false, fromTime: "00:00:00", toTime: "06:00:00" }])}>Добавить период</Button>
+            <Button
+              variant="secondary"
+              onClick={() =>
+                update("denied_periods", [
+                  ...form.denied_periods,
+                  {
+                    daysOfWeek: ["saturday", "sunday"],
+                    timeZone: form.time_zone,
+                    isAllDay: false,
+                    fromTime: "00:00:00",
+                    toTime: "06:00:00",
+                  },
+                ])
+              }
+            >
+              Добавить период
+            </Button>
           </div>
         ) : null}
       </section>
 
       <Disclosure
         title="Подключение и обнаружение"
-        meta={
-          form.host_discovery_enabled ? "Обнаружение хостов" : "Стандартно"
-        }
+        meta={form.host_discovery_enabled ? "Обнаружение хостов" : "Стандартно"}
       >
         <div className="form-grid form-grid--two">
           <Field label="Тип подключения">
@@ -665,15 +925,31 @@ export function TaskBuilderPanel({
       </Disclosure>
 
       <footer className="task-editor-footer">
-        <Button busy={selectedTaskId ? busy.updateTask : busy.createTask} onClick={selectedTaskId ? updateTask : createTask}>{selectedTaskId ? "Сохранить" : "Создать задачу"}</Button>
-        <Button variant="secondary" disabled={!preflightReady} busy={busy.saveAndRunTask} onClick={saveAndRun}>Сохранить и запустить</Button>
-        <Button variant="ghost" onClick={onCancel}>Отмена</Button>
+        <Button
+          busy={selectedTaskId ? busy.updateTask : busy.createTask}
+          onClick={selectedTaskId ? updateTask : createTask}
+        >
+          {selectedTaskId ? "Сохранить" : "Создать задачу"}
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={!preflightReady}
+          busy={busy.saveAndRunTask}
+          onClick={saveAndRun}
+        >
+          Сохранить и запустить
+        </Button>
+        <Button variant="ghost" onClick={onCancel}>
+          Отмена
+        </Button>
       </footer>
     </Panel>
   );
 }
 
 function startSuccessText(result) {
+  if (result.status === "queued")
+    return "Задание в очереди. Сканирование начнётся после восстановления обработчика.";
   const precheck = result.precheck?.successful_target_count;
   const precheckText =
     typeof precheck === "number" ? ` Доступно хостов: ${precheck}.` : "";

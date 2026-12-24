@@ -1,0 +1,23 @@
+"""Only call after validating completeness and persistence of every local card."""
+from typing import Any
+
+from ..mpvm_client import MpVmClient, parse_asset_removal_operation
+from ..repositories import external_operations as journal
+
+
+def start(client: MpVmClient, token: str, assets: list[str], key: str, *, resume_only: bool = False) -> str:
+    existing = journal.reserve(key, assets, resume_only=resume_only)
+    if existing:
+        return existing
+    try:
+        operation = client.remove_assets(token, assets)
+        journal.submitted(key, operation)
+    except Exception as exc:
+        raise journal.ReviewRequired() from exc
+    return operation
+
+
+def record_result(key: str, operation: str, ok: bool, raw: dict[str, Any] | None) -> None:
+    # A timeout or cancellation isn't proof that MP VM stopped the operation.
+    if ok or (raw and parse_asset_removal_operation(raw)[0]):
+        journal.finish(key, operation, ok)

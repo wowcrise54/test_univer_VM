@@ -1,26 +1,30 @@
+import {
+  EMPTY_RULE,
+  EMPTY_GROUP,
+  DEFAULT_SORT,
+  PAGE_SIZE,
+  PRESET_PAGE_SIZE,
+  RESULT_COLUMNS,
+  isRuleNode,
+  normalizeQueryTree,
+  sanitizeSameEntityGroup,
+  normalizeSort,
+  normalizeColumns,
+  sameViewSettings,
+  countRules,
+  validQueryTree,
+  operatorsFor,
+  valueTypeLabel,
+  valuePlaceholder,
+  friendlyFieldName,
+  contentDispositionFilename,
+} from "./assetQueryModel.js";
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatDate } from "../shared/format.js";
 import { api } from "../api/client.js";
 import { SortableHeader, useTableSort } from "../shared/table.jsx";
 import { ActionMenu, Button, Disclosure, Panel } from "../shared/ui.jsx";
-
-const EMPTY_RULE = () => ({ field_path: "", operator: "equals", value: "" });
-const EMPTY_GROUP = (depth = 0) => ({
-  combinator: "and",
-  match_scope: depth ? "same_entity" : "host",
-  rules: [EMPTY_RULE()],
-});
-const DEFAULT_SORT = { key: "display_name", direction: "asc" };
-const PAGE_SIZE = 50;
-const PRESET_PAGE_SIZE = 100;
-const RESULT_COLUMNS = [
-  ["display_name", "Хост"],
-  ["ip_address", "IP-адрес"],
-  ["fqdn", "FQDN"],
-  ["os_name", "ОС"],
-  ["last_seen", "Обновлено"],
-];
-const RESULT_COLUMN_KEYS = new Set(RESULT_COLUMNS.map(([key]) => key));
 
 export function AssetQueryPage({ runBusy, busy, showAlert }) {
   const [catalog, setCatalog] = useState([]);
@@ -251,14 +255,17 @@ export function AssetQueryPage({ runBusy, busy, showAlert }) {
 
   const showPresetAssets = (row) => {
     if (!activePreset) return;
-    const selection = activePreset.kind === "os" ? {
-      os_name: row.os_name ?? null,
-      os_version: row.os_version ?? null,
-    } : {
-      software_name: row.soft_name || null,
-      software_version: row.soft_version || null,
-      vendor: row.vendor || null,
-    };
+    const selection =
+      activePreset.kind === "os"
+        ? {
+            os_name: row.os_name ?? null,
+            os_version: row.os_version ?? null,
+          }
+        : {
+            software_name: row.soft_name || null,
+            software_version: row.soft_version || null,
+            vendor: row.vendor || null,
+          };
     setPresetAssetSelection(selection);
     setPresetAssets({ rows: [], total: 0, offset: 0 });
     runBusy("assetQueryPresetAssets", () => executePresetAssets(selection, 0), {
@@ -424,32 +431,74 @@ export function AssetQueryPage({ runBusy, busy, showAlert }) {
             {activePreset ? (
               <div className="asset-query-preset-search">
                 <label>
-                  <span>{activePreset.kind === "os" ? "Название ОС" : activePreset.id === "software-vendors" ? "Вендор ПО" : "Название ПО (часть названия)"}</span>
+                  <span>
+                    {activePreset.kind === "os"
+                      ? "Название ОС"
+                      : activePreset.id === "software-vendors"
+                        ? "Вендор ПО"
+                        : "Название ПО (часть названия)"}
+                  </span>
                   <input
-                    aria-label={activePreset.kind === "os" ? "Название ОС в пресете" : activePreset.id === "software-vendors" ? "Вендор ПО в пресете" : "Название ПО в пресете"}
-                    value={presetSearch[activePreset.kind === "os" ? "os_name" : activePreset.id === "software-vendors" ? "vendor" : "software_name"] || ""}
+                    aria-label={
+                      activePreset.kind === "os"
+                        ? "Название ОС в пресете"
+                        : activePreset.id === "software-vendors"
+                          ? "Вендор ПО в пресете"
+                          : "Название ПО в пресете"
+                    }
+                    value={
+                      presetSearch[
+                        activePreset.kind === "os"
+                          ? "os_name"
+                          : activePreset.id === "software-vendors"
+                            ? "vendor"
+                            : "software_name"
+                      ] || ""
+                    }
                     onChange={(event) =>
                       setPresetSearch({
                         ...presetSearch,
-                        [activePreset.kind === "os" ? "os_name" : activePreset.id === "software-vendors" ? "vendor" : "software_name"]: event.target.value,
+                        [activePreset.kind === "os"
+                          ? "os_name"
+                          : activePreset.id === "software-vendors"
+                            ? "vendor"
+                            : "software_name"]: event.target.value,
                       })
                     }
                   />
                 </label>
-                {activePreset.id !== "software-vendors" ? <label>
-                  <span>{activePreset.kind === "os" ? "Маска версии ОС" : "Маска версии"}</span>
-                  <input
-                    aria-label={activePreset.kind === "os" ? "Маска версии ОС в пресете" : "Маска версии в пресете"}
-                    value={presetSearch[activePreset.kind === "os" ? "os_version_like" : "software_version_like"] || ""}
-                    onChange={(event) =>
-                      setPresetSearch({
-                        ...presetSearch,
-                        [activePreset.kind === "os" ? "os_version_like" : "software_version_like"]: event.target.value,
-                      })
-                    }
-                    placeholder="Например, 3.%"
-                  />
-                </label> : null}
+                {activePreset.id !== "software-vendors" ? (
+                  <label>
+                    <span>
+                      {activePreset.kind === "os"
+                        ? "Маска версии ОС"
+                        : "Маска версии"}
+                    </span>
+                    <input
+                      aria-label={
+                        activePreset.kind === "os"
+                          ? "Маска версии ОС в пресете"
+                          : "Маска версии в пресете"
+                      }
+                      value={
+                        presetSearch[
+                          activePreset.kind === "os"
+                            ? "os_version_like"
+                            : "software_version_like"
+                        ] || ""
+                      }
+                      onChange={(event) =>
+                        setPresetSearch({
+                          ...presetSearch,
+                          [activePreset.kind === "os"
+                            ? "os_version_like"
+                            : "software_version_like"]: event.target.value,
+                        })
+                      }
+                      placeholder="Например, 3.%"
+                    />
+                  </label>
+                ) : null}
                 <Button
                   busy={busy.assetQueryPreset}
                   onClick={() =>
@@ -525,7 +574,9 @@ export function AssetQueryPage({ runBusy, busy, showAlert }) {
           <strong>
             {coverage.indexed_cards || 0} из {coverage.total_cards || 0}
           </strong>
-          <span>Карточки ещё индексируются — результат может быть неполным.</span>
+          <span>
+            Карточки ещё индексируются — результат может быть неполным.
+          </span>
         </div>
       ) : null}
 
@@ -952,8 +1003,8 @@ function PresetAssets({
 }) {
   const isOs = Object.hasOwn(selection, "os_name");
   const label = [
-    isOs ? (selection.os_name || "ОС не указана") : null,
-    isOs ? (selection.os_version || "Версия не указана") : null,
+    isOs ? selection.os_name || "ОС не указана" : null,
+    isOs ? selection.os_version || "Версия не указана" : null,
     selection.software_name,
     selection.software_version,
     selection.vendor && !selection.software_name
@@ -963,10 +1014,15 @@ function PresetAssets({
     .filter(Boolean)
     .join(" · ");
   return (
-    <section className="asset-query-preset-assets" aria-label={isOs ? "Активы с ОС" : "Активы с ПО"}>
+    <section
+      className="asset-query-preset-assets"
+      aria-label={isOs ? "Активы с ОС" : "Активы с ПО"}
+    >
       <div className="asset-query-preset-assets__header">
         <div>
-          <span>{isOs ? "Активы с выбранной ОС и версией" : "Активы с выбранным ПО"}</span>
+          <span>
+            {isOs ? "Активы с выбранной ОС и версией" : "Активы с выбранным ПО"}
+          </span>
           <h4>{label}</h4>
         </div>
         <Button variant="ghost" onClick={onClose}>
@@ -980,10 +1036,14 @@ function PresetAssets({
               <th>Хост</th>
               <th>IP-адрес</th>
               <th>ОС</th>
-              {!isOs ? <><th>Версия ПО</th>
-              <th>Вендор</th>
-              <th>Архитектура</th>
-              <th>Путь установки</th></> : null}
+              {!isOs ? (
+                <>
+                  <th>Версия ПО</th>
+                  <th>Вендор</th>
+                  <th>Архитектура</th>
+                  <th>Путь установки</th>
+                </>
+              ) : null}
               <th>Обновлено</th>
             </tr>
           </thead>
@@ -1024,17 +1084,23 @@ function PresetAssets({
                     {[row.os_name, row.os_version].filter(Boolean).join(" ") ||
                       "—"}
                   </td>
-                  {!isOs ? <><td>{row.soft_version || "—"}</td>
-                  <td>{row.vendor || "—"}</td>
-                  <td>{row.architecture || "—"}</td>
-                  <td>{row.install_path || "—"}</td></> : null}
+                  {!isOs ? (
+                    <>
+                      <td>{row.soft_version || "—"}</td>
+                      <td>{row.vendor || "—"}</td>
+                      <td>{row.architecture || "—"}</td>
+                      <td>{row.install_path || "—"}</td>
+                    </>
+                  ) : null}
                   <td>{formatDate(row.last_seen)}</td>
                 </tr>
               ))
             ) : (
               <tr>
                 <td colSpan={isOs ? 4 : 8} className="empty-cell">
-                  {isOs ? "Активы с выбранной ОС не найдены." : "Активы с выбранным ПО не найдены."}
+                  {isOs
+                    ? "Активы с выбранной ОС не найдены."
+                    : "Активы с выбранным ПО не найдены."}
                 </td>
               </tr>
             )}
@@ -1330,158 +1396,4 @@ function QueryEvidence({ matches }) {
       </div>
     </details>
   );
-}
-
-function isRuleNode(node) {
-  return Boolean(node) && Object.hasOwn(node, "field_path");
-}
-
-function normalizeQueryTree(node, fieldMap, depth = 0, parentScope) {
-  if (!node || typeof node !== "object") return EMPTY_GROUP(depth);
-  if (isRuleNode(node)) {
-    const field = fieldMap.get(node.field_path);
-    const operators = operatorsFor(field?.value_type, parentScope);
-    const operator = operators.some(([value]) => value === node.operator)
-      ? node.operator
-      : operators[0][0];
-    return { ...EMPTY_RULE(), ...node, operator };
-  }
-  const matchScope =
-    parentScope === "same_entity"
-      ? "same_entity"
-      : ["host", "same_entity"].includes(node.match_scope)
-        ? node.match_scope
-        : depth
-          ? "same_entity"
-          : "host";
-  const rawRules =
-    Array.isArray(node.rules) && node.rules.length
-      ? node.rules
-      : [EMPTY_RULE()];
-  return {
-    combinator: node.combinator === "or" ? "or" : "and",
-    match_scope: matchScope,
-    rules: rawRules.map((item) =>
-      normalizeQueryTree(item, fieldMap, depth + 1, matchScope),
-    ),
-  };
-}
-
-function sanitizeSameEntityGroup(group, fieldMap) {
-  return {
-    ...group,
-    match_scope: "same_entity",
-    rules: (group.rules || []).map((item) => {
-      if (!isRuleNode(item)) return sanitizeSameEntityGroup(item, fieldMap);
-      if (item.operator !== "not_exists") return item;
-      const field = fieldMap.get(item.field_path);
-      return {
-        ...item,
-        operator: operatorsFor(field?.value_type, "same_entity")[0][0],
-      };
-    }),
-  };
-}
-
-function normalizeSort(value) {
-  if (!value || typeof value !== "object" || !value.key) return DEFAULT_SORT;
-  return {
-    key: value.key,
-    direction: value.direction === "desc" ? "desc" : "asc",
-  };
-}
-
-function normalizeColumns(value) {
-  if (!Array.isArray(value)) return RESULT_COLUMNS.map(([key]) => key);
-  const allowed = value.filter((key) => RESULT_COLUMN_KEYS.has(key));
-  return allowed.length ? allowed : RESULT_COLUMNS.map(([key]) => key);
-}
-
-function sameViewSettings(saved = {}, current) {
-  return (
-    JSON.stringify({
-      query: saved?.query || EMPTY_GROUP(),
-      sort: normalizeSort(saved?.sort),
-      columns: normalizeColumns(saved?.columns),
-    }) === JSON.stringify(current)
-  );
-}
-
-function countRules(node) {
-  return isRuleNode(node)
-    ? 1
-    : (node.rules || []).reduce((sum, item) => sum + countRules(item), 0);
-}
-
-function validQueryTree(node) {
-  if (isRuleNode(node)) {
-    if (!String(node.field_path || "").trim() || !node.operator) return false;
-    if (
-      ["exists", "not_exists", "is_true", "is_false"].includes(node.operator)
-    ) {
-      return true;
-    }
-    return String(node.value ?? "").trim().length > 0;
-  }
-  return (
-    Array.isArray(node?.rules) &&
-    node.rules.length > 0 &&
-    node.rules.every(validQueryTree)
-  );
-}
-
-function operatorsFor(type, matchScope = "host") {
-  const existence = [
-    ["exists", "заполнено"],
-    ...(matchScope === "same_entity" ? [] : [["not_exists", "не заполнено"]]),
-  ];
-  if (type === "number") {
-    return [
-      ["equals", "равно"],
-      ["not_equals", "не равно"],
-      ["gt", "больше"],
-      ["gte", "больше или равно"],
-      ["lt", "меньше"],
-      ["lte", "меньше или равно"],
-      ...existence,
-    ];
-  }
-  if (type === "boolean") {
-    return [["is_true", "включено"], ["is_false", "выключено"], ...existence];
-  }
-  return [
-    ["equals", "точно равно"],
-    ["not_equals", "не равно"],
-    ["contains", "содержит"],
-    ["starts_with", "начинается с"],
-    ["in", "одно из значений"],
-    ...existence,
-  ];
-}
-
-function valueTypeLabel(type) {
-  return (
-    {
-      boolean: "да / нет",
-      number: "число",
-      text: "текст",
-    }[type] || "текст"
-  );
-}
-
-function valuePlaceholder(field, operator) {
-  if (["exists", "not_exists", "is_true", "is_false"].includes(operator)) {
-    return "Значение не требуется";
-  }
-  if (operator === "in") return "Перечислите значения через запятую";
-  return String(field?.sample_value || "Введите значение");
-}
-
-function friendlyFieldName(path) {
-  const value = String(path || "");
-  return value.split(".").filter(Boolean).at(-1) || "Параметр";
-}
-
-function contentDispositionFilename(value) {
-  return value?.match(/filename="?([^";]+)"?/i)?.[1] || "";
 }

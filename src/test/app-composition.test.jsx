@@ -61,6 +61,10 @@ beforeEach(() => {
       };
     if (endpoint === "/api/defaults")
       return { client_id: "mpx", utc_offset: "+05:00", scope: "" };
+    if (endpoint === "/api/system/jobs/alerts")
+      return { counts: {}, unavailable: {} };
+    if (endpoint === "/api/system/jobs")
+      return { nodes: { workers: 1, schedulers: 2 }, counts: {}, rows: [] };
     if (endpoint === "/api/system/status")
       return {
         state: "ok",

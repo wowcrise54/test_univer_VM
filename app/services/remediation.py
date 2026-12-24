@@ -72,7 +72,7 @@ class RemediationService:
         return {"updated": updated, "updated_count": len(updated), "conflicts": conflicts}
 
     def summary(self) -> dict[str, Any]:
-        return self._snapshots.get("summary", self._load_summary)
+        return self._snapshots.get(self.repository.snapshot_revision(), self._load_summary)
 
     def _load_summary(self) -> dict[str, Any]:
         result = self.repository.summary()
@@ -145,7 +145,7 @@ class CoverageService:
         self._snapshots = SnapshotCache(name="coverage-summary", ttl_seconds=30)
 
     def summary(self) -> dict[str, Any]:
-        return self._snapshots.get("summary", lambda: self.repository.summary(stale_days=self.stale_days))
+        return self._snapshots.get(self.repository.snapshot_revision(), lambda: self.repository.summary(stale_days=self.stale_days))
 
     def list_assets(self, **filters: Any) -> dict[str, Any]:
         return self.repository.list_assets(stale_days=self.stale_days, **filters)

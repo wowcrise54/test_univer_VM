@@ -20,6 +20,15 @@ import pytest
 from app import db
 
 
+@pytest.fixture(scope="session", autouse=True)
+def drain_diagnostics_before_capture_closes():
+    """Stop the asynchronous log writer while pytest's stderr is still open."""
+    from app.diagnostics import shutdown_diagnostics
+
+    yield
+    shutdown_diagnostics()
+
+
 def _host_from_url(url: str) -> tuple[str, int]:
     rest = url.split("://", 1)[1]
     host_part = rest.rsplit("@", 1)[-1]
@@ -67,8 +76,12 @@ def reset_process_wide_db_state() -> None:
     circuit and reaping idle connections per test keeps each test isolated.
     """
     db._close_database_circuit()
+    # Release the test process's own idle checkouts before terminating leftover
+    # sessions. Otherwise concurrent worker tests leave dead sockets in the pool
+    # and the next checkout can exhaust the timeout retrying each one.
+    db.close_connection_pool()
     try:
-        with db.connect() as conn:
+        with psycopg.connect(db.DATABASE_URL, connect_timeout=5) as conn:
             conn.execute(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                 "WHERE datname=current_database() AND pid<>pg_backend_pid() "

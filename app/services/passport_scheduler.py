@@ -13,6 +13,7 @@ from ..core.runtime import OperationRunner
 from ..diagnostics import log_event, log_exception
 from ..mpvm_client import VULNER_PASSPORT_PDQL
 from ..repositories import passport_refresh
+from .execution_mode import external
 
 
 class PassportSyncScheduler:
@@ -71,6 +72,7 @@ class PassportSyncScheduler:
         operation = passport_refresh.reserve_periodic(
             payload.model_dump(), now=now or datetime.now(UTC),
             interval_seconds=self.settings.passport_sync_interval_seconds,
+            identity="service" if external() else None,
         )
         if operation is None:
             return

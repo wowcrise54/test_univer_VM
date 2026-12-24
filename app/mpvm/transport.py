@@ -3,7 +3,10 @@ from __future__ import annotations
 import logging
 import threading
 import warnings
+from contextlib import ExitStack
+from typing import Any
 
+from requests import Response
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import InsecureRequestWarning
 from urllib3.util import Retry
@@ -52,8 +55,51 @@ def build_retry_adapter() -> HTTPAdapter:
     return HTTPAdapter(max_retries=retry)
 
 
+class LimitedSession(DiagnosticSession):
+    def _send_request(self, method: str, url: str, **kwargs: Any) -> Response:
+        from ..services.personal_sessions import ReconnectRequired, invalidate, refresh
+
+        if kwargs.get("headers"):
+            kwargs["headers"] = dict(kwargs["headers"])
+        response, token = self._attempt(method, url, **kwargs)
+        if response.status_code == 401 and token:
+            response.close()
+            refreshed = refresh(token)
+            if method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                raise ReconnectRequired()
+            kwargs["headers"]["Authorization"] = f"Bearer {refreshed}"
+            response, _ = self._attempt(method, url, **kwargs)
+            if response.status_code == 401:
+                response.close()
+                invalidate(refreshed)
+                raise ReconnectRequired()
+        return response
+
+    def _attempt(self, method: str, url: str, **kwargs: Any) -> tuple[Response, str | None]:
+        from ..services.mpvm_capacity import permit
+        from ..services.personal_sessions import check_request
+
+        with ExitStack() as stack:
+            results = stack.enter_context(permit(url))
+            token = check_request(url, kwargs.get("headers"))
+            response = super()._send_request(method, url, **kwargs)
+            results.append(response)
+            if kwargs.get("stream"):
+                held = stack.pop_all()
+                close = response.close
+
+                def release_stream() -> None:
+                    try:
+                        close()
+                    finally:
+                        held.close()
+
+                response.close = release_stream  # type: ignore[method-assign]
+            return response, token
+
+
 def build_session(*, verify_tls: bool) -> DiagnosticSession:
-    session = DiagnosticSession()
+    session = LimitedSession()
     session.verify = verify_tls
     if not verify_tls:
         _note_tls_verification_disabled()

@@ -15,12 +15,13 @@ KIND = "passport_catalog_refresh"
 ACTIVE = ("queued", "running", "cancelling")
 
 
-def create(operation_id: str, request: dict[str, Any]) -> dict[str, Any]:
+def create(operation_id: str, request: dict[str, Any], *, identity: str | None = None) -> dict[str, Any]:
     return register_operation(
         operation_id, kind=KIND, source_id=operation_id,
         status="queued", stage="queued", progress_percent=0,
         subject_type="vulnerability_passports", subject_label="Паспорта уязвимостей",
         message="Обновление поставлено в очередь.", request=request,
+        execution_identity=identity,
     )
 
 
@@ -42,7 +43,7 @@ def latest() -> dict[str, Any] | None:
 
 
 def reserve_periodic(
-    request: dict[str, Any], *, now: datetime, interval_seconds: int,
+    request: dict[str, Any], *, now: datetime, interval_seconds: int, identity: str | None = None,
 ) -> dict[str, Any] | None:
     """Reserve one due periodic refresh in a short transaction."""
     schema.init_db()
@@ -83,6 +84,7 @@ def reserve_periodic(
                 subject_label="Паспорта уязвимостей",
                 message="Плановая проверка паспортов поставлена в очередь.",
                 request={**request, "trigger": "periodic"},
+                execution_identity=identity,
                 created_at=stamp, updated_at=stamp, _conn=conn,
             )
     except psycopg.errors.UniqueViolation:
@@ -104,7 +106,7 @@ def update(operation_id: str, *, status: str, stage: str, percent: int,
     )
 
 
-def interrupt_active() -> int:
+def interrupt_active(*, worker: bool = False) -> int:
     schema.init_db()
     current = codecs.now_utc()
     with connection.connect() as conn:
@@ -112,10 +114,20 @@ def interrupt_active() -> int:
             """UPDATE operations SET status = 'interrupted', stage = 'interrupted',
                message = 'Обновление прервано перезапуском приложения.',
                finished_at = %s, updated_at = %s
-               WHERE kind = %s AND status = ANY(%s) RETURNING operation_id""",
-            (current, current, KIND, list(ACTIVE)),
+               WHERE kind = %s AND status = ANY(%s) AND (execution_identity IS NOT NULL)=%s
+                 AND (NOT %s OR execution_identity='service') RETURNING operation_id""",
+            (current, current, KIND, list(ACTIVE), worker, worker),
         ).fetchall()
     return len(rows)
+
+
+def pending() -> list[dict[str, Any]]:
+    with connection.connect() as conn:
+        return conn.execute("""
+            SELECT o.operation_id, o.execution_identity, s.user_id, o.worker_cancel
+            FROM operations o LEFT JOIN mpvm_personal_sessions s ON s.binding=o.execution_identity
+            WHERE o.kind=%s AND o.execution_identity IS NOT NULL AND o.status=ANY(%s)
+        """, (KIND, list(ACTIVE))).fetchall()
 
 
 def request_cancel(operation_id: str) -> dict[str, Any] | None:

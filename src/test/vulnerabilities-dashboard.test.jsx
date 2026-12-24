@@ -839,6 +839,29 @@ describe("vulnerability dashboard", () => {
     );
   });
 
+  it("moves the risk history window forward on manual refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const first = new Date("2026-12-01T10:00:00Z");
+      const later = new Date("2026-12-01T11:00:00Z");
+      vi.setSystemTime(first);
+      renderDashboard(undefined, "dashboards");
+      const ranges = () =>
+        api.mock.calls
+          .map(([path]) => new URL(path, "http://localhost"))
+          .filter((url) => url.pathname === "/api/vulnerabilities/trends")
+          .map((url) => url.searchParams.get("to"));
+      await waitFor(() => expect(ranges()).toContain(first.toISOString()));
+      const refresh = await screen.findByRole("button", { name: "Обновить" });
+      await waitFor(() => expect(refresh).toBeEnabled());
+      vi.setSystemTime(later);
+      fireEvent.click(refresh);
+      await waitFor(() => expect(ranges()).toContain(later.toISOString()));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders historical risk deltas and switches the aggregation period", async () => {
     renderDashboard(undefined, "dashboards");
     fireEvent.click(screen.getByText("История риска").closest("summary"));

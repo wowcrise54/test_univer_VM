@@ -1,4 +1,43 @@
 services:
+  scheduler:
+    extends:
+      file: compose.workers.yml
+      service: scheduler
+  worker:
+    extends:
+      file: compose.workers.yml
+      service: worker
+  remote-worker: &execution
+    build: .
+    command: ["python", "-m", "app.execution_worker", "remote"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MPVM_EXTERNAL_EXECUTION: "1"
+      MPVM_SESSION_KEY_FILE: /run/mpvm-keys/session.key
+      MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
+    volumes:
+      - mpvm_session_keys:/run/mpvm-keys:ro
+      - mpvm_execution:/run/mpvm-execution
+      - ./exports:/app/exports
+      - ./output:/app/output
+    depends_on:
+      mpvm-client:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.execution_worker", "health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    stop_grace_period: 45s
+  automation-worker:
+    <<: *execution
+    command: ["python", "-m", "app.execution_worker", "automation"]
+    volumes:
+      - ./exports:/app/exports
+      - ./output:/app/output
   mpvm-client:
     build: .
     ports:
@@ -7,6 +46,12 @@ services:
       - path: .env
         required: false
     environment:
+      MPVM_EXTERNAL_WORKERS: "1"
+      MPVM_EXTERNAL_EXECUTION: "1"
+      MPVM_SESSION_KEY_FILE: /run/mpvm-keys/session.key
+      MPVM_GLOBAL_REQUEST_LIMIT: "${MPVM_GLOBAL_REQUEST_LIMIT:-20}"
+      MPVM_ADMISSION_TIMEOUT_SECONDS: "${MPVM_ADMISSION_TIMEOUT_SECONDS:-60}"
+      MPVM_SLOW_REQUEST_SECONDS: "${MPVM_SLOW_REQUEST_SECONDS:-15}"
       MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
       MPVM_BACKGROUND_REQUEST_LIMIT: "${MPVM_BACKGROUND_REQUEST_LIMIT:-20}"
       MPVM_ASSET_CARD_REQUEST_WORKERS: "${MPVM_ASSET_CARD_REQUEST_WORKERS:-20}"
@@ -28,6 +73,8 @@ services:
       postgres:
         condition: service_healthy
     volumes:
+      - mpvm_session_keys:/run/mpvm-keys
+      - mpvm_execution:/run/mpvm-execution:ro
       - ./exports:/app/exports
       - ./output:/app/output
     restart: unless-stopped
@@ -99,4 +146,6 @@ services:
     restart: unless-stopped
 
 volumes:
+  mpvm_session_keys:
+  mpvm_execution:
   mpvm_postgres:

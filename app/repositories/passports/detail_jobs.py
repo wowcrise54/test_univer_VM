@@ -29,6 +29,7 @@ def create_vulnerability_passport_detail_job(
     skipped_fresh_count: int,
     request: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
+    execution_identity: str | None = None,
 ) -> dict[str, Any]:
     schema.init_db()
     current = codecs.now_utc()
@@ -67,6 +68,7 @@ def create_vulnerability_passport_detail_job(
             request=request,
             result={"requested_count": requested_count, "eligible_count": eligible_count, "skipped_fresh_count": skipped_fresh_count},
             idempotency_key=idempotency_key,
+            execution_identity=execution_identity,
             created_at=current,
             finished_at=finished_at,
             updated_at=current,
@@ -101,7 +103,7 @@ def get_active_vulnerability_passport_detail_job() -> dict[str, Any] | None:
     return decode_vulnerability_passport_detail_job(dict(row)) if row else None
 
 
-def interrupt_active_vulnerability_passport_detail_jobs() -> int:
+def interrupt_active_vulnerability_passport_detail_jobs(*, worker: bool = False) -> int:
     schema.init_db()
     current = codecs.now_utc()
     with connection.connect() as conn:
@@ -113,8 +115,10 @@ def interrupt_active_vulnerability_passport_detail_jobs() -> int:
                 finished_at = %s,
                 updated_at = %s
             WHERE status IN ('queued', 'running', 'cancelling')
+              AND EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=vulnerability_passport_detail_jobs.job_id
+                          AND o.execution_identity IS NOT NULL) = %s
             """,
-            (current, current),
+            (current, current, worker),
         )
     return int(result.rowcount or 0)
 

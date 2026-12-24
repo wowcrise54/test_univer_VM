@@ -33,6 +33,9 @@ export function ConnectionPanel({
       setSession(result);
       setForm((current) => ({
         ...current,
+        password: "",
+        client_secret: "",
+        access_token: "",
         api_url: result.api_url || current.api_url,
         token_url: result.token_url || current.token_url,
         username: result.username ?? current.username,
@@ -47,6 +50,12 @@ export function ConnectionPanel({
     runBusy("session", async () => {
       const result = await api("/api/session/disconnect", { method: "POST" });
       setSession(result);
+      setForm((current) => ({
+        ...current,
+        password: "",
+        client_secret: "",
+        access_token: "",
+      }));
       setLookups({
         credentials: [],
         scopes: [],
@@ -78,11 +87,15 @@ export function ConnectionPanel({
         ) : null
       }
     >
+      <p className="muted">
+        Это ваше личное подключение. После выхода из приложения задания
+        продолжат работу. При отключении от MP VM клиент удалит сохранённые
+        токены и приостановит обработку результатов. Запущенные сканирования
+        продолжатся в MP VM.
+      </p>
       {!session.connected && session.env_connect_error ? (
         <div className="query-state query-state--error" role="alert">
-          <span>
-            Автоподключение не выполнено: {session.env_connect_error}
-          </span>
+          <span>Автоподключение не выполнено: {session.env_connect_error}</span>
         </div>
       ) : null}
       <div className="form-grid form-grid--two connection-primary-fields">

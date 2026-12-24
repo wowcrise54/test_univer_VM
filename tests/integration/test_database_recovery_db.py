@@ -40,12 +40,12 @@ def test_startup_recovers_bootstrap_and_scheduler_after_database_returns(test_db
         "bootstrap_admin_password": "recovery-test-password",
     })
     container = AppContainer(settings)
-    monkeypatch.setattr(main, "SETTINGS", settings)
-    monkeypatch.setattr(main, "CONTAINER", container)
-    monkeypatch.setattr(main, "SESSION", container.session)
-    monkeypatch.setattr(main, "AUTOMATION_SERVICE", None)
-    monkeypatch.setattr(main, "DATABASE_STARTUP_ERROR", None)
-    monkeypatch.setattr(main, "configure_session_from_env", lambda: None)
+    monkeypatch.setattr(main.runtime, "SETTINGS", settings)
+    monkeypatch.setattr(main.runtime, "CONTAINER", container)
+    monkeypatch.setattr(main.runtime, "SESSION", container.session)
+    monkeypatch.setattr(main.runtime, "AUTOMATION_SERVICE", None)
+    monkeypatch.setattr(main.runtime.state, "DATABASE_STARTUP_ERROR", None)
+    monkeypatch.setattr("app.services.mpvm_session.configure_session_from_env", lambda: None)
     monkeypatch.setattr(main.app.state, "container", container)
     try:
         with patch.object(connection, "connect", side_effect=psycopg.OperationalError("private connection failure")):

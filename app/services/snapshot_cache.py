@@ -52,10 +52,12 @@ class SnapshotCache:
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: dict[Hashable, _Entry] = {}
+        self._generation = 0
         self._flights: dict[Hashable, _Flight] = {}
 
     def get(self, key: Hashable, loader: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         with self._lock:
+            generation = self._generation
             entry = self._entries.get(key)
             if entry is not None:
                 age = self._clock() - entry.computed_at
@@ -64,7 +66,7 @@ class SnapshotCache:
                 if age < self.max_stale_seconds:
                     if not entry.refreshing:
                         entry.refreshing = True
-                        self._refresh_in_background(key, loader)
+                        self._refresh_in_background(key, loader, generation)
                     return self._render(entry, stale=True)
             flight = self._flights.get(key)
             leader = flight is None
@@ -73,13 +75,14 @@ class SnapshotCache:
 
         if leader:
             try:
-                flight.value = self._store(key, loader())
+                flight.value = self._store(key, loader(), generation)
             except BaseException as exc:
                 flight.error = exc
                 raise
             finally:
                 with self._lock:
-                    self._flights.pop(key, None)
+                    if self._flights.get(key) is flight:
+                        self._flights.pop(key, None)
                 flight.done.set()
             return self._render(flight.value, stale=False)
 
@@ -91,29 +94,35 @@ class SnapshotCache:
 
     def invalidate(self, key: Hashable | None = None) -> None:
         with self._lock:
+            self._generation += 1
+            self._flights.clear()
+            for entry in self._entries.values():
+                entry.refreshing = False
             if key is None:
                 self._entries.clear()
             else:
                 self._entries.pop(key, None)
 
-    def _store(self, key: Hashable, value: dict[str, Any]) -> _Entry:
+    def _store(self, key: Hashable, value: dict[str, Any], generation: int) -> _Entry:
         entry = _Entry(value=value, computed_at=self._clock(), generated_at=datetime.now(UTC))
         with self._lock:
+            if generation != self._generation:
+                return entry
             if len(self._entries) >= self.max_entries and key not in self._entries:
                 oldest = min(self._entries, key=lambda item: self._entries[item].computed_at)
                 self._entries.pop(oldest, None)
             self._entries[key] = entry
         return entry
 
-    def _refresh_in_background(self, key: Hashable, loader: Callable[[], dict[str, Any]]) -> None:
+    def _refresh_in_background(self, key: Hashable, loader: Callable[[], dict[str, Any]], generation: int) -> None:
         def run() -> None:
             try:
-                self._store(key, loader())
+                self._store(key, loader(), generation)
             except Exception:
                 log_exception("snapshot-cache", "snapshot.refresh.failed", cache=self.name)
                 with self._lock:
                     current = self._entries.get(key)
-                    if current is not None:
+                    if generation == self._generation and current is not None:
                         current.refreshing = False
 
         threading.Thread(target=run, name=f"snapshot-{self.name}", daemon=True).start()

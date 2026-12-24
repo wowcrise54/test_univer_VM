@@ -9,12 +9,14 @@ import requests
 from fastapi import File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 
-from .. import db
+from ..core.ports import ApiImportsExportsPorts, Provider, unbound
 from ..mpvm.common import http_error
 from ..mpvm_client import MpVmApiError
 from ..reports.vulnerability import render_vulnerability_xlsx
 from ..reports.vulnerability_csv import stream_vulnerability_report_csv
-from ..services.main_host import host
+from ..repositories.asset_cards import cards as cards_repo
+from ..repositories.imports import csv_import as csv_import_repo
+from ..repositories.reports import vulnerability_rows as vulnerability_rows_repo
 from ..services.scanner_task_launch import remove_assets_after_export
 from .routers import imports_router
 from .schemas import (
@@ -24,10 +26,22 @@ from .schemas import (
     VulnerabilityXlsxReportRequest,
 )
 
+ports: Provider[ApiImportsExportsPorts] = unbound
+
+
+def decode_csv_bytes(content: bytes) -> str:
+    for encoding in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            return content.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return content.decode("utf-8", errors="replace")
+
 
 @imports_router.post("/api/exports/pdql")
 def export_pdql(payload: PdqlExportRequest) -> dict[str, Any]:
-    client, token = host.require_mpvm()
+    deps = ports()
+    client, token = deps.require_mpvm()
     try:
         pdql_token = client.create_pdql_token(
             token,
@@ -42,13 +56,13 @@ def export_pdql(payload: PdqlExportRequest) -> dict[str, Any]:
         raise http_error(exc) from exc
 
     filename = f"mpvm_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-    output_path = host.EXPORTS_DIR / filename
+    output_path = deps.EXPORTS_DIR / filename
     output_path.write_text(csv_text, encoding="utf-8-sig")
 
     import_result: dict[str, Any] | None = None
     run_id: int | None = None
     if payload.import_results:
-        import_result = db.import_csv_text(
+        import_result = csv_import_repo.import_csv_text(
             csv_text,
             source="mpvm_pdql_export",
             pdql=payload.pdql,
@@ -84,7 +98,7 @@ def export_pdql(payload: PdqlExportRequest) -> dict[str, Any]:
 
 @imports_router.post("/api/import/csv-text")
 def import_csv_text(payload: CsvTextImportRequest) -> dict[str, Any]:
-    return db.import_csv_text(
+    return csv_import_repo.import_csv_text(
         payload.csv_text,
         source=payload.source,
         pdql=payload.pdql,
@@ -96,25 +110,27 @@ def import_csv_text(payload: CsvTextImportRequest) -> dict[str, Any]:
 def import_csv_file(file: UploadFile = File(...)) -> dict[str, Any]:  # noqa: B008
     # Sync handler: FastAPI runs it in the threadpool, so the blocking import
     # no longer stalls the event loop for every other request.
-    max_bytes = host.SETTINGS.import_max_upload_mb * 1024 * 1024
+    deps = ports()
+    max_bytes = deps.SETTINGS.import_max_upload_mb * 1024 * 1024
     content = file.file.read(max_bytes + 1)
     if len(content) > max_bytes:
         raise HTTPException(
             status_code=413,
-            detail={"code": "IMPORT_TOO_LARGE", "message": f"Файл больше {host.SETTINGS.import_max_upload_mb} МБ.", "component": "imports"},
+            detail={"code": "IMPORT_TOO_LARGE", "message": f"Файл больше {deps.SETTINGS.import_max_upload_mb} МБ.", "component": "imports"},
         )
-    text = host.decode_csv_bytes(content)
-    return db.import_csv_text(text, source="uploaded_csv", csv_filename=file.filename)
+    text = deps.decode_csv_bytes(content)
+    return csv_import_repo.import_csv_text(text, source="uploaded_csv", csv_filename=file.filename)
 
 
 @imports_router.post("/api/import/sample")
 def import_sample() -> dict[str, Any]:
-    if not host.SAMPLE_CSV.exists():
-        raise HTTPException(status_code=404, detail=f"Sample CSV not found: {host.SAMPLE_CSV}")
-    return db.import_csv_text(
-        host.SAMPLE_CSV.read_text(encoding="utf-8-sig"),
+    deps = ports()
+    if not deps.SAMPLE_CSV.exists():
+        raise HTTPException(status_code=404, detail=f"Sample CSV not found: {deps.SAMPLE_CSV}")
+    return csv_import_repo.import_csv_text(
+        deps.SAMPLE_CSV.read_text(encoding="utf-8-sig"),
         source="sample_csv",
-        csv_filename=host.SAMPLE_CSV.name,
+        csv_filename=deps.SAMPLE_CSV.name,
     )
 
 
@@ -124,9 +140,9 @@ def export_vulnerability_report(
     payload: VulnerabilityReportRequest,
 ) -> StreamingResponse:
     rows = (
-        db.iter_docker_vulnerability_report_rows(payload.asset_ids)
+        vulnerability_rows_repo.iter_docker_vulnerability_report_rows(payload.asset_ids)
         if report_type == "docker"
-        else db.iter_vulnerability_report_rows(report_type, payload.asset_ids)
+        else vulnerability_rows_repo.iter_vulnerability_report_rows(report_type, payload.asset_ids)
     )
     timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     filename = f"host_{report_type}_vulnerabilities_{timestamp}.csv"
@@ -140,16 +156,16 @@ def export_vulnerability_report(
 @imports_router.post("/api/reports/vulnerabilities/xlsx")
 def export_vulnerability_xlsx(payload: VulnerabilityXlsxReportRequest) -> StreamingResponse:
     """Export one saved asset and its locally stored vulnerability findings."""
-    asset = db.get_asset_card(payload.asset_id)
+    asset = cards_repo.get_asset_card(payload.asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Сохранённый актив не найден.")
     asset_ids = [payload.asset_id]
     content = render_vulnerability_xlsx(
         asset,
-        db.iter_vulnerability_report_rows("os", asset_ids),
-        db.iter_vulnerability_report_rows("software", asset_ids),
-        db.iter_docker_vulnerability_report_rows(asset_ids),
-        db.iter_vulnerability_report_rows("wazuh", asset_ids),
+        vulnerability_rows_repo.iter_vulnerability_report_rows("os", asset_ids),
+        vulnerability_rows_repo.iter_vulnerability_report_rows("software", asset_ids),
+        vulnerability_rows_repo.iter_docker_vulnerability_report_rows(asset_ids),
+        vulnerability_rows_repo.iter_vulnerability_report_rows("wazuh", asset_ids),
     )
     timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     filename = f"asset_{payload.asset_id}_vulnerabilities_{timestamp}.xlsx"
@@ -162,7 +178,7 @@ def export_vulnerability_xlsx(payload: VulnerabilityXlsxReportRequest) -> Stream
 
 @imports_router.get("/api/exports/{filename}")
 def download_export(filename: str) -> FileResponse:
-    path = host.EXPORTS_DIR / Path(filename).name
+    path = ports().EXPORTS_DIR / Path(filename).name
     if not path.exists():
         raise HTTPException(status_code=404, detail="Export file not found")
     return FileResponse(path, media_type="text/csv", filename=path.name)

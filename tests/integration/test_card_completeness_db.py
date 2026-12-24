@@ -6,7 +6,9 @@ import pytest
 from app import db, main
 from app.mpvm.docker_vulnerabilities import build_docker_vulnerability_source
 from app.mpvm_client import MpVmApiError, VulnerabilityGroupsNoContent
-from app.services import asset_card_builder, scan_postprocess, scanner_task_launch
+from app.repositories.asset_cards import cards
+from app.repositories.scan_tasks import postprocess
+from app.services import asset_card_builder, asset_vulnerability_snapshot, scan_postprocess, scanner_task_launch
 
 pytestmark = pytest.mark.integration
 
@@ -25,13 +27,13 @@ def remote(test_db, monkeypatch):
     client.get_asset_tree_collection.return_value = {"items": [1], "count": 1}
     client.remove_assets.return_value = "operation"
     client.wait_for_asset_removal.return_value = (True, "done", {})
-    monkeypatch.setattr(main, "MpVmClient", lambda auth: client)
+    monkeypatch.setattr("app.mpvm_client.MpVmClient", lambda auth: client)
     monkeypatch.setattr(asset_card_builder, "MpVmClient", lambda auth: client)
     monkeypatch.setattr(asset_card_builder, "ASSET_METADATA_CACHE", {})
-    monkeypatch.setattr(asset_card_builder, "build_docker_vulnerability_source",
+    monkeypatch.setattr(asset_vulnerability_snapshot, "build_docker_vulnerability_source",
                         lambda **kw: ({"groups": [], "vulnerabilities_count": 0}, None))
     monkeypatch.setattr(scan_postprocess, "refresh_docker_containers_for_scanned_asset", Mock())
-    monkeypatch.setattr(db, "update_scan_postprocess_item", Mock(return_value=None))
+    monkeypatch.setattr("app.repositories.scan_tasks.postprocess.update_scan_postprocess_item", Mock(return_value=None))
     return client
 
 
@@ -147,7 +149,7 @@ def test_missing_data_never_authorizes_removal(remote, monkeypatch, failure):
     if failure == "widget":
         remote.get_asset_vulnerability_groups.side_effect = MpVmApiError("Cannot parse JSON")
     elif failure == "stale":
-        monkeypatch.setattr(db, "get_asset_card_summary", lambda _: {
+        monkeypatch.setattr(cards, "get_asset_card_summary", lambda _: {
             "stats": {"complete": True, "warnings": [], "remote_asset_id": "asset-1", "build_job_id": "old"},
         })
     else:
@@ -158,7 +160,7 @@ def test_missing_data_never_authorizes_removal(remote, monkeypatch, failure):
         ]
     process()
     remote.remove_assets.assert_not_called()
-    assert db.update_scan_postprocess_item.call_args.kwargs["status"] == "build_failed"
+    assert postprocess.update_scan_postprocess_item.call_args.kwargs["status"] == "build_failed"
     if failure != "stale":
         stats = db.get_asset_card_summary("asset-1")["stats"]
         assert stats["complete"] is False and stats["warnings"]
@@ -183,10 +185,10 @@ def test_current_job_can_save_to_rebound_card_and_remove_only_remote_id(remote):
 
 
 def test_no_removal_when_storage_fails_after_collection(remote, monkeypatch):
-    monkeypatch.setattr(db, "upsert_asset_card", Mock(side_effect=RuntimeError("write failed")))
+    monkeypatch.setattr(cards, "upsert_asset_card", Mock(side_effect=RuntimeError("write failed")))
     process()
     remote.remove_assets.assert_not_called()
-    assert db.update_scan_postprocess_item.call_args.kwargs["status"] == "build_failed"
+    assert postprocess.update_scan_postprocess_item.call_args.kwargs["status"] == "build_failed"
 
 
 def test_no_total_uses_actual_offset_and_terminal_empty_page(remote):
@@ -213,7 +215,7 @@ def test_exact_page_boundary_preserves_all_items(remote, total):
 
 
 def test_docker_missing_last_page_blocks_removal(remote, monkeypatch):
-    monkeypatch.setattr(asset_card_builder, "build_docker_vulnerability_source", build_docker_vulnerability_source)
+    monkeypatch.setattr(asset_vulnerability_snapshot, "build_docker_vulnerability_source", build_docker_vulnerability_source)
     monkeypatch.setattr("app.mpvm.docker_vulnerabilities.render_docker_vulnerability_pdql", lambda *_: "fixture")
     remote.create_pdql_token.return_value = "pdql"
     remote.fetch_asset_grid_data.return_value = {"records": []}

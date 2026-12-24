@@ -3,11 +3,10 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from .. import db
 from ..api.schemas import ASSET_CARD_MAX_DEPTH
+from ..core.ports import Provider, ServicesAssetCardBuildJobsPorts, unbound
 from ..diagnostics import (
     diagnostic_context,
     log_event,
@@ -18,18 +17,25 @@ from ..diagnostics import (
 from ..mpvm.asset_metadata import ASSET_CARD_STAGE_PROGRESS
 from ..mpvm.docker_vulnerabilities import validate_docker_vulnerability_pdql
 from ..mpvm_client import DOCKER_VULNERABILITY_PDQL, AuthConfig
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
+from ..mpvm_lanes import background_call
+from ..repositories.asset_cards import build_jobs as build_jobs_repo
+from ..repositories.asset_cards import cards as cards_repo
+from ..repositories.scan_tasks import postprocess as postprocess_repo
 from ..services.asset_card_builder import AssetCardBuildCancelled, AssetCardRequestExecutor
-from .main_host import host
+
+ports: Provider[ServicesAssetCardBuildJobsPorts] = unbound
 
 
 def register_asset_card_build_job(job_id: str) -> threading.Event:
-    return host.CONTAINER.operation_runner.cancellations.register("asset-card", job_id)
+    return ports().CONTAINER.operation_runner.cancellations.register("asset-card", job_id)
 
 
 def unregister_asset_card_build_job(job_id: str) -> None:
-    host.CONTAINER.operation_runner.cancellations.remove("asset-card", job_id)
+    ports().CONTAINER.operation_runner.cancellations.remove("asset-card", job_id)
 
 
+@background_call
 def run_asset_card_build_job(
     *,
     job_id: str,
@@ -39,10 +45,11 @@ def run_asset_card_build_job(
     cancel_event: threading.Event,
     trace_id: str | None = None,
 ) -> None:
+    deps = ports()
     acquired = False
     try:
         while not cancel_event.is_set():
-            acquired = host.ASSET_CARD_BUILD_SEMAPHORE.acquire(timeout=0.25)
+            acquired = deps.ASSET_CARD_BUILD_SEMAPHORE.acquire(timeout=0.25)
             if acquired:
                 break
         with diagnostic_context(
@@ -60,9 +67,10 @@ def run_asset_card_build_job(
             )
     finally:
         if acquired:
-            host.ASSET_CARD_BUILD_SEMAPHORE.release()
+            deps.ASSET_CARD_BUILD_SEMAPHORE.release()
 
 
+@background_call
 def run_asset_card_build_jobs(
     *,
     jobs: list[dict[str, Any]],
@@ -72,17 +80,18 @@ def run_asset_card_build_jobs(
     cancel_events: dict[str, threading.Event] | None = None,
     trace_id: str | None = None,
 ) -> None:
+    deps = ports()
     if len(jobs) != len(requests):
         raise ValueError("jobs and requests must contain the same number of items")
     events = cancel_events or {
-        str(job["job_id"]): host.register_asset_card_build_job(str(job["job_id"]))
+        str(job["job_id"]): deps.register_asset_card_build_job(str(job["job_id"]))
         for job in jobs
     }
-    worker_count = min(host.ASSET_CARD_BUILD_WORKERS, len(jobs))
+    worker_count = min(deps.ASSET_CARD_BUILD_WORKERS, len(jobs))
     with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="asset-card-batch") as executor:
         futures = {
             executor.submit(
-                host.run_asset_card_build_job,
+                deps.run_asset_card_build_job,
                 job_id=str(job["job_id"]),
                 auth=auth,
                 token=token,
@@ -96,7 +105,7 @@ def run_asset_card_build_jobs(
             try:
                 future.result()
             except Exception:
-                host.log_exception("asset-card-build", "batch.worker.failed", job_id=job_id)
+                deps.log_exception("asset-card-build", "batch.worker.failed", job_id=job_id)
 
 
 def _run_asset_card_build_job(
@@ -107,6 +116,7 @@ def _run_asset_card_build_job(
     request: dict[str, Any],
     cancel_event: threading.Event,
 ) -> None:
+    deps = ports()
     executor: AssetCardRequestExecutor | None = None
     stage = "starting"
     progress_percent = ASSET_CARD_STAGE_PROGRESS[stage]
@@ -128,7 +138,7 @@ def _run_asset_card_build_job(
                 if isinstance(card, dict) and isinstance(card.get("vulnerabilities"), dict)
                 else {}
             )
-            db.update_asset_card_build_job(
+            build_jobs_repo.update_asset_card_build_job(
                 job_id,
                 stage=stage,
                 progress_percent=progress_percent,
@@ -182,17 +192,17 @@ def _run_asset_card_build_job(
             "asset-card-build",
             "build.started",
             request=redact(request),
-            worker_limit=host.ASSET_CARD_REQUEST_WORKERS,
+            worker_limit=deps.ASSET_CARD_REQUEST_WORKERS,
         )
-        started = db.start_asset_card_build_job(job_id)
+        started = build_jobs_repo.start_asset_card_build_job(job_id)
         if not started:
-            current = db.get_asset_card_build_job(job_id)
+            current = build_jobs_repo.get_asset_card_build_job(job_id)
             if current and current.get("cancel_requested"):
                 cancel_event.set()
             else:
                 return
         if cancel_event.is_set():
-            db.finish_asset_card_build_job(
+            build_jobs_repo.finish_asset_card_build_job(
                 job_id,
                 status="cancelled",
                 stage="cancelled",
@@ -204,12 +214,12 @@ def _run_asset_card_build_job(
         executor = AssetCardRequestExecutor(
             auth=auth,
             token=token,
-            workers=host.ASSET_CARD_REQUEST_WORKERS,
+            workers=deps.ASSET_CARD_REQUEST_WORKERS,
             cancel_event=cancel_event,
             on_progress=lambda discovered, completed: write_progress(discovered, completed),
         )
         set_stage("collecting")
-        card = host.build_asset_card(
+        card = deps.build_asset_card(
             client=None,
             token=token,
             asset_id=str(request["asset_id"]),
@@ -228,19 +238,19 @@ def _run_asset_card_build_job(
         stats = card.setdefault("stats", {})
         stats["build_job_id"] = job_id
         set_stage("saving", card=card)
-        saved = db.upsert_asset_card(card)
+        saved = cards_repo.upsert_asset_card(card)
         if not saved:
             if stats.get("complete") is False:
                 raise RuntimeError("Неполная сборка. Сохранена прежняя карточка, удаление из MP VM запрещено.")
             raise RuntimeError("Asset card could not be saved.")
         canonical_asset_id = str(saved["asset_id"])
         if canonical_asset_id != str(request["asset_id"]) and request.get("parent_operation_id"):
-            db.rebind_scan_postprocess_asset(job_id, canonical_asset_id)
+            postprocess_repo.rebind_scan_postprocess_asset(job_id, canonical_asset_id)
         if stats.get("complete") is False:
             raise RuntimeError("Сохранена неполная карточка. Удаление из MP VM запрещено.")
-        host.CONTAINER.services.remediation.reconcile_asset(canonical_asset_id)
+        deps.CONTAINER.services.remediation.reconcile_asset(canonical_asset_id)
         set_stage("completed", card=card)
-        db.finish_asset_card_build_job(
+        build_jobs_repo.finish_asset_card_build_job(
             job_id,
             status="completed",
             stage="completed",
@@ -248,7 +258,7 @@ def _run_asset_card_build_job(
             stats=card.get("stats") if isinstance(card.get("stats"), dict) else {},
         )
         if not request.get("parent_operation_id"):
-            host.capture_vulnerability_snapshot("asset_card_build", job_id)
+            deps.capture_vulnerability_snapshot("asset_card_build", job_id)
         log_event(
             "asset-card-build",
             "build.completed",
@@ -256,7 +266,7 @@ def _run_asset_card_build_job(
             stats=card.get("stats"),
         )
     except AssetCardBuildCancelled as exc:
-        db.finish_asset_card_build_job(
+        build_jobs_repo.finish_asset_card_build_job(
             job_id,
             status="cancelled",
             stage="cancelled",
@@ -270,13 +280,13 @@ def _run_asset_card_build_job(
             duration_ms=round((time.perf_counter() - build_started_at) * 1000, 2),
         )
     except Exception as exc:
-        db.finish_asset_card_build_job(
+        build_jobs_repo.finish_asset_card_build_job(
             job_id,
             status="failed",
             stage="failed",
             message=f"Asset card build failed: {exc}"[:2000],
         )
-        host.log_exception(
+        deps.log_exception(
             "asset-card-build",
             "build.failed",
             duration_ms=round((time.perf_counter() - build_started_at) * 1000, 2),

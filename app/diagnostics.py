@@ -551,6 +551,9 @@ class DiagnosticSession(requests.Session):
                 "rate_limited": self._rate_limit_count,
             }
 
+    def _send_request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        return super().request(method, url, **kwargs)
+
     def request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
         remote_request_id = new_trace_id()
         endpoint = sanitize_url(url)
@@ -585,7 +588,7 @@ class DiagnosticSession(requests.Session):
             **debug_request_fields,
         )
         try:
-            response = super().request(method, url, **kwargs)
+            response = self._send_request(method, url, **kwargs)
         except Exception:
             with self._telemetry_lock:
                 self._request_count += 1

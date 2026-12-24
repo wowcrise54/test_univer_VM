@@ -93,12 +93,12 @@ class PassportDetailWorkerTests(unittest.TestCase):
 
     def run_worker(self, internal_ids, cancel_event=None):
         with (
-            patch.object(main, "MpVmClient", FakePassportClient),
-            patch.object(main.db, "start_vulnerability_passport_detail_job", side_effect=self.start_job),
-            patch.object(main.db, "save_vulnerability_passport_detail_job_batch", side_effect=self.save_batch),
-            patch.object(main.db, "get_vulnerability_passport_detail_job", side_effect=self.get_job),
-            patch.object(main.db, "reconcile_vulnerability_passport_detail_job_links") as reconcile_links,
-            patch.object(main.db, "finish_vulnerability_passport_detail_job", side_effect=self.finish_job),
+            patch("app.mpvm_client.MpVmClient", FakePassportClient),
+            patch("app.repositories.passports.detail_jobs.start_vulnerability_passport_detail_job", side_effect=self.start_job),
+            patch("app.repositories.passports.detail_jobs.save_vulnerability_passport_detail_job_batch", side_effect=self.save_batch),
+            patch("app.repositories.passports.detail_jobs.get_vulnerability_passport_detail_job", side_effect=self.get_job),
+            patch("app.repositories.passports.detail_jobs.reconcile_vulnerability_passport_detail_job_links") as reconcile_links,
+            patch("app.repositories.passports.detail_jobs.finish_vulnerability_passport_detail_job", side_effect=self.finish_job),
         ):
             main.run_vulnerability_passport_detail_job(
                 job_id="job-1",
@@ -271,13 +271,10 @@ class PassportQueryTests(unittest.TestCase):
             create_pdql_token=lambda *_args, **_kwargs: "trend-token"
         )
         with (
-            patch.object(
-                main,
-                "fetch_asset_grid_records",
+            patch("app.mpvm.scan_results.fetch_asset_grid_records",
                 return_value=([], {"recordCount": 0, "reportedTotal": None}),
             ),
-            patch.object(
-                main.db, "replace_vulnerability_passport_trends"
+            patch("app.repositories.passports.trends.replace_vulnerability_passport_trends"
             ) as replace,
         ):
             with self.assertRaisesRegex(ValueError, "previous snapshot was preserved"):
@@ -296,14 +293,10 @@ class PassportQueryTests(unittest.TestCase):
             create_pdql_token=lambda *_args, **_kwargs: "trend-token"
         )
         with (
-            patch.object(
-                main,
-                "fetch_asset_grid_records",
+            patch("app.mpvm.scan_results.fetch_asset_grid_records",
                 return_value=([], {"recordCount": 0, "reportedTotal": 0}),
             ),
-            patch.object(
-                main.db,
-                "replace_vulnerability_passport_trends",
+            patch("app.repositories.passports.trends.replace_vulnerability_passport_trends",
                 return_value={"saved": 0, "skipped": 0},
             ) as replace,
         ):
@@ -338,31 +331,25 @@ class PassportQueryTests(unittest.TestCase):
         ]
         background_tasks = BackgroundTasks()
         with (
-            patch.object(main, "require_mpvm", return_value=(client, "token")),
-            patch.object(main, "fetch_asset_grid_records", return_value=(records, {"recordCount": 100})),
-            patch.object(main.db, "get_active_vulnerability_passport_detail_job", return_value=None),
-            patch.object(main.db, "upsert_vulnerability_passports", return_value={"saved": 100, "skipped": 0}),
-            patch.object(
-                main,
-                "sync_trending_vulnerability_passports",
+            patch("app.services.mpvm_session.require_mpvm", return_value=(client, "token")),
+            patch("app.mpvm.scan_results.fetch_asset_grid_records", return_value=(records, {"recordCount": 100})),
+            patch("app.repositories.passports.detail_jobs.get_active_vulnerability_passport_detail_job", return_value=None),
+            patch("app.repositories.passports.catalog.upsert_vulnerability_passports", return_value={"saved": 100, "skipped": 0}),
+            patch("app.services.vulnerability_passport_jobs.sync_trending_vulnerability_passports",
                 return_value={
                     "status": "completed",
                     "total": 2,
                     "db": {"saved": 2},
                 },
             ) as trend_sync,
-            patch.object(
-                main.db,
-                "vulnerability_passport_detail_refresh_candidates",
+            patch("app.repositories.passports.details.vulnerability_passport_detail_refresh_candidates",
                 return_value={
                     "requested": [f"passport-{index}" for index in range(100)],
                     "eligible": [f"passport-{index}" for index in range(75)],
                     "skipped_fresh": [f"passport-{index}" for index in range(75, 100)],
                 },
             ),
-            patch.object(
-                main.db,
-                "create_vulnerability_passport_detail_job",
+            patch("app.repositories.passports.detail_jobs.create_vulnerability_passport_detail_job",
                 return_value={
                     "job_id": "job-1",
                     "status": "queued",
@@ -370,9 +357,7 @@ class PassportQueryTests(unittest.TestCase):
                     "skipped_fresh_count": 25,
                 },
             ),
-            patch.object(
-                main.db,
-                "list_vulnerability_passports",
+            patch("app.repositories.passports.catalog.list_vulnerability_passports",
                 return_value={"rows": summaries, "total": 100, "limit": 50, "offset": 0},
             ),
         ):
@@ -390,9 +375,7 @@ class PassportQueryTests(unittest.TestCase):
         self.assertNotIn("raw_detail", response["records"][0])
 
     def test_query_rejects_a_second_active_detail_job(self):
-        with patch.object(
-            main.db,
-            "get_active_vulnerability_passport_detail_job",
+        with patch("app.repositories.passports.detail_jobs.get_active_vulnerability_passport_detail_job",
             return_value={"job_id": "existing", "status": "running"},
         ):
             with self.assertRaises(HTTPException) as raised:

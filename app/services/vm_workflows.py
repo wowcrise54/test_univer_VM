@@ -3,10 +3,15 @@ from __future__ import annotations
 import builtins
 import threading
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from typing import TYPE_CHECKING, Any
 
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
+from ..repositories import operations as operations_repo
 from ..repositories.vm_workflows import ACTIVE, TERMINAL, VmWorkflowRepository
+from .deferred_scan import configuration_stamp, validate_deferred
+from .execution_mode import forward
+from .personal_sessions import ReconnectRequired
 from .snapshot_cache import SnapshotCache
 
 if TYPE_CHECKING:
@@ -163,8 +168,11 @@ class VmWorkflowService:
         preflight = self.scan_preflight(task_id=task_id, options=options)
         if not preflight["ready"]:
             raise VmPreflightBlocked(preflight)
+        request = {"task_id": task_id, "options": options}
+        if forward():
+            request["deferred_config"] = configuration_stamp(task_id)
         workflow, replay = self.repository.create(
-            kind="scan", request={"task_id": task_id, "options": options}, requested_by=actor,
+            kind="scan", request=request, requested_by=actor,
             idempotency_key=idempotency_key,
         )
         if not replay:
@@ -351,9 +359,13 @@ class VmWorkflowService:
 
     def resume(self) -> None:
         for workflow in self.repository.active():
-            self._schedule(workflow["workflow_id"], monitor_only=bool(self._operation_ids(workflow)))
+            self._schedule(str(workflow["workflow_id"]), monitor_only=bool(self._operation_ids(workflow)))
 
     def _schedule(self, workflow_id: str, monitor_only: bool = False) -> None:
+        from .execution_mode import owns
+
+        if not owns("remote"):
+            return
         with self._lock:
             if workflow_id in self._scheduled:
                 return
@@ -385,6 +397,8 @@ class VmWorkflowService:
                     self._complete_without_operations(workflow_id, no_operation_workflow, start_errors)
                     return
             self._monitor(workflow_id, operation_ids, token)
+        except ReconnectRequired:
+            self.repository.update_run(workflow_id, stage="awaiting_auth")
         except Exception as exc:
             current = self.repository.get(workflow_id)
             if current and current["status"] not in TERMINAL:
@@ -408,6 +422,8 @@ class VmWorkflowService:
         if workflow["kind"] == "scan":
             if not self.scan_starter:
                 raise RuntimeError("VM scan starter is not configured.")
+            if "deferred_config" in request:
+                validate_deferred(request)
             self.repository.update_step(workflow_id, "validation", status="running", message="Проверка задачи MP VM.")
             result = self.scan_starter(str(request["task_id"]), request.get("options") or {}, workflow_id)
             if result.get("status") != "started":
@@ -578,15 +594,17 @@ class VmWorkflowService:
 
     @staticmethod
     def _operation(operation_id: str) -> dict[str, Any] | None:
-        from .. import db
-        return db.get_operation(operation_id, sync_sources=True)
+        return operations_repo.get_operation(operation_id, sync_sources=True)
 
     @staticmethod
     def _operation_ids(workflow: dict[str, Any]) -> builtins.list[str]:
         result = workflow.get("result") or {}
         values = result.get("operation_ids") or []
-        if workflow.get("operation_id") and workflow["operation_id"] not in values:
-            values = [workflow["operation_id"], *values]
+        operation = workflow.get("operation_id")
+        if not operation and not workflow.get("retry_of"):
+            operation = (workflow.get("request") or {}).get("existing_operation")
+        if operation and operation not in values:
+            values = [operation, *values]
         return [str(value) for value in dict.fromkeys(values) if value]
 
     @staticmethod

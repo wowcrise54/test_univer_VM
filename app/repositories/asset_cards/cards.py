@@ -12,6 +12,7 @@ from ...diagnostics import log_event
 from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value, first_non_empty, json_loads
 from ...persistence.sql import validated_sort_sql
+from ..jobs import inventory_updated
 from ..search_patterns import contains_literal
 from .inventory import replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
@@ -185,6 +186,7 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
         fields = build_asset_card_search_rows(card)
         replace_asset_card_search_index(conn, asset_id, card, current, fields)
         replace_asset_card_software_inventory(conn, asset_id, card, current, fields, mark_updated=False)
+        inventory_updated(conn, asset_id)
         save_duration_ms = round((datetime.now(UTC) - write_started).total_seconds() * 1000, 2)
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):

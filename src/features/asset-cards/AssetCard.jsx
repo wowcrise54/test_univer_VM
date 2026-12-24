@@ -34,7 +34,6 @@ export function AssetCard({ card, loading, onOpenPassport }) {
     .join(" ");
 
   useEffect(() => {
-    if (!card) return;
     setActiveTab("summary");
   }, [card?.asset_id]);
 
