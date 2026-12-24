@@ -24,7 +24,8 @@ from ..mpvm_client import (
     extract_ips_from_csv,
 )
 from ..persistence import codecs
-from ..services.scan_postprocess import SCAN_LOG, scan_log
+from ..repositories.asset_cards.cards import saved_card_stats_for_removal
+from ..services.scan_postprocess import SCAN_LOG, complete_for_removal, scan_log
 from .main_host import host
 
 if TYPE_CHECKING:
@@ -687,6 +688,15 @@ def remove_assets_after_export(
             message="No asset IDs found in CSV or via IP resolution.",
         )
         return {"status": "skipped", "message": "No asset IDs found.", "asset_count": 0}
+
+    saved = saved_card_stats_for_removal(resolved_asset_ids)
+    if not all(complete_for_removal(saved.get(asset_id), asset_id) for asset_id in resolved_asset_ids):
+        message = "Удаление пропущено. Полнота локальных карточек подтверждена не для всех активов."
+        db.record_asset_removal(
+            import_run_id=import_run_id, operation_id=None, asset_ids=resolved_asset_ids,
+            status="skipped", message=message,
+        )
+        return {"status": "skipped", "message": message, "asset_count": 0, "resolution_source": resolution_source}
 
     operation_id = client.remove_assets(token, resolved_asset_ids)
     ok, message, raw_response = client.wait_for_asset_removal(

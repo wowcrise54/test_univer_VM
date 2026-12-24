@@ -225,13 +225,19 @@ def _run_asset_card_build_job(
         )
         if cancel_event.is_set():
             raise AssetCardBuildCancelled("Cancelled before saving.")
+        stats = card.setdefault("stats", {})
+        stats["build_job_id"] = job_id
         set_stage("saving", card=card)
         saved = db.upsert_asset_card(card)
         if not saved:
+            if stats.get("complete") is False:
+                raise RuntimeError("Неполная сборка. Сохранена прежняя карточка, удаление из MP VM запрещено.")
             raise RuntimeError("Asset card could not be saved.")
         canonical_asset_id = str(saved["asset_id"])
         if canonical_asset_id != str(request["asset_id"]) and request.get("parent_operation_id"):
             db.rebind_scan_postprocess_asset(job_id, canonical_asset_id)
+        if stats.get("complete") is False:
+            raise RuntimeError("Сохранена неполная карточка. Удаление из MP VM запрещено.")
         host.CONTAINER.services.remediation.reconcile_asset(canonical_asset_id)
         set_stage("completed", card=card)
         db.finish_asset_card_build_job(

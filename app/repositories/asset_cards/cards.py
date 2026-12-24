@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from app.repositories.search_patterns import contains_literal
-
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -14,6 +12,7 @@ from ...diagnostics import log_event
 from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value, first_non_empty, json_loads
 from ...persistence.sql import validated_sort_sql
+from ..search_patterns import contains_literal
 from .inventory import replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
 from .search_index import build_asset_card_search_rows, replace_asset_card_search_index
@@ -25,6 +24,29 @@ def asset_card_exists(asset_id: str) -> bool:
     with connection.connect() as conn:
         row = conn.execute("SELECT 1 FROM asset_cards WHERE asset_id = %s", (asset_id,)).fetchone()
     return row is not None
+
+
+def saved_card_stats_for_removal(asset_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Read the saved proof in one batch, excluding superseded or unfinished builds."""
+    with connection.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.asset_id, c.stats_json FROM asset_cards c
+            WHERE c.asset_id = ANY(%s::text[])
+              AND NOT EXISTS (
+                  SELECT FROM asset_card_build_jobs j WHERE j.asset_id = c.asset_id
+                  -- Jobs store whole seconds. A different job in the same
+                  -- second may be a failed refresh after this snapshot.
+                  AND ((j.created_at::timestamptz >= date_trunc('second', c.last_seen::timestamptz)
+                        AND j.job_id IS DISTINCT FROM (c.stats_json::jsonb->>'build_job_id'))
+                       OR j.status IN ('queued', 'running', 'cancelling')
+                       OR (j.job_id = c.stats_json::jsonb->>'build_job_id'
+                           AND (j.status <> 'completed' OR j.cancel_requested OR j.warning_count > 0)))
+              )
+            """,
+            (asset_ids,),
+        ).fetchall()
+    return {row["asset_id"]: json_loads(row["stats_json"], {}) for row in rows}
 
 
 def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
@@ -72,6 +94,9 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
     fqdn = clean_value(data.get("fqdn"))
     hostname = clean_value(data.get("hostname"))
     ip_address = clean_value(data.get("ipAddress"))
+    # A partial first snapshot is useful for diagnostics, but must never
+    # replace an archived card, including a card rebound to a canonical id.
+    incomplete = (card.get("stats") or {}).get("complete") is False
 
     with connection.connect() as conn:
         locks._lock_vulnerability_passport_writes(conn, shared=True)
@@ -120,6 +145,7 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 stats_json = EXCLUDED.stats_json,
                 raw_card_json = EXCLUDED.raw_card_json,
                 last_seen = EXCLUDED.last_seen
+            WHERE NOT %s
             RETURNING
                 id, asset_id, display_name, asset_type, fqdn, hostname, ip_address,
                 os_name, os_version, vulnerability_level, token_timestamp,
@@ -148,8 +174,11 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 current,
                 current,
                 current,
+                incomplete,
             ),
         ).fetchone()
+        if row is None:
+            return None
         from .cache import replace_asset_card_cache
 
         replace_asset_card_cache(conn, asset_id, card, current)

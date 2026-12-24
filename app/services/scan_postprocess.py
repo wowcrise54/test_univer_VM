@@ -1201,6 +1201,16 @@ def process_scanned_asset_item_with_progress(
     db.refresh_scan_postprocess_counts(postprocess_run_id)
 
 
+def complete_for_removal(stats: Any, asset_id: str, build_job_id: str | None = None) -> bool:
+    return (
+        isinstance(stats, dict)
+        and stats.get("complete") is True
+        and stats.get("warnings") == []
+        and stats.get("remote_asset_id") == asset_id
+        and (build_job_id is None or stats.get("build_job_id") == build_job_id)
+    )
+
+
 def build_scanned_asset_card(
     *,
     item_id: int,
@@ -1300,7 +1310,8 @@ def build_scanned_asset_card(
         )
         raise RuntimeError((job or {}).get("message") or "Asset card build did not complete.")
     canonical_asset_id = str(job.get("asset_id") or asset_id)
-    if not db.asset_card_exists(canonical_asset_id):
+    saved = db.get_asset_card_summary(canonical_asset_id)
+    if not saved:
         scan_log(
             logging.ERROR,
             "asset_card_missing_after_build",
@@ -1309,6 +1320,12 @@ def build_scanned_asset_card(
             build_job_id=build_job_id,
         )
         raise RuntimeError("Asset card build completed without a saved local card.")
+    # A completed legacy job or an older local card cannot authorize deletion.
+    if job.get("cancel_requested") or job.get("warning_count") or not all(
+        complete_for_removal(stats, asset_id, build_job_id)
+        for stats in (job.get("stats"), saved.get("stats"))
+    ):
+        raise RuntimeError("Не подтверждена полнота текущей карточки. Актив оставлен в MP VM.")
     scan_log(
         logging.INFO,
         "asset_card_build_job_completed",

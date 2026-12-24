@@ -97,7 +97,7 @@ def build_asset_card_endpoint(payload: AssetCardBuildRequest) -> dict[str, Any]:
         raise http_error(exc) from exc
 
     saved_card = db.upsert_asset_card(card) if payload.save_to_db else None
-    if saved_card is not None:
+    if saved_card is not None and (card.get("stats") or {}).get("complete") is not False:
         host.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))
         host.capture_vulnerability_snapshot(
             "asset_card_build",
@@ -678,6 +678,8 @@ def update_local_asset_card(asset_id: str, payload: AssetCardUpdateRequest) -> d
         raise http_error(exc) from exc
 
     saved_card = db.upsert_asset_card(card)
+    if (card.get("stats") or {}).get("complete") is False:
+        raise HTTPException(status_code=409, detail="Неполная сборка. Предыдущая карточка не заменена.")
     if not saved_card:
         raise HTTPException(status_code=500, detail="Updated asset card could not be saved.")
     host.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))

@@ -1,0 +1,202 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from app import db, main
+from app.mpvm.docker_vulnerabilities import build_docker_vulnerability_source
+from app.mpvm_client import MpVmApiError
+from app.services import asset_card_builder, scan_postprocess, scanner_task_launch
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def remote(test_db, monkeypatch):
+    client = Mock()
+    client.session = SimpleNamespace(close=lambda: None)
+    client.create_asset_timeline_token.return_value = "timeline"
+    client.get_asset_tree_root.return_value = {
+        "objectId": "asset-1", "type": "Host", "data": {"files": {"hasItems": True}},
+    }
+    client.get_asset_metadata.return_value = {"properties": [{"name": "files", "isCollection": True}]}
+    client.get_asset_vulnerabilities_header.return_value = {"osSoftVulnerabilitiesCount": 0}
+    client.get_asset_vulnerability_groups.return_value = {"items": [], "vulnerabilitiesCount": 0}
+    client.get_asset_tree_collection.return_value = {"items": [1], "count": 1}
+    client.remove_assets.return_value = "operation"
+    client.wait_for_asset_removal.return_value = (True, "done", {})
+    monkeypatch.setattr(main, "MpVmClient", lambda auth: client)
+    monkeypatch.setattr(asset_card_builder, "MpVmClient", lambda auth: client)
+    monkeypatch.setattr(asset_card_builder, "ASSET_METADATA_CACHE", {})
+    monkeypatch.setattr(asset_card_builder, "build_docker_vulnerability_source",
+                        lambda **kw: ({"groups": [], "vulnerabilities_count": 0}, None))
+    monkeypatch.setattr(scan_postprocess, "refresh_docker_containers_for_scanned_asset", Mock())
+    monkeypatch.setattr(db, "update_scan_postprocess_item", Mock(return_value=None))
+    return client
+
+
+def process():
+    scan_postprocess.process_scanned_asset_item(
+        item={"id": 1, "postprocess_run_id": "run", "asset_id": "asset-1"},
+        auth=SimpleNamespace(api_url="https://fixture.invalid"), token="test",
+    )
+
+
+def test_removal_only_after_all_pages_committed(remote):
+    offsets = []
+
+    def page(*args, limit, offset, **kwargs):
+        offsets.append(offset)
+        end = min(offset + limit, offset + 3200, 16266)
+        return {"items": list(range(offset, end)), "count": end - offset, "totalCount": 16266}
+
+    def on_remove(*args):
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT count(*) AS n, max(item_index) AS last FROM asset_card_collection_items WHERE asset_id=%s",
+                ("asset-1",),
+            ).fetchone()
+        assert row == {"n": 16266, "last": 16265}
+        return "operation"
+
+    remote.get_asset_tree_collection.side_effect = page
+    remote.remove_assets.side_effect = on_remove
+    process()
+    assert offsets == [0, 3200, 6400, 9600, 12800, 16000]
+    remote.remove_assets.assert_called_once_with("test", ["asset-1"])
+    remote.wait_for_asset_removal.assert_called_once()
+    assert db.get_asset_card_summary("asset-1")["stats"]["complete"] is True
+
+
+@pytest.mark.parametrize("failure", ["error", "empty", "repeat", "changed", "malformed", "widget", "stale"])
+def test_missing_data_never_authorizes_removal(remote, monkeypatch, failure):
+    if failure == "widget":
+        remote.get_asset_vulnerability_groups.side_effect = MpVmApiError("Cannot parse JSON")
+    elif failure == "stale":
+        monkeypatch.setattr(db, "get_asset_card_summary", lambda _: {
+            "stats": {"complete": True, "warnings": [], "remote_asset_id": "asset-1", "build_job_id": "old"},
+        })
+    else:
+        remote.get_asset_tree_collection.side_effect = [
+            {"items": [1], "count": 2},
+            {"error": MpVmApiError("timeout"), "empty": {"items": []}, "repeat": {"items": [1]},
+             "changed": {"count": 3, "items": [2]}, "malformed": {}}[failure],
+        ]
+    process()
+    remote.remove_assets.assert_not_called()
+    assert db.update_scan_postprocess_item.call_args.kwargs["status"] == "build_failed"
+    if failure != "stale":
+        stats = db.get_asset_card_summary("asset-1")["stats"]
+        assert stats["complete"] is False and stats["warnings"]
+
+
+def test_failed_refresh_preserves_previous_card(remote):
+    db.upsert_asset_card({"asset_id": "asset-1", "table_rows": [{"path": "old", "value": "keep"}]})
+    before = db.get_asset_card("asset-1")
+    remote.get_asset_tree_collection.side_effect = MpVmApiError("timeout")
+    process()
+    remote.remove_assets.assert_not_called()
+    assert db.get_asset_card("asset-1") == before
+
+
+def test_current_job_can_save_to_rebound_card_and_remove_only_remote_id(remote):
+    db.upsert_asset_card({"asset_id": "old-local", "root": {"data": {"fqdn": "host.invalid"}}})
+    remote.get_asset_tree_root.return_value["data"]["fqdn"] = "host.invalid"
+    process()
+    remote.remove_assets.assert_called_once_with("test", ["asset-1"])
+    assert not db.asset_card_exists("asset-1")
+    assert db.get_asset_card_summary("old-local")["stats"]["remote_asset_id"] == "asset-1"
+
+
+def test_no_removal_when_storage_fails_after_collection(remote, monkeypatch):
+    monkeypatch.setattr(db, "upsert_asset_card", Mock(side_effect=RuntimeError("write failed")))
+    process()
+    remote.remove_assets.assert_not_called()
+    assert db.update_scan_postprocess_item.call_args.kwargs["status"] == "build_failed"
+
+
+def test_no_total_uses_actual_offset_and_terminal_empty_page(remote):
+    remote.get_asset_tree_collection.side_effect = [{"items": [1, 2]}, {"items": [3]}, {"items": []}]
+    process()
+    assert [call.kwargs["offset"] for call in remote.get_asset_tree_collection.call_args_list] == [0, 2, 3]
+    remote.remove_assets.assert_called_once()
+
+
+@pytest.mark.parametrize("total", [5000, 10000])
+def test_exact_page_boundary_preserves_all_items(remote, total):
+    remote.auth = SimpleNamespace(api_url="https://fixture.invalid")
+    remote.get_asset_tree_collection.side_effect = lambda *args, limit, offset, **kwargs: {
+        "items": list(range(offset, offset + limit)), "count": total,
+    }
+    card = main.build_asset_card(
+        client=remote, token="test", asset_id="asset-1", timeline_timestamp=1,
+        limit_per_collection=5000, max_items_per_collection=5000, max_depth=64,
+    )
+    assert card["stats"]["complete"] is True
+    collection = card["collections"][0]
+    assert [item["value"] for item in collection["items"]] == list(range(total))
+    assert remote.get_asset_tree_collection.call_count == total // 5000
+
+
+def test_docker_missing_last_page_blocks_removal(remote, monkeypatch):
+    monkeypatch.setattr(asset_card_builder, "build_docker_vulnerability_source", build_docker_vulnerability_source)
+    monkeypatch.setattr("app.mpvm.docker_vulnerabilities.render_docker_vulnerability_pdql", lambda *_: "fixture")
+    remote.create_pdql_token.return_value = "pdql"
+    remote.fetch_asset_grid_data.return_value = {"records": []}
+    remote.fetch_asset_grid_group_data.side_effect = [
+        {"records": [{"name": "first"}], "totalCount": 2},
+        {"records": [], "totalCount": 2},
+    ]
+    process()
+    assert remote.fetch_asset_grid_group_data.call_count == 2
+    remote.remove_assets.assert_not_called()
+    assert db.get_asset_card_summary("asset-1")["stats"]["complete"] is False
+
+
+@pytest.mark.parametrize("scenario", ["complete", "missing", "legacy", "warning", "new_failure"])
+def test_export_cannot_bypass_card_check(remote, scenario):
+    process()
+    remote.remove_assets.assert_called_once()
+    remote.reset_mock()
+    ids = ["asset-1"]
+    if scenario == "new_failure":
+        remote.get_asset_tree_collection.side_effect = MpVmApiError("timeout")
+        process()
+    elif scenario != "complete":
+        ids.append("asset-2")
+        if scenario != "missing":
+            stats = {} if scenario == "legacy" else {
+                "remote_asset_id": "asset-2", "complete": True, "warnings": ["incomplete"],
+            }
+            db.upsert_asset_card({"asset_id": "asset-2", "stats": stats})
+    result = scanner_task_launch.remove_assets_after_export(
+        client=remote, token="test", csv_text="", import_run_id=None,
+        utc_offset=None, group_ids=[], include_nested_groups=False, asset_ids=ids,
+        timeout_minutes=1, poll_seconds=1,
+    )
+    if scenario == "complete":
+        remote.remove_assets.assert_called_once_with("test", ids)
+        assert result["status"] == "completed"
+    else:
+        remote.remove_assets.assert_not_called()
+        assert result["status"] == "skipped"
+        with db.connect() as conn:
+            assert conn.execute("SELECT status FROM asset_removal_operations").fetchone()["status"] == "skipped"
+
+
+def test_vulnerability_pages_are_not_limited_to_5000(remote):
+    remote.get_asset_vulnerabilities_header.return_value = {"osSoftVulnerabilitiesCount": 5001}
+    remote.get_asset_vulnerability_groups.side_effect = lambda _, kind, __: (
+        {"items": [{"id": "group", "vulnerabilitiesCount": 5001}], "vulnerabilitiesCount": 5001}
+        if kind == "HostOSVulnerabilities" else {"items": []}
+    )
+    remote.get_asset_vulnerability_collection.side_effect = lambda *args, limit, offset: [
+        {"id": str(i), "name": f"test-{i}"} for i in range(offset, min(offset + limit, offset + 800, 5001))
+    ]
+    process()
+    remote.remove_assets.assert_called_once()
+    assert [call.kwargs["offset"] for call in remote.get_asset_vulnerability_collection.call_args_list] == [
+        0, 800, 1600, 2400, 3200, 4000, 4800,
+    ]
+    with db.connect() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM asset_card_vulnerabilities").fetchone()["n"] == 5001

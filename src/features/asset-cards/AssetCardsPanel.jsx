@@ -1063,6 +1063,7 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
                 <Field label="Максимум элементов коллекции">
                   <input
                     value={form.max_items_per_collection}
+                    aria-describedby="asset-card-limit-help"
                     onChange={(event) =>
                       update("max_items_per_collection", event.target.value)
                     }
@@ -1088,6 +1089,11 @@ export function AssetCardsPanel({ defaults, busy, runBusy, showAlert, currentUse
                   onChange={(value) => update("save_to_db", value)}
                 />
               </div>
+              <small id="asset-card-limit-help">
+                При значении 5000 загружаются все страницы коллекции. Другие
+                значения ограничивают общее число элементов. Неполная карточка
+                не заменяет сохранённую и не разрешает удаление из MP VM.
+              </small>
             </Disclosure>
           </div>
 

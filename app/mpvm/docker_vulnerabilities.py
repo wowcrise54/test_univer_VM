@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from ..mpvm_client import MpVmClient
+from .collection_pages import CollectionPages
 from .common import as_dict, clean_text, first_present, number_or_none
 from .scan_results import extract_asset_grid_records, extract_asset_grid_total
 
@@ -398,9 +399,20 @@ def _extract_docker_fallback(sources: list[dict[str, Any]]) -> list[dict[str, An
     return findings
 
 
+def _docker_grid_page(response: Any) -> list[dict[str, Any]]:
+    data = response
+    while isinstance(data, dict):
+        if any(isinstance(data.get(key), list) for key in ("records", "items", "rows", "values")):
+            return extract_asset_grid_records(data)
+        data = data.get("data")
+    if isinstance(data, list):
+        return extract_asset_grid_records(data)
+    raise ValueError("Invalid Docker grid response")
+
+
 def build_docker_vulnerability_source(
     *, token: str, asset_id: str, asset_type: str | None, pdql_template: str,
-    max_items: int, sources: list[dict[str, Any]],
+    max_items: int | None, sources: list[dict[str, Any]],
     remote_call: Callable[[Callable[[MpVmClient], Any], str], Any],
 ) -> tuple[dict[str, Any], str | None]:
     fallback = _extract_docker_fallback(sources)
@@ -427,11 +439,11 @@ def build_docker_vulnerability_source(
             ),
             "docker_pdql_groups",
         )
-        group_headers = extract_asset_grid_records(header_response)
-        offset = 0
-        reported_total: int | None = None
-        while offset < max_items:
-            page_limit = min(1001, max_items - offset)
+        group_headers = _docker_grid_page(header_response)
+        page = CollectionPages(1001, max_items)
+        while not page.done and not page.error:
+            offset = page.offset
+            page_limit = min(1001, max_items - offset) if max_items is not None else page.limit
             def fetch_group_page(remote: Any, offset: int = offset, page_limit: int = page_limit) -> Any:
                 return remote.fetch_asset_grid_group_data(
                     token,
@@ -441,30 +453,20 @@ def build_docker_vulnerability_source(
                 )
 
             response = remote_call(fetch_group_page, "docker_pdql_group_page")
-            rows = extract_asset_grid_records(response)
+            rows = _docker_grid_page(response)
+            if not page.accept(rows, extract_asset_grid_total(response)):
+                break
             for row in rows:
                 finding = normalize_docker_vulnerability_record(row, fallback_asset_id=asset_id)
                 raw_vulnerability = _docker_record_raw_value(row, "Q.Vulner")
                 if raw_vulnerability or finding.get("vulnerability_id") or finding.get("cve_name"):
                     primary.append(finding)
-            page_total = extract_asset_grid_total(response)
-            if page_total is not None:
-                reported_total = page_total
-            if not rows:
-                primary_truncated = reported_total is not None and offset < reported_total
+            if max_items is not None and page.total is None and len(rows) < page_limit:
                 break
-            offset += len(rows)
-            if reported_total is not None:
-                if offset >= reported_total:
-                    break
-                if offset >= max_items:
-                    primary_truncated = reported_total > max_items
-                    break
-                continue
-            if len(rows) < page_limit:
-                break
-            if offset >= max_items:
-                primary_truncated = True
+        primary_truncated = bool(page.error)
+        # A bounded readiness probe deliberately requests only one row.
+        if page.error and page.offset != max_items:
+            warning = f"Docker container PDQL: {page.error}"
     except Exception as exc:
         primary_truncated = bool(primary)
         warning = f"Docker container PDQL is unavailable: {exc}"

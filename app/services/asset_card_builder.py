@@ -31,6 +31,7 @@ from ..mpvm.asset_metadata import (
     should_fetch_collection,
     vulnerability_collection_id,
 )
+from ..mpvm.collection_pages import CollectionPages
 from ..mpvm.common import (
     as_dict,
     clean_text,
@@ -283,6 +284,32 @@ class AssetCardRequestExecutor:
             client.session.close()
 
 
+def collection_total(response: Any) -> int | None:
+    if not isinstance(response, dict):
+        return None
+    # Some endpoints return both the current page count and an overall total.
+    for key in ("totalCount", "totalItems", "total", "count"):
+        if response.get(key) is not None:
+            return extract_collection_count({key: response[key]})
+    return None
+
+
+def valid_collection_response(response: Any) -> bool:
+    if isinstance(response, list):
+        return True
+    if not isinstance(response, dict):
+        return False
+    if any(response.get(key) is not None for key in ("count", "total", "totalCount", "totalItems")):
+        if collection_total(response) is None:
+            return False
+    return any(isinstance(response.get(key), list) for key in ("items", "data"))
+
+
+def collection_maximum(value: int) -> int | None:
+    # Existing clients and queued jobs send 5000 even for a default full build.
+    return None if value == 5000 else value
+
+
 def build_asset_card(
     *,
     client: MpVmClient | None,
@@ -327,6 +354,7 @@ def build_asset_card(
         stage_callback("root")
     root = remote_call(lambda remote: remote.get_asset_tree_root(token, timeline_token), label="tree_root")
     root_asset_id = str(first_present(root.get("objectId"), asset_id))
+    maximum = collection_maximum(max_items_per_collection)
     windows_asset = is_windows_asset_card_root(root)
 
     metadata_cache: dict[str, dict[str, Any]] = {}
@@ -422,8 +450,8 @@ def build_asset_card(
             metadata = value if isinstance(value, dict) else {}
             if windows_asset:
                 metadata = filter_windows_asset_metadata(metadata)
-            if error is not None:
-                warn(f"metadata {asset_type}: {error}")
+            if error is not None or not isinstance(value, dict) or not value:
+                warn(f"metadata {asset_type}: {error or 'invalid response'}")
             else:
                 stats["metadata_requests"] += 1
             metadata_cache[asset_type] = metadata
@@ -441,6 +469,8 @@ def build_asset_card(
             with ASSET_METADATA_CACHE_LOCK:
                 cached = ASSET_METADATA_CACHE.get(cache_key)
             metadata_cache[asset_type] = cached[1] if cached else {}
+            if not cached:
+                warn(f"metadata {asset_type}: unavailable after concurrent load")
 
     def add_table_row(
         *,
@@ -618,115 +648,52 @@ def build_asset_card(
             if isinstance(value, dict):
                 node_cache[key] = value
                 stats["node_requests"] += 1
+                if value.get("objectId") != spec["id"] or not isinstance(value.get("data"), dict):
+                    warn(f"node {spec['path']}: incomplete or mismatched response")
+            else:
+                warn(f"node {spec['path']}: invalid response")
 
     def fetch_collection_specs(specs: list[dict[str, Any]]) -> None:
-        if not specs:
-            return
-        page_size = max(1, min(limit_per_collection, max_items_per_collection))
-        first_operations = [
-            (
-                "tree_collection",
-                lambda remote, spec=spec: remote.get_asset_tree_collection(
-                    token,
-                    spec["parent_type"],
-                    spec["object_id"],
-                    spec["name"],
-                    timeline_token,
-                    full=True,
-                    limit=page_size,
-                    offset=0,
-                ),
-            )
-            for spec in specs
-        ]
-        for spec, (response, error) in zip(specs, run_operations(first_operations), strict=False):
-            spec["pages"] = {}
-            spec["reported_count"] = None
-            spec["next_offset"] = 0
-            spec["done"] = True
-            if error is not None:
-                warn(
-                    f"collection {spec['path']} ({spec['parent_type']}/{spec['object_id']}/{spec['name']}): {error}"
-                )
-                continue
-            stats["collection_requests"] += 1
-            batch = extract_collection_items(response)
-            spec["pages"][0] = batch
-            spec["reported_count"] = extract_collection_count(response)
-            spec["next_offset"] = len(batch)
-            spec["done"] = not batch or len(batch) < page_size
+        pending = []
+        for spec in specs:
+            spec["items"] = []
+            pending.append((spec, CollectionPages(limit_per_collection, maximum)))
 
-        while True:
-            page_specs: list[tuple[dict[str, Any], int, int]] = []
-            for spec in specs:
-                if spec.get("done"):
-                    continue
-                offset = int(spec["next_offset"])
-                reported_count = spec.get("reported_count")
-                target = min(max_items_per_collection, reported_count) if reported_count is not None else max_items_per_collection
-                if offset >= target:
-                    spec["done"] = True
-                    continue
-                if reported_count is not None:
-                    while offset < target:
-                        current_limit = min(limit_per_collection, target - offset)
-                        page_specs.append((spec, offset, current_limit))
-                        offset += current_limit
-                    spec["done"] = True
-                else:
-                    current_limit = min(limit_per_collection, target - offset)
-                    page_specs.append((spec, offset, current_limit))
-            if not page_specs:
-                break
+        # One outstanding page per collection. Independent collections still
+        # share the bounded executor, without guessing offsets of later pages.
+        while pending:
             operations = [
                 (
                     "tree_collection",
-                    lambda remote, spec=spec, offset=offset, current_limit=current_limit:
-                        remote.get_asset_tree_collection(
-                            token,
-                            spec["parent_type"],
-                            spec["object_id"],
-                            spec["name"],
-                            timeline_token,
-                            full=True,
-                            limit=current_limit,
-                            offset=offset,
-                        ),
+                    lambda remote, spec=spec, page=page: remote.get_asset_tree_collection(
+                        token, spec["parent_type"], spec["object_id"], spec["name"],
+                        timeline_token, full=True, limit=page.limit, offset=page.offset,
+                    ),
                 )
-                for spec, offset, current_limit in page_specs
+                for spec, page in pending
             ]
-            for (spec, offset, current_limit), (response, error) in zip(page_specs, run_operations(operations), strict=False):
+            current, pending = pending, []
+            for (spec, page), (response, error) in zip(current, run_operations(operations), strict=True):
                 if error is not None:
-                    warn(f"collection {spec['path']} offset {offset}: {error}")
-                    spec["done"] = True
+                    page.error = str(error) or type(error).__name__
+                elif not valid_collection_response(response):
+                    page.error = "invalid collection response"
+                else:
+                    stats["collection_requests"] += 1
+                    batch = extract_collection_items(response)
+                    if page.accept(batch, collection_total(response)):
+                        spec["items"].extend(batch)
+                    if page.done and isinstance(response, dict) and (response.get("hasMore") or response.get("truncated")):
+                        page.error = "server reports incomplete collection"
+                    if page.done and not page.offset and spec.get("has_items"):
+                        page.error = "empty collection marked as nonempty"
+                if page.error:
+                    warn(f"collection {spec['path']} offset {page.offset}: {page.error}")
+                elif not page.done:
+                    pending.append((spec, page))
                     continue
-                stats["collection_requests"] += 1
-                batch = extract_collection_items(response)
-                spec["pages"][offset] = batch
-                count = extract_collection_count(response)
-                if count is not None:
-                    spec["reported_count"] = count
-                spec["next_offset"] = offset + len(batch)
-                if not batch or len(batch) < current_limit:
-                    spec["done"] = True
-
-        for spec in specs:
-            spec["items"] = [
-                item
-                for offset in sorted(spec.get("pages", {}))
-                for item in spec["pages"][offset]
-            ][:max_items_per_collection]
-            reported_count = spec.get("reported_count")
-            spec["truncated"] = (
-                len(spec["items"]) < reported_count
-                if reported_count is not None
-                else len(spec["items"]) >= max_items_per_collection
-            )
-            if spec["truncated"]:
-                warn(
-                    f"collection {spec['path']}: fetched {len(spec['items'])} item(s), "
-                    f"reported count {reported_count or 'unknown'}"
-                )
+                spec["reported_count"] = page.total
+                spec["truncated"] = bool(page.error)
 
     def traverse_tree() -> None:
         pending_nodes: list[dict[str, Any]] = [
@@ -801,6 +768,7 @@ def build_asset_card(
                                     "parent_type": node_type,
                                     "object_id": object_id or root_asset_id,
                                     "name": metadata_collection_name(prop, name),
+                                    "has_items": isinstance(value, dict) and value.get("hasItems") is True,
                                     "prop": prop,
                                     "path": current_path,
                                     "depth": depth + 1,
@@ -1001,7 +969,13 @@ def build_asset_card(
     stats["stage_duration_ms"] = dict(sorted(phase_duration_ms.items()))
     if request_executor:
         stats.update(request_executor.telemetry())
+    if root_asset_id != asset_id or not root.get("objectId") or not root.get("type") or not isinstance(root.get("data"), dict):
+        warn("Missing or mismatched asset root")
+    if (stats.get("http") or {}).get("errors"):
+        warn("HTTP errors occurred during asset collection")
     stats["warnings"].sort()
+    stats["complete"] = not stats["warnings"]
+    stats["remote_asset_id"] = asset_id
     if stage_callback:
         stage_callback("assembling")
 
@@ -1065,7 +1039,7 @@ def build_asset_vulnerability_snapshot(
         ("software", "HostSoftVulnerabilities", "Уязвимости программного обеспечения"),
     )
     page_size = max(1, min(limit_per_collection, 1000))
-    max_items = max(1, max_items_per_collection)
+    max_items = collection_maximum(max_items_per_collection)
 
     initial_operations: list[Callable[..., Any]] = [
         lambda remote: remote.get_asset_vulnerabilities_header(token, timeline_token),
@@ -1095,9 +1069,11 @@ def build_asset_vulnerability_snapshot(
     header, header_error = initial_results[0]
     if header_error is not None:
         warn(f"vulnerabilities header: {header_error}")
-    elif isinstance(header, dict):
+    elif isinstance(header, dict) and header:
         stats["vulnerability_header_requests"] += 1
         snapshot["header"] = normalize_asset_vulnerabilities_header(header)
+    else:
+        warn("vulnerabilities header: invalid response")
 
     group_loads: list[dict[str, Any]] = []
     for source_index, (source, collection_type, title) in enumerate(widget_sources):
@@ -1115,15 +1091,19 @@ def build_asset_vulnerability_snapshot(
         if response_error is not None:
             warn(f"{collection_type}: {response_error}")
             continue
-        if not isinstance(response, dict):
+        if not isinstance(response, dict) or not valid_collection_response(response):
             warn(f"{collection_type}: unexpected group response")
             continue
         stats["vulnerability_group_requests"] += 1
         source_doc["level"] = response.get("level")
         source_doc["vulnerabilities_count"] = number_or_zero(response.get("vulnerabilitiesCount"))
         source_doc["cvss_score"] = number_or_none(response.get("cvssScore"))
-        for group_index, item in enumerate(extract_collection_items(response)):
+        groups = extract_collection_items(response)
+        if response.get("truncated") or response.get("hasMore") or (collection_total(response) or 0) > len(groups):
+            warn(f"{collection_type}: incomplete group list")
+        for group_index, item in enumerate(groups):
             if not isinstance(item, dict):
+                warn(f"{collection_type}: invalid group {group_index}")
                 continue
             collection_id = vulnerability_collection_id(item)
             group: dict[str, Any] = {
@@ -1146,13 +1126,14 @@ def build_asset_vulnerability_snapshot(
 
     def load_group(remote: MpVmClient, spec: dict[str, Any]) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
-        offset = 0
+        page = CollectionPages(page_size, max_items, spec["group"]["vulnerabilities_count"] or None)
         request_count = 0
         error: Exception | None = None
-        while len(items) < max_items:
+        while not page.done and not page.error:
             if request_executor and request_executor.cancel_event.is_set():
                 raise AssetCardBuildCancelled("Asset card build was cancelled.")
-            current_limit = min(page_size, max_items - len(items))
+            current_limit = page.limit
+            offset = page.offset
             if request_executor:
                 request_executor.record_request_started()
             page_started = time.perf_counter()
@@ -1172,6 +1153,8 @@ def build_asset_vulnerability_snapshot(
             finally:
                 if request_executor:
                     request_executor.record_request_completed()
+            if not page.accept(batch):
+                break
             items.extend(normalize_asset_vulnerability_item(entry) for entry in batch)
             log_event(
                 "asset-card-build",
@@ -1184,10 +1167,7 @@ def build_asset_vulnerability_snapshot(
                 item_count=len(batch),
                 duration_ms=round((time.perf_counter() - page_started) * 1000, 2),
             )
-            if not batch or len(batch) < current_limit:
-                break
-            offset += len(batch)
-        return {"items": items, "request_count": request_count, "error": error}
+        return {"items": items, "request_count": request_count, "error": error or page.error}
 
     group_operations = [
         (lambda remote, spec=spec: load_group(remote, spec))
@@ -1210,19 +1190,22 @@ def build_asset_vulnerability_snapshot(
     for spec, (result, operation_error) in zip(group_loads, group_results, strict=False):
         group = spec["group"]
         if operation_error is not None:
+            group["truncated"] = True
+            snapshot["stats"]["truncated_groups"] += 1
             warn(f"{spec['collection_type']} collection {spec['collection_id']}: {operation_error}")
             continue
         if not isinstance(result, dict):
+            group["truncated"] = True
+            snapshot["stats"]["truncated_groups"] += 1
+            warn(f"{spec['collection_type']}: missing collection response")
             continue
         group["items"] = result.get("items") or []
         stats["vulnerability_collection_requests"] += int(result.get("request_count") or 0)
         if result.get("error") is not None:
             warn(f"{spec['collection_type']} collection {spec['collection_id']}: {result['error']}")
         reported_count = group["vulnerabilities_count"]
-        group["truncated"] = (
-            len(group["items"]) < reported_count
-            if reported_count
-            else len(group["items"]) >= max_items
+        group["truncated"] = result.get("error") is not None or bool(
+            reported_count and len(group["items"]) != reported_count
         )
         if group["truncated"]:
             snapshot["stats"]["truncated_groups"] += 1
@@ -1230,6 +1213,15 @@ def build_asset_vulnerability_snapshot(
                 f"{spec['collection_type']} collection {spec['collection_id']}: loaded {len(group['items'])} of "
                 f"{reported_count or 'unknown'} vulnerability item(s)"
             )
+
+    for source_doc in snapshot["sources"]:
+        expected = source_doc["vulnerabilities_count"]
+        loaded = sum(len(group["items"]) for group in source_doc["groups"])
+        if expected and loaded < expected:
+            warn(f"{source_doc['collection_type']}: loaded {loaded} of {expected} findings")
+    expected_total = snapshot["header"].get("os_soft_vulnerabilities_count") or 0
+    if expected_total > sum(len(spec["group"]["items"]) for spec in group_loads):
+        warn("Fewer findings than reported by the OS/software vulnerability header")
 
     def docker_remote_call(operation: Callable[..., Any], label: str) -> Any:
         if request_executor:
@@ -1251,6 +1243,8 @@ def build_asset_vulnerability_snapshot(
     snapshot["header"]["docker_vulnerabilities_count"] = docker_source["vulnerabilities_count"]
     if docker_warning:
         warn(docker_warning)
+    elif any(group.get("truncated") for group in docker_source["groups"]):
+        warn("Docker container vulnerability collection is truncated")
 
     snapshot["stats"]["groups"] = sum(len(source["groups"]) for source in snapshot["sources"])
     snapshot["stats"]["findings"] = sum(
