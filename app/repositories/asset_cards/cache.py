@@ -34,6 +34,8 @@ def _merge_structure(
     cur.execute(f"CREATE TEMP TABLE IF NOT EXISTS {stage} ON COMMIT DELETE ROWS AS SELECT * FROM {table} WITH NO DATA")
     cur.execute(f"TRUNCATE pg_temp.{stage}")
     copy_rows(cur, f"pg_temp.{stage}", columns, rows)
+    # Autovacuum cannot analyze temp tables. Their size varies between cards.
+    cur.execute(f"ANALYZE pg_temp.{stage}")
     names = ", ".join(columns)
     values = [c for c in columns if c not in ("asset_id", key, "updated_at")]
     updates = ", ".join(f"{c} = i.{c}" for c in values)
@@ -41,10 +43,12 @@ def _merge_structure(
     new = ", ".join(f"i.{c}" for c in values)
     # Only row_order lacks a database uniqueness constraint. Retain one old
     # row per position even when hydrating a legacy cache with duplicates.
+    # Restrict every target scan to this asset. Joining only by id can make
+    # PostgreSQL scan the entire archive for the UPDATE.
     cur.execute(f"""
         WITH previous AS MATERIALIZED (
             SELECT {key}, min(id) AS id FROM {table} WHERE asset_id = %s GROUP BY {key}
-        ), incoming AS MATERIALIZED (
+        ), incoming AS NOT MATERIALIZED (
             SELECT p.id, {", ".join(f"s.{c}" for c in columns)}
             FROM pg_temp.{stage} s LEFT JOIN previous p USING ({key})
         ), removed AS (
@@ -52,10 +56,10 @@ def _merge_structure(
             AND NOT EXISTS (SELECT FROM incoming i WHERE i.id = t.id)
         ), changed AS (
             UPDATE {table} t SET {updates}, updated_at = i.updated_at
-            FROM incoming i WHERE t.id = i.id AND ({old}) IS DISTINCT FROM ({new})
+            FROM incoming i WHERE t.asset_id = %s AND t.id = i.id AND ({old}) IS DISTINCT FROM ({new})
         )
         INSERT INTO {table} ({names}) SELECT {names} FROM incoming WHERE id IS NULL
-    """, (asset_id, asset_id))
+    """, (asset_id, asset_id, asset_id))
 
 
 def replace_asset_card_cache(
