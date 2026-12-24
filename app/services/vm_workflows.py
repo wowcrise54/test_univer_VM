@@ -67,7 +67,7 @@ class VmWorkflowService:
         self.operation_provider = operation_provider
 
     def overview(self) -> dict[str, Any]:
-        result = self._overview_snapshots.get("overview", self.repository.overview)
+        result = self._overview_snapshots.get(self.repository.snapshot_revision(), self.repository.overview)
         result["system"] = self.status_provider() if self.status_provider else {"state": "unknown"}
         result["coverage"] = self.coverage.summary() if self.coverage else {}
         result["risk"] = self.risk.summary() if self.risk else {}

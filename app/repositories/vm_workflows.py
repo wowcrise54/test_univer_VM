@@ -11,6 +11,7 @@ import psycopg.errors
 from ..mpvm_identity import binding
 from ..mpvm_identity import current as current_principal
 from ..persistence import connection
+from .summary_revisions import revision
 
 ACTIVE = {"queued", "running", "cancelling"}
 TERMINAL = {"completed", "completed_with_errors", "failed", "cancelled"}
@@ -260,6 +261,9 @@ class VmWorkflowRepository:
                    AND rc.verification_workflow_id=%s""",
                 (failed_assets, failed_assets, campaign_id, workflow_id),
             )
+
+    def snapshot_revision(self) -> int:
+        return revision("workflow")
 
     def overview(self) -> dict[str, Any]:
         columns = "case_id,asset_id,title,cve,severity,status,due_at,verification_status"

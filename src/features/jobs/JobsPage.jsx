@@ -5,6 +5,7 @@ import {
   operationKindLabel,
   operationStatusLabel,
 } from "../../shared/labels.js";
+import { RemovalChecks } from "./RemovalChecks.jsx";
 import "./jobs.css";
 
 const states = {
@@ -198,6 +199,9 @@ export function JobsPage({ currentUser }) {
                 <span>Ожидают отправки · {data.outbox.pending}</span>
                 <span>Старейшее событие · {data.outbox.oldest_seconds} с</span>
                 <span>Сверить удаления · {data.outbox.manual_reviews}</span>
+                <span>
+                  Просроченные сканирования · {data.outbox.expired_scans ?? 0}
+                </span>
               </>
             )}
             <span>Обновление каждые 10 с</span>
@@ -218,6 +222,9 @@ export function JobsPage({ currentUser }) {
               <a href={"/" + source}>Открыть раздел «{sources[source]}»</a>
             )}
           </div>
+          {local && currentUser?.permissions?.includes("assets.read") && (
+            <RemovalChecks rows={data.removals} />
+          )}
           <div className="jobs-bar" role="group" aria-label="Состояние задания">
             {Object.entries(
               local

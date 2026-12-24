@@ -8,6 +8,7 @@ import pytest
 import requests
 
 from app import mpvm_client as module
+from app.mpvm import asset_removal_api, client_base, inventory_api, scanner_api
 from app.mpvm_client import AuthConfig, MpVmApiError, MpVmClient
 
 
@@ -21,7 +22,7 @@ def response(payload=None, *, status=200, raw=None):
 @pytest.fixture
 def client(monkeypatch):
     session = MagicMock(spec=requests.Session)
-    monkeypatch.setattr(module, "build_session", lambda **kwargs: session)
+    monkeypatch.setattr(client_base, "build_session", lambda **kwargs: session)
     instance = MpVmClient(
         AuthConfig(
             api_url="https://vm.example/",
@@ -41,7 +42,9 @@ def virtual_clock(monkeypatch):
     def sleep(seconds):
         ticks["now"] += seconds
 
-    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: ticks["now"], sleep=sleep))
+    clock = SimpleNamespace(monotonic=lambda: ticks["now"], sleep=sleep)
+    for resource in (inventory_api, scanner_api, asset_removal_api):
+        monkeypatch.setattr(resource, "time", clock)
     return sleep
 
 
@@ -714,7 +717,7 @@ def test_credentials_in_the_api_url_are_rejected_and_compact_details_redact_secr
         module.build_default_token_url("https://user:password@vm.example")
     detail = module.compact_json_summary({"access_token": "never-display-this", "long": "x" * 1500})
     assert "never-display-this" not in detail and len(detail) <= 1000
-    monkeypatch.setattr(module, "redact", lambda data: object())
+    monkeypatch.setattr(client_base, "redact", lambda data: object())
     assert module.compact_json_summary({}) == "unserializable response"
     assert module.format_limited_list(["a", "b"], limit=1) == "a, ... (+1 more)"
 

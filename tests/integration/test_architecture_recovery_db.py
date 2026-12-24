@@ -4,6 +4,7 @@ import pytest
 
 from app.persistence.connection import connect
 from app.repositories import execution, jobs
+from app.repositories.asset_cards import cards
 from app.repositories.external_operations import ReviewRequired
 from app.repositories.passports import catalog
 from app.repositories.scan_tasks import postprocess
@@ -59,11 +60,20 @@ def test_second_owner_cannot_recover_active_work(test_db):
 def test_stale_scan_cannot_finish_or_remove(test_db):
     postprocess.create_scan_postprocess_run("run", mp_task_id="task", started_from="test", options={})
     assert postprocess.claim_scan_postprocess_run("run", "first")
+    assert not postprocess.renew_scan("run", "first")
     postprocess.release_scan_postprocess_leases()
+    assert postprocess.claim_scan_postprocess_run("run", "second") is None
+    with connect() as conn:
+        conn.execute("UPDATE scan_postprocess_runs SET lease_until=now() WHERE run_id='run'")
+    with pytest.raises(postprocess.OwnershipLost):
+        postprocess.renew_scan("run", "first")
     assert postprocess.claim_scan_postprocess_run("run", "second")
     handle = postprocess.owner.set(("run", "first"))
     client = Mock()
     try:
+        with pytest.raises(postprocess.OwnershipLost):
+            cards.upsert_asset_card({"asset_id": "obsolete"})
+        assert not cards.asset_card_exists("obsolete")
         with pytest.raises(RuntimeError, match="ownership lost"):
             postprocess.finish_scan_postprocess_run("run", status="completed", stage="completed")
         with pytest.raises(RuntimeError, match="ownership lost"):

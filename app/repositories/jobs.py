@@ -69,7 +69,10 @@ def dashboard(state: str | None, before: int | None) -> Row:
     with connect() as conn:
         lag = conn.execute("""
             SELECT count(*) AS pending, coalesce(extract(epoch FROM now()-min(created_at)),0)::bigint AS oldest_seconds,
-                (SELECT count(*) FROM external_operations WHERE state='unknown') AS manual_reviews
+                (SELECT count(*) FROM external_operations WHERE state='unknown'
+                    OR (state='submitted' AND (checks>=24 OR endpoint IS NULL))) AS manual_reviews,
+                (SELECT count(*) FROM scan_postprocess_runs WHERE worker_id IS NOT NULL
+                    AND lease_until<=now()) AS expired_scans
             FROM runtime_outbox WHERE dispatched_at IS NULL
         """).fetchone()
         counts = conn.execute("SELECT state,count(*) AS total FROM runtime_jobs GROUP BY state").fetchall()

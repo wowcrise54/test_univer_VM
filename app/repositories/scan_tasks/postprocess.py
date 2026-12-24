@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from typing import Any
 
+from ...job_settings import TIMING
 from ...mpvm_identity import binding
 from ...persistence import codecs, connection
 from ...persistence.codecs import json_loads, text_parameter
@@ -16,14 +17,19 @@ from ..operations import register_operation
 owner: ContextVar[tuple[str, str] | None] = ContextVar("scan_owner", default=None)
 
 
-def assert_owner(conn: Any, run_id: str | None = None) -> None:
+class OwnershipLost(RuntimeError):
+    pass
+
+
+def assert_owner(conn: Any, run_id: str | None = None, *, removing: bool = False) -> None:
     claim = owner.get()
     if claim is not None and (run_id is None or claim[0] == run_id):
         if not conn.execute(
-            "SELECT 1 FROM scan_postprocess_runs WHERE run_id=%s AND worker_id=%s FOR UPDATE",
-            claim,
+            """SELECT 1 FROM scan_postprocess_runs WHERE run_id=%s AND worker_id=%s
+               AND lease_until>clock_timestamp() AND (NOT %s OR NOT cancel_requested) FOR UPDATE""",
+            (*claim, removing),
         ).fetchone():
-            raise RuntimeError("Scan ownership lost")
+            raise OwnershipLost("Scan ownership lost")
 
 
 SCAN_POSTPROCESS_ACTIVE_STATUSES = {"monitoring", "resolving", "processing", "waiting", "cancelling"}
@@ -121,7 +127,7 @@ def list_resumable_scan_postprocess_runs() -> list[dict[str, Any]]:
             """
             SELECT * FROM scan_postprocess_runs
             WHERE status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
-              AND worker_id IS NULL
+              AND (worker_id IS NULL OR lease_until <= clock_timestamp())
               AND execution_identity=%s
             ORDER BY created_at
             """, (binding(),)
@@ -135,16 +141,39 @@ def claim_scan_postprocess_run(run_id: str, worker_id: str) -> dict[str, Any] | 
         row = conn.execute(
             """
             UPDATE scan_postprocess_runs
-            SET worker_id = %s, started_at = COALESCE(started_at, %s), updated_at = %s
+            SET worker_id = %s, started_at = COALESCE(started_at, %s), updated_at = %s,
+                lease_until=clock_timestamp()+%s*interval '1 second',
+                heartbeat_at=clock_timestamp(), attempt=attempt+1
             WHERE run_id = %s
               AND execution_identity=%s
-              AND worker_id IS NULL
+              AND (worker_id IS NULL OR lease_until <= clock_timestamp())
               AND status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
             RETURNING *
             """,
-            (worker_id, current, current, run_id, binding()),
+            (worker_id, current, current, TIMING.lease, run_id, binding()),
         ).fetchone()
     return decode_scan_postprocess_run(dict(row)) if row else None
+
+
+def renew_scan(run_id: str, worker_id: str) -> bool:
+    with connection.connect() as conn:
+        row = conn.execute("""
+            UPDATE scan_postprocess_runs SET heartbeat_at=clock_timestamp(),
+                lease_until=clock_timestamp()+%s*interval '1 second'
+            WHERE run_id=%s AND worker_id=%s AND lease_until>clock_timestamp()
+            RETURNING cancel_requested
+        """, (TIMING.lease, run_id, worker_id)).fetchone()
+        if not row:
+            raise OwnershipLost("Scan ownership lost")
+        return bool(row["cancel_requested"])
+
+
+def checkpoint(run_id: str, worker_id: str) -> None:
+    with connection.connect() as conn:
+        conn.execute("""
+            UPDATE scan_postprocess_runs SET worker_id=NULL, lease_until=NULL, updated_at=%s
+            WHERE run_id=%s AND worker_id=%s AND lease_until>clock_timestamp()
+        """, (codecs.now_utc(), run_id, worker_id))
 
 
 def release_scan_postprocess_leases(executor: Any = None) -> None:
@@ -159,9 +188,9 @@ def release_scan_postprocess_leases(executor: Any = None) -> None:
         recovered = conn.execute(
             """
             UPDATE scan_postprocess_runs
-            SET worker_id = NULL, updated_at = %s
+            SET worker_id = NULL, lease_until=NULL, updated_at = %s
             WHERE status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
-              AND worker_id IS NOT NULL
+              AND worker_id IS NOT NULL AND (lease_until IS NULL OR lease_until<=clock_timestamp())
             RETURNING run_id
             """,
             (current,),
@@ -191,7 +220,6 @@ def update_scan_postprocess_run(run_id: str, **values: Any) -> dict[str, Any] | 
         "failed_count",
         "message",
         "error",
-        "worker_id",
     }
     updates = [(key, value) for key, value in values.items() if key in allowed]
     if not updates:
@@ -224,7 +252,7 @@ def finish_scan_postprocess_run(
             """
             UPDATE scan_postprocess_runs
             SET status = %s, stage = %s, message = %s, error = %s,
-                worker_id = NULL, finished_at = %s, updated_at = %s
+                worker_id = NULL, lease_until=NULL, finished_at = %s, updated_at = %s
             WHERE run_id = %s
             RETURNING *
             """,
@@ -269,7 +297,7 @@ def request_scan_postprocess_cancel(run_id: str) -> dict[str, Any] | None:
         row = conn.execute(
             """
             UPDATE scan_postprocess_runs
-            SET cancel_requested = TRUE,
+            SET cancel_requested = TRUE, cancel_requested_at=coalesce(cancel_requested_at,clock_timestamp()),
                 status = 'cancelling',
                 stage = 'cancelling',
                 message = 'Cancellation requested.',
@@ -446,6 +474,7 @@ def decode_scan_postprocess_item(row: dict[str, Any]) -> dict[str, Any]:
 
 def rebind_scan_postprocess_asset(build_job_id: str, canonical_asset_id: str) -> None:
     with connection.connect() as conn:
+        assert_owner(conn)
         conn.execute(
             "UPDATE scan_postprocess_items SET asset_id = %s, updated_at = %s WHERE build_job_id = %s",
             (canonical_asset_id, codecs.now_utc(), build_job_id),

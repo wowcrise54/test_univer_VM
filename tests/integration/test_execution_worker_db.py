@@ -181,6 +181,8 @@ def test_resume_scan_as_owner(users, monkeypatch):
         assert postprocess.claim_scan_postprocess_run("resume", "lost")
     finally:
         current.reset(identity)
+    with main.db.connect() as conn:
+        conn.execute("UPDATE scan_postprocess_runs SET lease_until=now() WHERE run_id='resume'")
     postprocess.release_scan_postprocess_leases()
     received = []
 

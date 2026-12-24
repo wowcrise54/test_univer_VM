@@ -34,6 +34,7 @@ class AppContainer:
         )
         self.settings = settings
         self.execution_owner = execution.EmbeddedOwner()
+        self.recovery_stop = threading.Event()
         self.database_recovery = DatabaseRecovery(probe=self.execution_owner.guard(ReadinessRepository().probe))
         self.session = RuntimeSession()
         self.repositories = RepositoryBundle(coverage_stale_days=settings.coverage_stale_days)
@@ -64,10 +65,12 @@ class AppContainer:
         self.asset_metadata_cache_lock = threading.Lock()
 
     def start(self) -> None:
+        self.recovery_stop.clear()
         self.operation_runner.start()
 
     def shutdown(self) -> None:
         self.database_recovery.stop()
+        self.recovery_stop.set()
         self.background.stop()
         self.operation_runner.shutdown(wait=True, timeout=30)
         self.execution_owner.close()

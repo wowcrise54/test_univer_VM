@@ -20,7 +20,7 @@ from .repositories import execution, operations, passport_refresh, runtime_nodes
 from .repositories.asset_cards.build_jobs import finish_asset_card_build_job
 from .repositories.passports.detail_jobs import interrupt_active_vulnerability_passport_detail_jobs
 from .repositories.scan_tasks.postprocess import release_scan_postprocess_leases
-from .services import personal_sessions
+from .services import personal_sessions, removal_recovery, scan_lease
 from .services.asset_card_build_jobs import run_asset_card_build_job
 from .services.asset_card_refresh import run_asset_card_bulk_refresh_operation
 from .services.mpvm_session import require_mpvm
@@ -192,6 +192,7 @@ def run(role: str) -> None:
             release_scan_postprocess_leases(owner)
             operations.sync_operations_from_sources()
             server, listener = serve()
+            consumer.runner.submit("removal-recovery", removal_recovery.run, stop)
             runtime.PASSPORT_SYNC_SCHEDULER.start()
         else:
             runtime.get_automation_service().start_scheduler()
@@ -218,6 +219,7 @@ def run(role: str) -> None:
         # Keep the leadership lock until all process-local executors stop.
         if server:
             server.should_exit = True
+            scan_lease.drain()
             runtime.PASSPORT_SYNC_SCHEDULER.stop()
         if role == "automation":
             runtime.get_automation_service().stop_scheduler()

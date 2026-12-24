@@ -3,10 +3,13 @@ from typing import Any
 
 from ..mpvm_client import MpVmClient, parse_asset_removal_operation
 from ..repositories import external_operations as journal
+from .mpvm_capacity import origin
 
 
 def start(client: MpVmClient, token: str, assets: list[str], key: str, *, resume_only: bool = False) -> str:
-    existing = journal.reserve(key, assets, resume_only=resume_only)
+    url = getattr(getattr(client, "auth", None), "api_url", None)
+    endpoint = origin(url) if isinstance(url, str) and url else None
+    existing = journal.reserve(key, assets, resume_only=resume_only, endpoint=endpoint)
     if existing:
         return existing
     try:

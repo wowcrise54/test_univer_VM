@@ -13,6 +13,7 @@ from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value, first_non_empty, json_loads
 from ...persistence.sql import validated_sort_sql
 from ..jobs import inventory_updated
+from ..scan_tasks.postprocess import assert_owner
 from ..search_patterns import contains_literal
 from .inventory import replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
@@ -195,6 +196,8 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 "UPDATE asset_cards SET stats_json = %s WHERE asset_id = %s",
                 (json.dumps(stats, ensure_ascii=False), asset_id),
             )
+        # Check at commit so a long inventory build cannot overwrite a newer scan.
+        assert_owner(conn)
     return row, asset_id, save_duration_ms
 
 

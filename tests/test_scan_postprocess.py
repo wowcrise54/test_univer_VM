@@ -16,7 +16,7 @@ from app.persistence import codecs
 
 from app.persistence import connection as _pconn
 
-from app.services import scan_postprocess
+from app.services import scan_cleanup, scan_postprocess
 
 
 class FakeSession:
@@ -1585,7 +1585,7 @@ class AssetCardRefreshScanTests(unittest.TestCase):
         client.delete_scanner_task.return_value = {"id": "refresh-task-1", "mode": "delete_v3"}
         with (
             patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
-            patch.object(scan_postprocess, "update_refresh_task_cleanup_message") as update_message,
+            patch.object(scan_cleanup, "update_refresh_task_cleanup_message") as update_message,
         ):
             deleted = main.cleanup_auto_created_refresh_task(
                 client=client,
@@ -1604,7 +1604,7 @@ class AssetCardRefreshScanTests(unittest.TestCase):
         client.delete_scanner_task.side_effect = mpvm_client.MpVmApiError("temporary failure")
         with (
             patch("app.repositories.scan_tasks.tasks.delete_scan_task") as delete_local,
-            patch.object(scan_postprocess, "update_refresh_task_cleanup_message") as update_message,
+            patch.object(scan_cleanup, "update_refresh_task_cleanup_message") as update_message,
         ):
             deleted = main.cleanup_auto_created_refresh_task(
                 client=client,

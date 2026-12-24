@@ -15,6 +15,7 @@ from .services import asset_card_builder, mpvm_session
 from .services.asset_card_refresh import execute_automation_step
 from .services.passport_link_repair import PassportLinkRepairScheduler
 from .services.passport_scheduler import PassportSyncScheduler
+from .services.scan_lease import drain as drain_scans
 from .services.scan_postprocess import resume_scan_postprocess_runs, scan_log
 from .services.vulnerability_dashboard import VulnerabilityDashboardScheduler
 from .services.vulnerability_passport_jobs import run_periodic_vulnerability_passport_refresh_job
@@ -139,6 +140,7 @@ class Application:
         self.PASSPORT_SYNC_SCHEDULER.stop()
         self.VULNERABILITY_DASHBOARD_SCHEDULER.stop()
         self.PASSPORT_LINK_REPAIR.stop()
+        drain_scans()
         self.CONTAINER.shutdown()
         close_connection_pool()
         log_event("app", "app.shutdown.completed", active_operations=self.CONTAINER.operation_runner.active_count())

@@ -47,6 +47,51 @@ def workflow_service():
     )
 
 
+def test_expired_session_pauses_workflow_without_failing_it(workflow_service):
+    from app.services.personal_sessions import ReconnectRequired
+
+    state = workflow_service
+    state.workflow["kind"] = "scan"
+    state.workflow["request"] = {"task_id": "task"}
+    state.service.scan_starter = MagicMock(side_effect=ReconnectRequired())
+    state.service._run("wf-1", monitor_only=False)
+    assert state.workflow["stage"] == "awaiting_auth"
+    assert state.workflow["status"] == "running"
+    state.runner.cancellations.remove.assert_called_once_with("vm-workflow", "wf-1")
+
+
+def test_external_workflow_checks_saved_configuration_before_dispatch(workflow_service, monkeypatch):
+    from app.mpvm_identity import Principal, current
+    from app.services import deferred_scan
+
+    state = workflow_service
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    monkeypatch.delenv("MPVM_EXECUTION_ROLE", raising=False)
+    monkeypatch.setattr(state.service, "scan_preflight", lambda **kw: {"ready": True})
+    task = {"payload": {"name": "original"}}
+    monkeypatch.setattr(deferred_scan, "get_scan_task", lambda key: task)
+    handle = current.set(Principal(10, "identity"))
+    try:
+        state.service.start_scan(task_id="task", options={}, actor="10", idempotency_key="key")
+        state.runner.submit.assert_not_called()
+        request = state.repository.create.call_args.kwargs["request"]
+        workflow = {"kind": "scan", "request": request}
+        state.service.scan_starter = MagicMock(return_value={"status": "started", "operation_id": "op"})
+        monkeypatch.setattr(deferred_scan, "may_execute", lambda *args: False)
+        with pytest.raises(PermissionError):
+            state.service._start("wf-1", workflow)
+        monkeypatch.setattr(deferred_scan, "may_execute", lambda *args: True)
+        task["payload"]["name"] = "changed"
+        with pytest.raises(ValueError, match="Конфигурация"):
+            state.service._start("wf-1", workflow)
+        state.service.scan_starter.assert_not_called()
+        task["payload"]["name"] = "original"
+        assert state.service._start("wf-1", workflow) == ["op"]
+        state.service.scan_starter.assert_called_once_with("task", {}, "wf-1")
+    finally:
+        current.reset(handle)
+
+
 def test_preflight_keeps_permission_health_target_and_conflict_information(workflow_service):
     state = workflow_service
     state.repository.active.return_value = [{"workflow_id": "active", "request": {"task_id": "task-1"}}]

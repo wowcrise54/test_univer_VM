@@ -162,6 +162,21 @@ def rbac_matrix(migrated_db):
     return {"clients": clients, "permissions": permissions}
 
 
+def test_removal_evidence_requires_asset_access(rbac_matrix, monkeypatch):
+    from app.repositories import external_operations
+
+    admin = rbac_matrix["clients"]["admin"]
+    external_operations.reserve("scan:review:9", ["review-asset"], endpoint="https://fixture.invalid:443")
+    response = admin.get("/api/system/jobs").json()
+    assert response["removals"][0]["asset_ids"] == ["review-asset"]
+    assert response["removals"][0]["manual_review"]
+    assert "execution_identity" not in response["removals"][0]
+    monkeypatch.setattr("app.api.system.effective_permissions", lambda user: {"security.jobs.read"})
+    restricted = admin.get("/api/system/jobs")
+    assert restricted.status_code == 200 and "removals" not in restricted.json()
+    assert "review-asset" not in restricted.text
+
+
 def test_job_controls(rbac_matrix):
     from app.repositories import jobs
 

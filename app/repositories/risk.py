@@ -8,6 +8,7 @@ from typing import Any
 
 from ..domain.errors import DomainError
 from ..persistence import connection
+from .summary_revisions import revision
 
 MODEL_VERSION = "local-risk-v2"
 CONTEXT_VALUES = {
@@ -40,6 +41,9 @@ _QUEUE_SOURCE_SQL = """FROM remediation_cases c
 
 
 class RiskRepository:
+    def snapshot_revision(self) -> int:
+        return revision("risk")
+
     def _validate(self, values: dict[str, Any]) -> dict[str, Any]:
         clean = {k: v for k, v in values.items() if k in {*CONTEXT_VALUES, "owner", "tags"}}
         for key, allowed in CONTEXT_VALUES.items():

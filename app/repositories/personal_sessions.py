@@ -48,7 +48,7 @@ def pending_owners(*, cleanup: bool = False) -> list[int]:
         return [r["user_id"] for r in conn.execute("""
             SELECT user_id FROM mpvm_personal_sessions s WHERE EXISTS (
                 SELECT FROM scan_postprocess_runs WHERE execution_identity=s.binding
-                AND worker_id IS NULL
+                AND (worker_id IS NULL OR lease_until<=clock_timestamp())
                 AND status IN ('monitoring','resolving','processing','waiting','cancelling')
             ) OR EXISTS (
                 SELECT FROM vm_workflow_runs WHERE execution_identity=s.binding
@@ -66,6 +66,6 @@ def pending_owners(*, cleanup: bool = False) -> list[int]:
 def pause_scan(run_id: str, worker_id: str) -> None:
     with connect() as conn:
         conn.execute("""
-            UPDATE scan_postprocess_runs SET worker_id=NULL,stage='awaiting_auth',status='waiting'
-            WHERE run_id=%s AND worker_id=%s
+            UPDATE scan_postprocess_runs SET worker_id=NULL,lease_until=NULL,stage='awaiting_auth',status='waiting'
+            WHERE run_id=%s AND worker_id=%s AND lease_until>clock_timestamp()
         """, (run_id, worker_id))

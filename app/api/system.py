@@ -18,7 +18,7 @@ from ..mpvm_client import (
 )
 from ..mpvm_identity import current
 from ..persistence import circuit_breaker, connection
-from ..repositories import jobs, runtime_nodes
+from ..repositories import external_operations, jobs, runtime_nodes
 from ..services import personal_sessions
 from ..services.job_runtime import job_alerts, worker_status
 from ..services.mpvm_session import mpvm_session_connected
@@ -47,6 +47,8 @@ def background_jobs(
 ) -> dict[str, Any]:
     if source == "local":
         result = jobs.dashboard(state, before)
+        if "assets.read" in effective_permissions(getattr(request.state, "user", None) or {}):
+            result["removals"] = external_operations.recent()
     else:
         if f"{source}.read" not in effective_permissions(getattr(request.state, "user", None) or {}):
             raise HTTPException(403, "Недостаточно прав для просмотра раздела.")

@@ -13,7 +13,7 @@ lane: ContextVar[str] = ContextVar("mpvm_lane", default="interactive")
 
 def run_in_lane[TResult](queue: str, function: Callable[..., TResult], /, *args: Any, **kwargs: Any) -> TResult:
     category = lane.get()
-    if queue.startswith(("passport-sync", "runtime-", "docker-group-cleanup")):
+    if queue.startswith(("passport-sync", "runtime-", "docker-group-cleanup", "removal-recovery")):
         category = "sync"
     elif queue.startswith("automation-"):
         category = "automation"

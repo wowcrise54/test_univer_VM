@@ -11,7 +11,7 @@ from ..repositories.asset_cards import build_jobs as build_jobs_repo
 from ..repositories.jobs import submit_singleton
 from ..repositories.passports import detail_jobs as detail_jobs_repo
 from ..repositories.scan_tasks import postprocess as postprocess_repo
-from . import asset_search_backfill, scan_postprocess
+from . import asset_search_backfill, removal_recovery, scan_postprocess
 from .execution_mode import external
 from .personal_sessions import resume_personal
 
@@ -49,6 +49,9 @@ def database_startup_steps(runtime: Application) -> list[tuple[str, Callable[[],
             webhook_enabled=bool(runtime.SETTINGS.automation_webhook_url),
         )),
         ("backfill", lambda: asset_search_backfill.start_asset_search_backfill(strict=True)),
+        ("removal_recovery", lambda: runtime.CONTAINER.operation_runner.submit(
+            "removal-recovery", removal_recovery.run, runtime.CONTAINER.recovery_stop,
+        )),
         ("postprocess_resume", lambda: scan_postprocess.resume_scan_postprocess_runs(strict=True)),
         ("workflow_resume", lambda: runtime.CONTAINER.services.vm_workflows.resume()),
         ("personal_resume", lambda: resume_personal(runtime.resume_connected_workflows)),
@@ -60,7 +63,7 @@ def database_startup_steps(runtime: Application) -> list[tuple[str, Callable[[],
         ("passport_sync_scheduler", lambda: runtime.PASSPORT_SYNC_SCHEDULER.start()),
     ]
     if external():
-        delegated = {"embedded_owner", "passport_jobs", "passport_refresh", "card_jobs", "postprocess_leases", "postprocess_resume", "workflow_resume",
+        delegated = {"removal_recovery", "embedded_owner", "passport_jobs", "passport_refresh", "card_jobs", "postprocess_leases", "postprocess_resume", "workflow_resume",
                      "personal_resume", "automation_resume", "scheduler", "passport_sync_scheduler"}
         return [step for step in steps if step[0] not in delegated]
     return steps

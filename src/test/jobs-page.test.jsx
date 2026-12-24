@@ -19,6 +19,31 @@ const data = {
   ],
 };
 
+it("shows unknown removals for review without a repeat action", async () => {
+  api.mockResolvedValue({
+    ...data,
+    removals: [
+      {
+        request_key: "scan:review:1",
+        asset_ids: ["review-host"],
+        state: "unknown",
+        created_at: "2026-12-24T11:00:00Z",
+        checks: 0,
+        manual_review: true,
+      },
+    ],
+  });
+  render(
+    <JobsPage
+      currentUser={{ permissions: ["security.jobs.read", "assets.read"] }}
+    />,
+  );
+  fireEvent.click(await screen.findByText("Сверка удалений в MP VM"));
+  expect(screen.getByText("review-host")).toBeTruthy();
+  expect(screen.getByText("Требуется ручная сверка")).toBeTruthy();
+  expect(screen.queryByText("Повторить")).toBeNull();
+});
+
 it("filters jobs without granting control to readers", async () => {
   api.mockResolvedValue(data);
   render(<JobsPage currentUser={{ permissions: ["security.jobs.read"] }} />);
