@@ -8,15 +8,12 @@ from typing import TYPE_CHECKING, Any
 
 import psycopg
 import requests
-from fastapi import HTTPException
 
 from ..core import get_settings
 from ..core.ports import Provider, ServicesScanPostprocessPorts, unbound
+from ..domain.errors import NotFound, QueueFull, ServiceError
+from ..mpvm.client_base import AuthConfig, MpVmApiError
 from ..mpvm.common import as_dict
-from ..mpvm_client import (
-    AuthConfig,
-    MpVmApiError,
-)
 from ..mpvm_identity import current as current_principal
 from ..persistence import codecs
 from ..repositories.asset_cards import build_jobs as build_jobs_repo
@@ -50,7 +47,7 @@ from .scan_progress import (
 from .stale_scan_assets import cleanup_stale_scan_assets
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
 
 ports: Provider[ServicesScanPostprocessPorts] = unbound
 
@@ -68,7 +65,7 @@ def cancel_scan_postprocess_run(run_id: str) -> dict[str, Any]:
         current = postprocess_repo.get_scan_postprocess_run(run_id)
         if current:
             return current
-        raise HTTPException(status_code=404, detail="Scan post-processing run not found.")
+        raise NotFound("Scan post-processing run not found.")
 
     with SCAN_POSTPROCESS_FUTURES_LOCK:
         if not external() or run_id in SCAN_POSTPROCESS_CANCEL_EVENTS:
@@ -81,7 +78,7 @@ def cancel_scan_postprocess_run(run_id: str) -> dict[str, Any]:
         if not external():
             client, token = deps.require_mpvm()
             client.stop_scanner_task_best_effort(token, str(run["mp_task_id"]))
-    except (HTTPException, MpVmApiError, requests.RequestException):
+    except (ServiceError, MpVmApiError, requests.RequestException):
         scan_log(logging.WARNING, "cancel_remote_stop_deferred", postprocess_run_id=run_id)
     for item in postprocess_repo.list_scan_postprocess_items(run_id):
         build_job_id = str(item.get("build_job_id") or "").strip()
@@ -101,13 +98,17 @@ def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None
             scan_log(logging.DEBUG, "schedule_skipped_already_running", postprocess_run_id=run_id)
             return
         SCAN_POSTPROCESS_CANCEL_EVENTS.setdefault(run_id, threading.Event())
-        future = ports().CONTAINER.operation_runner.submit(
-            "scan-postprocess",
-            run_scan_postprocess,
-            run_id=run_id,
-            auth=auth,
-            token=token,
-        )
+        runner = ports().CONTAINER.operation_runner
+        submit = runner.try_submit if external() else runner.submit
+        try:
+            future = submit(
+                "scan-postprocess", run_scan_postprocess, run_id=run_id, auth=auth, token=token,
+            )
+        except QueueFull:
+            future = None
+        if future is None:
+            SCAN_POSTPROCESS_CANCEL_EVENTS.pop(run_id, None)
+            return
         SCAN_POSTPROCESS_FUTURES[run_id] = future
         scan_log(logging.INFO, "scheduled", postprocess_run_id=run_id, api_url=auth.api_url)
 
@@ -115,7 +116,7 @@ def schedule_scan_postprocess(run_id: str, auth: AuthConfig, token: str) -> None
         with SCAN_POSTPROCESS_FUTURES_LOCK:
             if SCAN_POSTPROCESS_FUTURES.get(run_id) is _future:
                 SCAN_POSTPROCESS_FUTURES.pop(run_id, None)
-            SCAN_POSTPROCESS_CANCEL_EVENTS.pop(run_id, None)
+                SCAN_POSTPROCESS_CANCEL_EVENTS.pop(run_id, None)
 
     future.add_done_callback(forget)
 
@@ -134,7 +135,9 @@ def resume_scan_postprocess_runs(*, strict: bool = False, cleanup: bool = True) 
     try:
         refresh_cleanup_runs = postprocess_repo.list_pending_asset_refresh_task_cleanups() if cleanup else []
         docker_cleanup_runs = postprocess_repo.list_pending_docker_group_cleanups() if cleanup else []
-        runs = postprocess_repo.list_resumable_scan_postprocess_runs()
+        runs = postprocess_repo.list_resumable_scan_postprocess_runs(
+            limit=deps.CONTAINER.operation_runner.available("scan-postprocess")
+        ) if external() else postprocess_repo.list_resumable_scan_postprocess_runs()
     except psycopg.Error:
         if strict:
             raise

@@ -4,20 +4,20 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import psycopg
-from fastapi import BackgroundTasks
 
-from ..api.schemas import (
+from ..contracts import (
     AssetCardRefreshScanRequest,
     StartScannerTaskRequest,
 )
 from ..core.ports import Provider, ServicesVmWorkflowCallsPorts, unbound
+from ..core.tasks import PendingCalls
 from ..repositories.scan_tasks import tasks as tasks_repo
 from ..services.scanner_task_launch import (
     _start_scanner_task_request,
 )
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
 
 
 ports: Provider[ServicesVmWorkflowCallsPorts] = unbound
@@ -35,7 +35,7 @@ def start_vm_verification_children(
     errors: list[dict[str, str]] = []
     payload = AssetCardRefreshScanRequest(**options)
     for asset_id in asset_ids:
-        tasks = BackgroundTasks()
+        tasks = PendingCalls()
         try:
             result = ports().refresh_asset_card_by_scan(
                 asset_id, payload, tasks, idempotency_key=f"vm-workflow:{workflow_id}:asset:{asset_id}",

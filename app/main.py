@@ -277,6 +277,8 @@ from .services.vulnerability_passport_jobs import (
     unregister_vulnerability_passport_detail_job,
 )
 from .services.passport_scheduler import PassportSyncScheduler
+from .domain.errors import ServiceError
+from .http_compat import legacy_http
 from .services.scanner_task_launch import (
     _start_scanner_task_request,
     chunks,
@@ -510,6 +512,9 @@ shutdown = runtime.shutdown
 get_automation_service = runtime.get_automation_service
 automation_service_account_ready = runtime.automation_service_account_ready
 resume_connected_workflows = runtime.resume_connected_workflows
+_start_scanner_task_request = legacy_http(_start_scanner_task_request)
+delete_scanner_task_impl = legacy_http(delete_scanner_task_impl)
+query_vulnerability_passports = legacy_http(query_vulnerability_passports)
 
 
 def __getattr__(name: str) -> Any:
@@ -548,6 +553,7 @@ app.middleware("http")(diagnostic_http_middleware)
 
 
 app.exception_handler(HTTPException)(structured_http_error)
+app.exception_handler(ServiceError)(structured_http_error)
 
 
 app.exception_handler(RequestValidationError)(structured_validation_error)

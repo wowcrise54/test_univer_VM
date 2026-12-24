@@ -121,7 +121,7 @@ def release_launch(run_id: str) -> None:
         """, (run_id, binding()))
 
 
-def list_resumable_scan_postprocess_runs() -> list[dict[str, Any]]:
+def list_resumable_scan_postprocess_runs(*, limit: int | None = None) -> list[dict[str, Any]]:
     with connection.connect() as conn:
         rows = conn.execute(
             """
@@ -129,8 +129,8 @@ def list_resumable_scan_postprocess_runs() -> list[dict[str, Any]]:
             WHERE status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
               AND (worker_id IS NULL OR lease_until <= clock_timestamp())
               AND execution_identity=%s
-            ORDER BY created_at
-            """, (binding(),)
+            ORDER BY cancel_requested DESC, created_at, run_id LIMIT %s
+            """, (binding(), limit)
         ).fetchall()
     return [decode_scan_postprocess_run(dict(row)) for row in rows]
 

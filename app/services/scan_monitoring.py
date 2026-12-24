@@ -12,19 +12,13 @@ from typing import TYPE_CHECKING, Any
 import requests
 
 from ..core.ports import ServicesScanPostprocessPorts
+from ..mpvm.client_base import AuthConfig, MpVmApiError, status_strings
 from ..mpvm.common import as_dict
 from ..mpvm.docker_vulnerabilities import docker_dynamic_group_from_options
 from ..mpvm.scan_results import (
     successful_scan_target_jobs,
 )
-from ..mpvm_client import (
-    AuthConfig,
-    MpVmApiError,
-    has_success_status,
-    is_finished,
-    is_host_discovery_profile,
-    status_strings,
-)
+from ..mpvm.task_status import has_success_status, is_finished, is_host_discovery_profile
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..persistence import codecs
 from ..repositories.scan_tasks import postprocess as postprocess_repo
@@ -38,7 +32,7 @@ from .scan_progress import (
 )
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
 
 
 def monitor_successful_scan_jobs(

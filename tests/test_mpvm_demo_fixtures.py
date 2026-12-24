@@ -63,6 +63,8 @@ def test_synthetic_passport_query_response_normalizes_to_seed_records():
     findings = json.loads((FIXTURES / "host_soft_vulnerabilities.json").read_text(encoding="utf-8"))["items"]
     passport_cves = {cve["display_name"] for passport in passports for cve in passport["cves"]}
     assert {finding["cve"] for finding in findings} <= passport_cves
+    pairs = {(passport["internal_id"], cve["display_name"]) for passport in passports for cve in passport["cves"]}
+    assert {(item["vulnerabilityId"], item["cve"]) for item in findings} == pairs
 
 
 def test_fixture_corpus_contains_no_environment_urls_or_credentials():

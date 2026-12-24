@@ -1,7 +1,8 @@
 """Only call after validating completeness and persistence of every local card."""
 from typing import Any
 
-from ..mpvm_client import MpVmClient, parse_asset_removal_operation
+from ..mpvm.client import MpVmClient
+from ..mpvm.task_status import parse_asset_removal_operation
 from ..repositories import external_operations as journal
 from .mpvm_capacity import origin
 

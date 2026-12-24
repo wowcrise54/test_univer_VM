@@ -331,6 +331,21 @@ class DefinitionTests(unittest.TestCase):
         register.assert_called_once()
         submit.assert_called_once()
 
+    def test_worker_failure_only_marks_an_unfinished_run_for_review(self):
+        repository = FakeRepository()
+        automation = service(repository)
+        with patch.object(automation, "_finish_run") as finish:
+            automation.execution_failed("missing")
+            repository.run = {"status": "completed", "run_id": "complete"}
+            automation.execution_failed("complete")
+            repository.resumable_runs = lambda: [repository.run]
+            automation.resume_runs()
+            finish.assert_not_called()
+            repository.run = {"status": "running", "result": {"steps": {"one": "done"}}}
+            automation.execution_failed("active")
+            assert finish.call_args.args == ("active", "needs_attention", repository.run["result"])
+        automation.runner.shutdown()
+
     def test_resume_runs_finishes_cancelled_and_ambiguous_work_and_resubmits_safe_runs(self):
         repository = FakeRepository()
         repository.resumable_runs = lambda: [

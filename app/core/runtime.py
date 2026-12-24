@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 import threading
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
 from typing import Any
 
+from ..domain.errors import QueueFull
 from ..mpvm_lanes import WorkloadExecutor, run_in_lane
 
 
@@ -53,6 +55,8 @@ class OperationRunner:
         self._worker_limits = dict(worker_limits)
         self._executors: dict[str, ThreadPoolExecutor] = {}
         self._futures: set[Future[Any]] = set()
+        self._outstanding: Counter[str] = Counter()
+        self.rediscover = threading.Event()
         self._lock = threading.Lock()
         self.cancellations = CancellationRegistry()
         self._closed = False
@@ -63,23 +67,59 @@ class OperationRunner:
                 raise RuntimeError("Previous operations are still running")
             self._closed = False
 
+    def available(self, queue: str) -> int:
+        """A hint for SQL LIMIT. Admission is checked again under the lock."""
+        with self._lock:
+            return 0 if self._closed else max(0, self._worker_limits.get(queue, 1) - self._outstanding[queue])
+
+    def has_room(self, queue: str) -> bool:
+        with self._lock:
+            return not self._closed and self._outstanding[queue] < 2 * max(1, self._worker_limits.get(queue, 1))
+
+    def capacity(self, queues: tuple[str, ...]) -> dict[str, int]:
+        with self._lock:
+            return {
+                "slots": sum(self._worker_limits.get(queue, 1) for queue in queues),
+                "busy": sum(self._outstanding[queue] for queue in queues),
+            }
+
+    def try_submit(self, queue: str, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any] | None:
+        """Durable callers can leave work in PostgreSQL until a slot opens."""
+        return self._submit(True, queue, function, args, kwargs)
+
     def submit(self, queue: str, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        future = self._submit(False, queue, function, args, kwargs)
+        assert future is not None
+        return future
+
+    def _submit(
+        self, bounded: bool, queue: str, function: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any],
+    ) -> Future[Any] | None:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Operation runner is shutting down")
+            workers = max(1, self._worker_limits.get(queue, 1))
+            if bounded and self._outstanding[queue] >= workers:
+                return None
+            # At most one waiting call per worker in embedded mode. Do not
+            # block here: callers may hold locks needed by a completing job.
+            if self._outstanding[queue] >= 2 * workers:
+                self.rediscover.set()
+                raise QueueFull()
             executor = self._executors.get(queue)
             if executor is None:
-                workers = max(1, self._worker_limits.get(queue, 1))
                 executor = WorkloadExecutor(max_workers=workers, thread_name_prefix=queue)
                 self._executors[queue] = executor
             future = executor.submit(run_in_lane, queue, function, *args, **kwargs)
             self._futures.add(future)
-        future.add_done_callback(self._forget)
+            self._outstanding[queue] += 1
+        future.add_done_callback(lambda task: self._forget(queue, task))
         return future
 
-    def _forget(self, future: Future[Any]) -> None:
+    def _forget(self, queue: str, future: Future[Any]) -> None:
         with self._lock:
             self._futures.discard(future)
+            self._outstanding[queue] -= 1
 
     def active_count(self) -> int:
         with self._lock:

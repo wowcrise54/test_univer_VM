@@ -26,6 +26,8 @@ from ..mpvm.asset_metadata import (
     metadata_property_for_name,
     should_fetch_collection,
 )
+from ..mpvm.client import MpVmClient
+from ..mpvm.client_base import AuthConfig
 from ..mpvm.collection_limits import collection_maximum, collection_total, valid_collection_response
 from ..mpvm.collection_pages import CollectionPages
 from ..mpvm.common import (
@@ -34,11 +36,7 @@ from ..mpvm.common import (
     extract_collection_items,
     first_present,
 )
-from ..mpvm_client import (
-    DOCKER_VULNERABILITY_PDQL,
-    AuthConfig,
-    MpVmClient,
-)
+from ..mpvm.endpoints import DOCKER_VULNERABILITY_PDQL
 from ..mpvm_identity import binding
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from .asset_vulnerability_snapshot import AssetCardBuildCancelled

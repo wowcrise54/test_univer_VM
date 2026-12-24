@@ -13,6 +13,7 @@ from typing import Any
 import psycopg
 
 from ..diagnostics import log_event
+from ..domain.workflows import OPERATION_TERMINAL
 from ..persistence import codecs, connection, schema
 from ..persistence.codecs import clean_value, json_loads
 from ..persistence.sql import validated_sort_sql
@@ -162,6 +163,58 @@ def _append_operation_event(conn: psycopg.Connection[Any], row: dict[str, Any]) 
     )
 
 
+def _sync_postprocess(postprocess_runs: list[dict[str, Any]]) -> None:
+    for raw in postprocess_runs:
+        row = dict(raw)
+        options = json_loads(row.get("options_json"), {})
+        refresh_asset_id = options.get("refresh_asset_id") if isinstance(options, dict) else None
+        refresh_label = options.get("refresh_asset_label") if isinstance(options, dict) else None
+        total = max(int(row.get("target_count") or 0), int(row.get("total_job_count") or 0), 1)
+        done = int(row.get("completed_count") or 0) + int(row.get("failed_count") or 0)
+        progress = min(100, round(done * 100 / total))
+        register_operation(
+            row["run_id"], kind="scan_postprocess", source_id=row["run_id"],
+            status=row["status"], stage=row.get("stage") or row["status"], progress_percent=progress,
+            subject_type="asset_card" if refresh_asset_id else "scanner_task",
+            subject_id=refresh_asset_id or row.get("mp_task_id"),
+            subject_label=refresh_label or refresh_asset_id or row.get("mp_task_id"),
+            message=row.get("message"), error={"message": row.get("error")} if row.get("error") else {},
+            request=options,
+            result={"mp_run_id": row.get("mp_run_id"), "completed_count": row.get("completed_count"), "failed_count": row.get("failed_count")},
+            created_at=row.get("created_at"), started_at=row.get("started_at"),
+            finished_at=row.get("finished_at"), updated_at=row.get("updated_at"),
+        )
+
+
+def workflow_children(ids: list[str]) -> list[dict[str, Any]]:
+    """One scoped refresh per poll. Only terminal reconciliation needs history."""
+    with connection.connect() as conn:
+        changed = conn.execute("""
+            SELECT r.* FROM scan_postprocess_runs r LEFT JOIN operations o
+                ON o.kind='scan_postprocess' AND o.source_id=r.run_id
+            WHERE r.run_id=ANY(%s::text[]) AND (o.operation_id IS NULL OR r.updated_at>o.updated_at)
+        """, (ids,)).fetchall()
+    _sync_postprocess(changed)
+    with connection.connect() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        progress = conn.execute("""
+            SELECT operation_id,status,progress_percent FROM operations WHERE operation_id=ANY(%s::text[])
+        """, (ids,)).fetchall()
+        if len(progress) < len(ids) or any(row["status"] not in OPERATION_TERMINAL for row in progress):
+            return progress
+        rows = conn.execute("SELECT * FROM operations WHERE operation_id=ANY(%s::text[])", (ids,)).fetchall()
+        by_key = {row["operation_id"]: {**decode_operation(row), "events": []} for row in rows}
+        events = conn.execute("""
+            SELECT event.* FROM unnest(%s::text[]) AS requested(key)
+            CROSS JOIN LATERAL (
+                SELECT * FROM operation_events WHERE operation_id=requested.key ORDER BY id DESC LIMIT 100
+            ) event ORDER BY event.id
+        """, (ids,))
+        for event in events:
+            by_key[event["operation_id"]]["events"].append(decode_operation_event(event))
+    return [by_key[key] for key in ids]
+
+
 def sync_operations_from_sources() -> None:
     """Refresh the registry from legacy job tables so old endpoints remain authoritative."""
     schema.init_db()
@@ -221,26 +274,7 @@ def sync_operations_from_sources() -> None:
             created_at=row.get("created_at"), started_at=row.get("started_at"),
             finished_at=row.get("finished_at"), updated_at=row.get("updated_at"),
         )
-    for raw in postprocess_runs:
-        row = dict(raw)
-        options = json_loads(row.get("options_json"), {})
-        refresh_asset_id = options.get("refresh_asset_id") if isinstance(options, dict) else None
-        refresh_label = options.get("refresh_asset_label") if isinstance(options, dict) else None
-        total = max(int(row.get("target_count") or 0), int(row.get("total_job_count") or 0), 1)
-        done = int(row.get("completed_count") or 0) + int(row.get("failed_count") or 0)
-        progress = min(100, round(done * 100 / total))
-        register_operation(
-            row["run_id"], kind="scan_postprocess", source_id=row["run_id"],
-            status=row["status"], stage=row.get("stage") or row["status"], progress_percent=progress,
-            subject_type="asset_card" if refresh_asset_id else "scanner_task",
-            subject_id=refresh_asset_id or row.get("mp_task_id"),
-            subject_label=refresh_label or refresh_asset_id or row.get("mp_task_id"),
-            message=row.get("message"), error={"message": row.get("error")} if row.get("error") else {},
-            request=options,
-            result={"mp_run_id": row.get("mp_run_id"), "completed_count": row.get("completed_count"), "failed_count": row.get("failed_count")},
-            created_at=row.get("created_at"), started_at=row.get("started_at"),
-            finished_at=row.get("finished_at"), updated_at=row.get("updated_at"),
-        )
+    _sync_postprocess(postprocess_runs)
     for raw in import_runs:
         row = dict(raw)
         operation_id = f"import:{row['id']}"
@@ -352,6 +386,24 @@ def list_operations(
             [*params, limit, offset],
         ).fetchall()
     return {"total": int(total), "rows": [decode_operation(dict(row)) for row in rows], "limit": limit, "offset": offset}
+
+
+def progress_snapshot() -> dict[str, Any]:
+    """A read-only signal for clients. Do not copy operation payloads into the stream."""
+    with connection.connect() as conn:
+        row = conn.execute("""
+            SELECT (SELECT coalesce(sum(workflow),0)::bigint FROM snapshot_revisions) AS revision,
+                   count(*) AS active, coalesce(round(avg(progress_percent)),0)::int AS progress,
+                   (SELECT max(updated_at) FROM asset_card_build_jobs
+                    WHERE status IN ('queued','running','cancelling')) AS card,
+                   (SELECT max(updated_at) FROM scan_postprocess_runs
+                    WHERE status IN ('monitoring','resolving','processing','waiting','cancelling')) AS scan,
+                   (SELECT max(updated_at) FROM vulnerability_passport_detail_jobs
+                    WHERE status IN ('queued','running','cancelling')) AS passport
+            FROM operations WHERE cleared_at IS NULL AND status IN ('queued','running','cancelling','recovering')
+        """).fetchone()
+        assert row is not None
+        return dict(row)
 
 
 def get_operations_summary(*, sync_sources: bool = False) -> dict[str, Any]:

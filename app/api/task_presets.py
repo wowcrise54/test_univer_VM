@@ -9,9 +9,9 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
 from app import auth as app_auth
-from app.mpvm_client import MpVmApiError
 
 from ..domain.errors import DomainError
+from ..mpvm.client_base import MpVmApiError
 from .schemas import DeniedScanSettings, StartScannerTaskRequest, TaskTriggerParameters
 
 router = APIRouter(prefix="/api/task-presets", tags=["task-presets"])

@@ -13,8 +13,9 @@ from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import StreamingResponse
 
 from ..core.ports import ApiPassportsPorts, Provider, unbound
+from ..mpvm.client_base import MpVmApiError
 from ..mpvm.common import http_error
-from ..mpvm_client import VULNER_PASSPORT_PDQL, MpVmApiError
+from ..mpvm.endpoints import VULNER_PASSPORT_PDQL
 from ..mpvm_identity import binding
 from ..persistence import connection, schema
 from ..repositories import circl, circl_osv, passport_refresh

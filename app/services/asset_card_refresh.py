@@ -4,26 +4,29 @@ import asyncio
 import copy
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, wait
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 import requests
-from fastapi import BackgroundTasks, HTTPException
 
-from ..api.schemas import (
+from ..automations import AutomationStepCancelled
+from ..contracts import (
     AssetCardFieldQueryRequest,
     AssetCardRefreshScanRequest,
     PdqlExportRequest,
     StartScannerTaskRequest,
     VulnerabilityPassportQueryRequest,
 )
-from ..automations import AutomationStepCancelled
 from ..core.ports import Provider, ServicesAssetCardRefreshPorts, unbound
-from ..mpvm.common import as_dict, http_error
+from ..core.runtime import OperationRunner
+from ..core.tasks import PendingCalls
+from ..domain.errors import Conflict, QueueFull
+from ..mpvm.client_base import MpVmApiError
+from ..mpvm.common import as_dict, request_error
 from ..mpvm.scanner_task_rows import remote_scanner_task_templates
-from ..mpvm_client import MpVmApiError
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..repositories import operations as operations_repo
 from ..repositories.asset_cards import build_jobs as build_jobs_repo
@@ -32,6 +35,20 @@ from ..repositories.scan_tasks import tasks as tasks_repo
 from .execution_mode import external
 
 ports: Provider[ServicesAssetCardRefreshPorts] = unbound
+_bulk_admission = threading.Lock()
+
+
+@contextmanager
+def bulk_admission(runner: OperationRunner) -> Iterator[None]:
+    # Only the embedded path lacks a durable consumer. Serialize check + submit
+    # so a rejected request never leaves an unstartable operation behind.
+    if external():
+        yield
+        return
+    with _bulk_admission:
+        if not runner.has_room("asset-card-bulk-refresh"):
+            raise QueueFull()
+        yield
 
 
 def resolve_asset_card_refresh_template(
@@ -51,7 +68,7 @@ def resolve_asset_card_refresh_template(
             max_tasks=200 if template_task_id else 50,
         )
     except (MpVmApiError, requests.RequestException) as exc:
-        raise http_error(exc) from exc
+        raise request_error(exc) from exc
 
 
     selected = next(
@@ -59,9 +76,7 @@ def resolve_asset_card_refresh_template(
         None,
     )
     if not selected:
-        raise HTTPException(
-            status_code=409,
-            detail={
+        raise Conflict({
                 "code": "SCANNER_TASK_TEMPLATE_REQUIRED",
                 "message": (
                     "Выберите сохранённую задачу MP VM с заполненными scope и scanner profile; "
@@ -100,7 +115,7 @@ def build_asset_refresh_task_payload(
     return task_payload
 
 
-def run_background_tasks(background_tasks: BackgroundTasks) -> None:
+def run_background_tasks(background_tasks: PendingCalls) -> None:
     if background_tasks.tasks:
         asyncio.run(background_tasks())
 
@@ -142,7 +157,7 @@ def execute_automation_step(
         task_id = str(config.get("task_id") or "").strip()
         if not task_id:
             raise ValueError("scanner_task_start requires task_id.")
-        background = BackgroundTasks()
+        background = PendingCalls()
         options = StartScannerTaskRequest(**(config.get("options") or {}))
         result = deps.start_scanner_task(task_id, background, options, idempotency_key=idempotency_key)
         deps.run_background_tasks(background)
@@ -160,7 +175,7 @@ def execute_automation_step(
     if step_type == "pdql_export":
         return deps.export_pdql(PdqlExportRequest(**config))
     if step_type == "passport_sync":
-        background = BackgroundTasks()
+        background = PendingCalls()
         result = deps.query_vulnerability_passports(VulnerabilityPassportQueryRequest(**config), background)
         deps.run_background_tasks(background)
         operation_id = (result.get("detail_job") or {}).get("job_id")
@@ -204,7 +219,7 @@ def refresh_one_asset_card_for_automation(
     deps = ports()
     if cancel_check and cancel_check():
         raise AutomationStepCancelled("Automation run was cancelled.")
-    background = BackgroundTasks()
+    background = PendingCalls()
     start_options = as_dict(config.get("start_options"))
     result = deps.refresh_asset_card_by_scan(
         asset_id,

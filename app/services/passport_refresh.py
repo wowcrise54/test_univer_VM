@@ -6,9 +6,8 @@ import threading
 from collections.abc import Callable
 from typing import Any, cast
 
-from fastapi import BackgroundTasks
-
 from ..core.ports import Provider, ServicesPassportRefreshPorts, unbound
+from ..core.tasks import PendingCalls
 from ..repositories import passport_refresh
 from ..repositories.passports import detail_jobs as detail_jobs_repo
 
@@ -24,7 +23,7 @@ def _summary(result: dict[str, Any]) -> dict[str, Any]:
             for key in ("total", "db", "trend_sync", "detail_job")}
 
 
-def _finish_pending_details(tasks: BackgroundTasks, status: str) -> None:
+def _finish_pending_details(tasks: PendingCalls, status: str) -> None:
     """Dispose of reserved children that never reached their worker."""
     for task in tasks.tasks:
         job_id = task.kwargs.get("job_id")
@@ -65,7 +64,7 @@ def run(
     *,
     complete_after_details: bool = False,
 ) -> None:
-    tasks = BackgroundTasks()
+    tasks = PendingCalls()
     result: dict[str, Any] = {}
 
     def progress(percent: int, stage: str, message: str) -> None:

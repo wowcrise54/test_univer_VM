@@ -8,13 +8,13 @@ from threading import Event
 from time import monotonic
 
 import requests
-from fastapi import HTTPException
 
 from ..core import get_settings
 from ..diagnostics import log_event
+from ..domain.errors import ServiceError
 from ..repositories import passport_refresh
 from ..repositories.passports.wazuh_cti import record_refresh_failures, refresh_candidates
-from .wazuh_cti import TransientWazuhError, refresh_passport
+from .wazuh_cti import TransientWazuhError, load_passport
 
 WAZUH_REFRESH_WORKERS = 64
 PROGRESS_INTERVAL = 2
@@ -26,8 +26,8 @@ def _refresh_with_retries(
 ) -> tuple[str, int, int, str] | None:
     for attempt in range(1, MAX_REFRESH_ATTEMPTS + 1):
         try:
-            refresh_passport(passport_id, session=session)
-        except HTTPException as exc:
+            load_passport(passport_id, session=session)
+        except ServiceError as exc:
             if exc.status_code == 429:
                 rate_limited.set()
             failure = (passport_id, exc.status_code, attempt, str(exc.detail)[:1000])

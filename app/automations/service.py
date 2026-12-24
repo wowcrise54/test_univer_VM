@@ -16,6 +16,8 @@ from croniter import croniter
 
 from ..core.config import Settings
 from ..core.runtime import OperationRunner
+from ..domain.errors import QueueFull
+from ..domain.workflows import Resume, recovery
 from ..mpvm_identity import current as current_principal
 from ..persistence import codecs
 from ..repositories import operations as operations_repo
@@ -54,6 +56,8 @@ class AutomationService:
         self.service_account_ready = service_account_ready
         self.housekeeping = housekeeping
         self._scheduler_stop = threading.Event()
+        self._embedded_lock = threading.RLock()
+        self._embedded: set[str] = set()
         self._scheduler_future: Future[Any] | None = None
 
     @staticmethod
@@ -236,12 +240,35 @@ class AutomationService:
         )
 
         if not external():
-            self.runner.submit("automation-run", self.execute_run, run["run_id"])
+            self._submit_embedded(run["run_id"])
         return run
+
+    def _submit_embedded(self, run_id: str) -> None:
+        def finished(_: Future[Any]) -> None:
+            with self._embedded_lock:
+                self._embedded.discard(run_id)
+
+        with self._embedded_lock:
+            if run_id in self._embedded:
+                return
+            try:
+                future = self.runner.submit("automation-run", self.execute_run, run_id)
+            except QueueFull:
+                return
+            self._embedded.add(run_id)
+        future.add_done_callback(finished)
+
+    def resume_deferred(self) -> None:
+        # A concurrent local submission must not look like a crashed remote step.
+        with self._embedded_lock:
+            active = set(self._embedded)
+            limit = 1 + self.runner.available("automation-run")
+            if self.resume_runs(dispatch=self._submit_embedded, active=active, limit=limit) >= limit:
+                self.runner.rediscover.set()
 
     def execute_run(self, run_id: str) -> None:
         run = self.repository.get_run(run_id)
-        if not run:
+        if not run or run.get("status", "queued") not in {"queued", "running", "cancelling"}:
             return
         definition = run["definition"]
         context: dict[str, Any] = {"steps": {}}
@@ -358,15 +385,23 @@ class AutomationService:
             self._finish_run(run_id, "needs_attention", context, error=str(exc)[:2000])
 
     def resume_runs(self, *, dispatch: Callable[[str], None] | None = None,
-                    active: set[str] | None = None) -> None:
-        runs = self.repository.resumable_runs(registered=True) if dispatch else self.repository.resumable_runs()
+                    active: set[str] | None = None, limit: int | None = None) -> int:
+        runs = self.repository.resumable_runs(
+            registered=True, exclude=tuple(active or ()), limit=limit,
+        ) if dispatch else self.repository.resumable_runs()
         for run in runs:
             if not run or (active and run["run_id"] in active):
                 continue
-            if run.get("cancel_requested"):
+            action = recovery(
+                run.get("status", "queued"), cancelled=bool(run.get("cancel_requested")),
+                uncertain=any(step.get("status") == "running" for step in run.get("steps") or []),
+            )
+            if action == Resume.IGNORE:
+                continue
+            if action == Resume.CANCEL:
                 self._finish_run(run["run_id"], "cancelled", {"steps": {}})
                 continue
-            if any(step.get("status") == "running" for step in run.get("steps") or []):
+            if action == Resume.REVIEW:
                 self._finish_run(
                     run["run_id"],
                     "needs_attention",
@@ -377,7 +412,14 @@ class AutomationService:
             if dispatch:
                 dispatch(run["run_id"])
             else:
-                self.runner.submit("automation-run", self.execute_run, run["run_id"])
+                self._submit_embedded(run["run_id"])
+        return len(runs)
+
+    def execution_failed(self, run_id: str) -> None:
+        run = self.repository.get_run(run_id)
+        if run and run["status"] in {"queued", "running", "cancelling"}:
+            self._finish_run(run_id, "needs_attention", run.get("result") or {},
+                             error="Исполнение прервано. Проверьте результат последнего шага перед повтором.")
 
     def _finish_run(self, run_id: str, status: str, context: dict[str, Any], error: str | None = None) -> None:
         self.repository.set_run_status(run_id, status, result=context, error=error)

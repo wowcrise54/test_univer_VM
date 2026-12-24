@@ -310,3 +310,20 @@ run("remote")
         process.terminate()
         assert process.wait(timeout=10) == 0
     assert "remote-worker" not in runtime_nodes.execution_status()
+
+
+def test_card_permission_is_rechecked_before_background_execution(users, monkeypatch):
+    (owner, client), _ = users
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    login(client, "alpha")
+    response = client.post("/api/asset-cards/build-jobs", json={"asset_id": "sample"})
+    key = response.json()["operation_id"]
+    with main.db.connect() as conn:
+        conn.execute("DELETE FROM app_user_roles WHERE user_id=%s", (owner,))
+    monkeypatch.setattr("app.execution_worker.require_mpvm", lambda: pytest.fail("Permission revoked"))
+    worker = Consumer(main.CONTAINER)
+    worker.next_cleanup = float("inf")
+    worker.remote()
+    worker.active[key].result(timeout=5)
+    assert main.db.get_asset_card_build_job(key)["status"] == "failed"
+    assert main.db.get_operation(key)["status"] == "failed"

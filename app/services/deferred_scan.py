@@ -3,9 +3,9 @@ import hashlib
 import json
 from typing import Any
 
-from fastapi import HTTPException
 from pydantic import BaseModel
 
+from ..domain.errors import Conflict
 from ..mpvm_identity import current
 from ..repositories.execution import may_execute
 from ..repositories.operations import get_operation_by_idempotency_key
@@ -17,7 +17,7 @@ from .personal_sessions import ReconnectRequired
 def configuration_stamp(task_id: str) -> str:
     payload = (get_scan_task(task_id) or {}).get("payload")
     if not payload:
-        raise HTTPException(409, "Сначала сохраните задачу сканирования.")
+        raise Conflict("Сначала сохраните задачу сканирования.")
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -33,19 +33,19 @@ def queued_scan(task_id: str, payload: BaseModel, key: str | None, *, create: bo
     if workflow:
         saved = workflow["request"]
         if saved.get("task_id") != task_id or saved.get("options") != options:
-            raise HTTPException(409, "С этим ключом уже зарегистрирован другой запрос.")
+            raise Conflict("С этим ключом уже зарегистрирован другой запрос.")
     elif not create:
         return None
     else:
         if key and get_operation_by_idempotency_key(key):
-            raise HTTPException(409, "Запуск уже зарегистрирован. Проверьте состояние операции.")
+            raise Conflict("Запуск уже зарегистрирован. Проверьте состояние операции.")
         request = {"task_id": task_id, "options": options, "deferred_config": configuration_stamp(task_id)}
         try:
             workflow, replay = repository.create(
                 kind="scan", request=request, requested_by=str(owner.user_id), idempotency_key=scoped,
             )
         except ValueError as exc:
-            raise HTTPException(409, "Конфликт параметров отложенного запуска.") from exc
+            raise Conflict("Конфликт параметров отложенного запуска.") from exc
     return {"status": workflow["status"], "workflow_id": workflow["workflow_id"],
             "workflow": workflow, "idempotent_replay": replay}
 

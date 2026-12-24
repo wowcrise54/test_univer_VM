@@ -7,6 +7,14 @@ services:
     extends:
       file: compose.workers.yml
       service: worker
+  assessment-worker:
+    extends:
+      file: compose.workers.yml
+      service: assessment-worker
+  projection-worker:
+    extends:
+      file: compose.workers.yml
+      service: projection-worker
   remote-worker: &execution
     build: .
     command: ["python", "-m", "app.execution_worker", "remote"]

@@ -56,7 +56,7 @@ def main() -> None:
     for root, level in ((linux, "Critical"), (windows, "Medium")):
         findings = [{
             "vulnerability_instance_id": item["id"],
-            "vulnerability_id": item["cve"], "cve_name": item["cve"],
+            "vulnerability_id": item["vulnerabilityId"], "cve_name": item["cve"],
             "name": item["name"], "level": item["severity"],
             "cvss_score": item["cvssScore"], "object_id": root["objectId"],
             "status": item["status"], "fixed_version": item["fixedVersion"],

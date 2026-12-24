@@ -4,14 +4,17 @@ import logging
 from typing import Any, Literal
 
 from fastapi import BackgroundTasks, Header, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
+from .. import auth
 from ..core.ports import ApiOperationsPorts, Provider, unbound
 from ..diagnostics import diagnostic_context, log_event, normalize_correlation_id, redact
 from ..mpvm.common import as_dict
 from ..repositories import operations as operations_repo
 from ..repositories import saved_views as saved_views_repo
 from ..services.operation_diagnostics import build_operation_diagnostic_archive
+from ..services.operation_progress import progress_events
 from .automations import cancel_automation_run
 from .routers import diagnostics_router, operations_router
 from .schemas import (
@@ -43,6 +46,21 @@ def operations(
 @operations_router.get("/api/operations/summary")
 def operations_summary() -> dict[str, Any]:
     return ports().CONTAINER.services.operations.summary()
+
+
+@operations_router.get("/api/operations/events/progress", response_class=StreamingResponse)
+async def operation_events(request: Request) -> StreamingResponse:
+    owner = request.state.user["id"]
+
+    async def authorized() -> bool:
+        user = await run_in_threadpool(auth.get_session_user, request.cookies.get(auth.COOKIE_NAME))
+        return bool(user and user["id"] == owner and "operations.read" in auth.effective_permissions(user))
+
+    return StreamingResponse(
+        progress_events(authorized, request.is_disconnected),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @operations_router.post("/api/operations/clear-history")

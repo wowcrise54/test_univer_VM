@@ -20,6 +20,10 @@ services:
       MPVM_STALL_REMEDIATION_SECONDS: "${MPVM_STALL_REMEDIATION_SECONDS:-1800}"
       MPVM_STALL_BACKFILL_SECONDS: "${MPVM_STALL_BACKFILL_SECONDS:-1800}"
       MPVM_STALL_AUDIT_RETENTION_SECONDS: "${MPVM_STALL_AUDIT_RETENTION_SECONDS:-1800}"
+      MPVM_STALL_RISK_PROJECTION_SECONDS: "${MPVM_STALL_RISK_PROJECTION_SECONDS:-1800}"
+      MPVM_STALL_ANALYTICS_SECONDS: "${MPVM_STALL_ANALYTICS_SECONDS:-1800}"
+      MPVM_DATABASE_POOL_MIN_SIZE: "1"
+      MPVM_DATABASE_POOL_MAX_SIZE: "${MPVM_LOCAL_WORKER_POOL_SIZE:-4}"
       MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
     restart: unless-stopped
     stop_grace_period: 45s
@@ -35,4 +39,17 @@ services:
 
   worker:
     <<: *background
+    scale: ${MPVM_WORKER_REPLICAS:-2}
     command: ["python", "-m", "app.background", "worker"]
+
+  assessment-worker:
+    <<: *background
+    profiles: ["parallel"]
+    scale: ${MPVM_ASSESSMENT_REPLICAS:-2}
+    command: ["python", "-m", "app.background", "worker", "--kinds", "assessment"]
+
+  projection-worker:
+    <<: *background
+    profiles: ["parallel"]
+    scale: ${MPVM_PROJECTION_REPLICAS:-1}
+    command: ["python", "-m", "app.background", "worker", "--kinds", "analytics", "risk_projection"]

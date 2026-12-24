@@ -2,18 +2,22 @@
 from uuid import UUID
 
 from psycopg import Connection
+from psycopg.types.json import Jsonb
 
 from ..job_settings import TIMING
 from ..persistence.connection import connect
+from ..telemetry import snapshot
 from .jobs import Row
 
 
-def heartbeat(node: UUID, role: str, kinds: list[str] | None = None) -> None:
+def heartbeat(
+    node: UUID, role: str, kinds: list[str] | None = None, *, capacity: dict[str, int] | None = None,
+) -> None:
     with connect() as conn:
         conn.execute("""
-            INSERT INTO runtime_nodes(id,role,kinds) VALUES (%s,%s,%s)
-            ON CONFLICT(id) DO UPDATE SET seen_at=clock_timestamp(),kinds=excluded.kinds
-        """, (node, role, kinds or []))
+            INSERT INTO runtime_nodes(id,role,kinds,metrics) VALUES (%s,%s,%s,%s)
+            ON CONFLICT(id) DO UPDATE SET seen_at=clock_timestamp(),kinds=excluded.kinds,metrics=excluded.metrics
+        """, (node, role, kinds or [], Jsonb({**snapshot(), **(capacity or {})})))
 
 
 def resign(node: UUID) -> None:

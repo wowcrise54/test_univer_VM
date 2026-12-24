@@ -104,19 +104,62 @@ def freeze_selection(operation_id: str, assets: list[str]) -> list[str]:
         return row["worker_assets"]
 
 
-def pending_cards() -> list[dict[str, Any]]:
+def pending_cards(
+    *, cards: int = 2, bulk: int = 1, active: tuple[str, ...] = (), previous: str | None = None,
+) -> list[dict[str, Any]]:
+    """Keep waiting work in Postgres. Cancellation has an independent budget."""
     with connect() as conn:
         return conn.execute("""
-            SELECT o.operation_id, o.kind, o.execution_identity, s.user_id, o.worker_cancel,
-                   j.cancel_requested
-            FROM operations o
-            LEFT JOIN asset_card_build_jobs j ON j.job_id=o.operation_id
-            LEFT JOIN mpvm_personal_sessions s ON s.binding=o.execution_identity
-            WHERE o.execution_identity IS NOT NULL AND (
-                (o.kind='asset_card_build' AND j.status IN ('queued','running','cancelling')) OR
-                (o.kind='asset_card_bulk_refresh' AND o.status IN ('queued','running','cancelling'))
-            ) ORDER BY o.created_at
-        """).fetchall()
+            WITH candidates AS (
+                SELECT o.operation_id, o.kind, o.execution_identity, s.user_id, o.worker_cancel,
+                       j.cancel_requested, o.created_at, o.worker_cancel OR coalesce(j.cancel_requested,false) AS stopping,
+                       o.operation_id=ANY(%s::text[]) AS active
+                FROM operations o
+                LEFT JOIN asset_card_build_jobs j ON j.job_id=o.operation_id
+                LEFT JOIN mpvm_personal_sessions s ON s.binding=o.execution_identity
+                WHERE o.execution_identity IS NOT NULL AND (
+                    (o.kind='asset_card_build' AND j.status IN ('queued','running','cancelling')) OR
+                    (o.kind='asset_card_bulk_refresh' AND o.status IN ('queued','running','cancelling'))
+                )
+            ), by_owner AS (
+                SELECT *, row_number() OVER (
+                    PARTITION BY kind, stopping, execution_identity ORDER BY created_at, operation_id
+                ) AS position FROM candidates
+                WHERE stopping OR (NOT active AND (user_id IS NOT NULL OR execution_identity='service'))
+            ), ranked AS (
+                SELECT *, row_number() OVER (
+                    PARTITION BY kind, stopping ORDER BY active DESC, position,
+                    execution_identity IS NOT DISTINCT FROM %s::text, created_at, operation_id
+                ) AS rank FROM by_owner
+            )
+            SELECT operation_id, kind, execution_identity, user_id, worker_cancel, cancel_requested
+            FROM ranked WHERE rank <= CASE WHEN stopping THEN 32 WHEN kind='asset_card_build' THEN %s ELSE %s END
+            ORDER BY stopping DESC, rank, kind
+        """, (list(active), previous, cards, bulk)).fetchall()
+
+
+def fail_operation(
+    key: str, kind: str, *, message: str = "Ошибка исполнителя. Проверьте результат операции перед повтором.",
+) -> None:
+    """Settle an escaped exception once, without overwriting a committed result."""
+    from .operations import ACTIVE_OPERATION_STATUSES, register_operation
+
+    stamp = now_utc()
+    with connect() as conn:
+        row = conn.execute("""
+            SELECT source_id FROM operations WHERE operation_id=%s AND kind=%s AND status=ANY(%s) FOR UPDATE
+        """, (key, kind, list(ACTIVE_OPERATION_STATUSES))).fetchone()
+        if not row:
+            return
+        if kind == "asset_card_build" and not conn.execute("""
+            UPDATE asset_card_build_jobs SET status='failed', stage='failed', message=%s, finished_at=%s, updated_at=%s
+            WHERE job_id=%s AND status IN ('queued','running','cancelling')
+        """, (message, stamp, stamp, row["source_id"])).rowcount:
+            return
+        register_operation(
+            key, kind=kind, source_id=row["source_id"], status="failed", stage="failed",
+            message=message, finished_at=stamp, _conn=conn,
+        )
 
 
 def cancellations() -> list[dict[str, Any]]:

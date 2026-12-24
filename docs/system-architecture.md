@@ -14,7 +14,7 @@ MP VM Client — операторское web-приложение для раб
 - очередь устранения, SLA, подтверждение результата и покрытие повторными проверками;
 - фоновые операции, автоматизации, диагностику и экспорт.
 
-Приложение рассчитано на single-instance запуск: одна копия backend владеет процессной сессией MP VM, пулами потоков и токенами отмены. Долговечное состояние хранится в PostgreSQL.
+Основной Compose запускает один API, два планировщика, пул локальных исполнителей и по одному исполнителю для MP VM и автоматизаций. Состояние очереди и результаты хранятся в PostgreSQL. [Исполнение заданий и модели чтения](runtime-architecture.md) описывает границы масштабирования и восстановление.
 
 ## Контекст и компоненты
 
@@ -23,9 +23,13 @@ flowchart LR
     Operator[Браузер оператора] -->|HTML, JS, /api/*| API[FastAPI backend]
     API -->|services / repositories| DB[(PostgreSQL)]
     API -->|MpVmClient, OAuth/access token, REST| MPVM[MP VM API]
-    API --> Runner[OperationRunner и фоновые потоки]
+    API -->|Unix socket| Runner[remote-worker]
     Runner --> DB
     Runner --> MPVM
+    Automation[automation-worker] --> DB
+    Automation --> MPVM
+    Scheduler[Планировщики] --> DB
+    Local[Локальные исполнители] --> DB
     API -->|/static и SPA fallback| Operator
 ```
 
@@ -41,11 +45,11 @@ Frontend реализован на React и собирается Vite. Productio
 - [`src/app/useAppData.js`](../src/app/useAppData.js) и [`src/app/providers.jsx`](../src/app/providers.jsx) — server state через TanStack Query, polling состояния системы и операций;
 - [`src/api/client.js`](../src/api/client.js) — единый HTTP-клиент, `X-Request-ID`, обработка `X-Trace-ID`, нормализация ошибок и загрузка файлов.
 
-Состояние системы опрашивается каждые 10 секунд. Сводка операций опрашивается каждые 2 секунды при активных операциях и каждые 15 секунд в спокойном состоянии. Роуты скрываются или блокируются согласно permission-контракту из `navigation.js`, но окончательная авторизация всегда выполняется backend.
+Состояние системы опрашивается каждые 10 секунд. На странице операций события SSE обновляют список и счётчики через TanStack Query. Резервный опрос выполняется каждые 30 секунд. При отсутствии потока клиент опрашивает API каждые 2 секунды во время работы и каждые 15 секунд в покое. Backend проверяет права доступа независимо от навигации браузера.
 
 ### Backend
 
-Backend — FastAPI-приложение, создаваемое фабрикой [`app/factory.py`](../app/factory.py) и конфигурируемое в [`app/main.py`](../app/main.py). `app.main` остаётся главным композиционным модулем: в нём находятся часть HTTP handlers и значительная часть orchestration сканирования, карточек и фоновых jobs.
+Фабрика [app/factory.py](../app/factory.py) создаёт приложение. [app/bootstrap.py](../app/bootstrap.py) управляет ресурсами процесса, [app/wiring.py](../app/wiring.py) связывает зависимости. Точка входа [app/main.py](../app/main.py) регистрирует HTTP-обработчики и сохраняет старые пути импорта.
 
 [`AppContainer`](../app/core/container.py) владеет процессными ресурсами:
 
@@ -55,7 +59,7 @@ Backend — FastAPI-приложение, создаваемое фабрико�
 - семафорами, ограничивающими параллельные запросы к MP VM;
 - процессным кэшем метаданных активов.
 
-Модульные API-срезы находятся в [`app/api`](../app/api), сервисы — в [`app/services`](../app/services), репозитории — в [`app/repositories`](../app/repositories). Часть репозиториев пока делегирует функции большому модулю [`app/db.py`](../app/db.py), поэтому фактическая архитектура является переходной, а не полностью разделённой по доменам.
+В [app/api](../app/api) находятся маршруты, в [app/services](../app/services) — сценарии, в [app/repositories](../app/repositories) — доступ к данным. [app/db.py](../app/db.py) сохраняет совместимые импорты. Архитектурные тесты запрещают обращения к этому фасаду из новых модулей.
 
 ### PostgreSQL
 
@@ -76,11 +80,11 @@ PostgreSQL — источник долговечного локального с
 
 ### Внешняя MP VM
 
-[`MpVmClient`](../app/mpvm_client.py) — совместимый facade к transport/auth слоям в [`app/mpvm`](../app/mpvm). Он выполняет OAuth/access-token авторизацию и REST-вызовы для asset grid, scanner tasks/runs/jobs, групп активов, дерева и метаданных активов, уязвимостей, паспортов и операций удаления.
+[MpVmClient](../app/mpvm/client.py) объединяет API инвентаризации, дерева активов, задач сканирования и удаления. Реализации используют общий транспорт, аутентификацию и лимит запросов. Старый путь [app/mpvm_client.py](../app/mpvm_client.py) сохраняется для совместимости.
 
 HTTP session имеет явный timeout и retry adapter: до трёх повторов для connect/read/status ошибок, backoff `0.8`, статусы `429`, `500`, `502`, `503`, `504`, только идемпотентные методы `GET`, `HEAD`, `OPTIONS` (`app/mpvm/transport.py`). Мутации (`POST`, `PUT`, `DELETE`) transport не повторяет: их повтор возможен только на уровне workflow, где есть ключ идемпотентности и сохранённый прогресс. Проверка TLS включена по умолчанию и управляется конфигурацией соединения.
 
-Сессия MP VM является общей процессной сессией backend, а не отдельной сессией каждого пользователя приложения. Она может быть создана из `MPVM_*` переменных при старте или через `/api/session/connect`.
+Для ручных операций используется личное подключение пользователя, привязанное к учётной записи и серверу MP VM. Автоматизации и плановая синхронизация используют сервисное подключение. В очереди хранится идентификатор привязки, данные доступа в задания не записываются.
 
 ## Основные потоки
 
@@ -156,36 +160,19 @@ SLA policy хранится в PostgreSQL. Просроченные risk accepta
 | Automation | `/api/automations/*`, `/api/notifications/*` | runbooks, schedules, runs и уведомления |
 | Прочее | `/api/asset-groups/*`, compliance/report, import/export, diagnostics | группы, отчёты, CSV и диагностика |
 
-Pydantic DTO для legacy handlers собраны в [`app/api/schemas.py`](../app/api/schemas.py); модульные routers определяют часть DTO рядом с handlers.
+Совместные модели команд HTTP и исполнителей описаны в [app/contracts.py](../app/contracts.py). [app/api/schemas.py](../app/api/schemas.py) экспортирует их под прежними именами и хранит модели, которые нужны только HTTP-слою.
 
 ### Аутентификация и трассировка
 
-Публичны только login, bootstrap status и health. Остальные `/api/*` запросы требуют cookie-сессию приложения, после чего middleware сопоставляет method/path с permission и выполняет RBAC-проверку. Небезопасные cross-site запросы отклоняются по `Sec-Fetch-Site`.
+Вход, статус первичной настройки и проверки работоспособности доступны без сессии. Эндпоинт метрик отдельно требует Bearer-токен. Остальные маршруты API используют сессию приложения и проверяют разрешения на backend. Небезопасные межсайтовые запросы отклоняются по `Sec-Fetch-Site`.
 
 Diagnostic middleware назначает или принимает `X-Request-ID` и `X-Trace-ID`, добавляет их в ответ вместе с `Server-Timing` и пишет структурированные события. Frontend сохраняет trace ID и включает его в операторское сообщение об ошибке.
 
 ## Фоновые задачи и долговечность
 
-`OperationRunner` создаёт именованные `ThreadPoolExecutor` по требованию и хранит cooperative cancellation events в памяти процесса. Основные очереди:
+Локальные задания и зависимости хранятся в `runtime_jobs`, события изменений — в `runtime_outbox`. Планировщик управляет арендой, восстановлением и периодической постановкой заданий. Исполнители забирают свободные записи через `FOR UPDATE SKIP LOCKED`.
 
-- `scan-postprocess`;
-- `docker-group-cleanup`;
-- `vm-workflow`;
-- `asset-card-bulk-refresh`;
-- `automation-run` и `automation-scheduler`;
-- дополнительная одиночная очередь `maintenance`, не имеющая отдельного worker limit.
-
-Внутри jobs используются дополнительные ограниченные пулы для MP VM requests, target resolution, asset processing и passport details. Общий `BoundedSemaphore` ограничивает суммарное число фоновых MP VM запросов.
-
-PostgreSQL хранит status, stage, progress, request/result и ошибки. После рестарта:
-
-- активные asset-card build jobs и passport-detail jobs переводятся в interrupted;
-- leases scan postprocess освобождаются, незавершённые items возвращаются в очередь, а resumable runs запускаются повторно при наличии MP VM session;
-- ожидающие cleanup временных задач и Docker-групп возобновляются;
-- автоматизации и VM workflows имеют собственную логику resume;
-- in-memory futures, clients, caches и cancellation events не переживают рестарт.
-
-Это не внешняя очередь сообщений: выполнение зависит от живого backend-процесса, а PostgreSQL обеспечивает фиксацию состояния и ограниченное восстановление.
+`OperationRunner` управляет ограниченными пулами потоков и сигналами отмены внутри процесса. После перезапуска внешний исполнитель повторно проверяет права, привязку сессии и сохранённое состояние операций. Для плановой синхронизации, личных заданий и временных ресурсов правила восстановления различаются. Они приведены в [описании фоновых процессов](ARCHITECTURE.md) и [руководстве по исполнению заданий](runtime-architecture.md).
 
 ## Отказы и защитные механизмы
 
@@ -214,21 +201,23 @@ PostgreSQL хранит status, stage, progress, request/result и ошибки.
 
 ## Границы развертывания
 
-- Поддерживаемая Compose-топология — контейнер приложения и PostgreSQL 16; MP VM остаётся внешней системой.
-- Backend одновременно обслуживает API, static frontend и фоновые потоки.
-- Процессные session/cancellation/cache ресурсы не координируются между несколькими backend replicas. Горизонтальный запуск без отдельной координации не соответствует текущей модели.
+- Основной Compose включает API, PostgreSQL 16, планировщики и исполнителей. MP VM остаётся внешней системой.
+- FastAPI обслуживает HTTP и статические файлы. При отдельном запуске без внешних исполнителей доступен встроенный режим.
+- Можно увеличивать число локальных исполнителей. API и каждая роль удалённого исполнения сохраняют по одному активному экземпляру.
 - PostgreSQL volume долговечен; директории `exports` и `output` подключаются с host в контейнер приложения.
 - Изменение major-версии PostgreSQL требует явной миграции данных и не выполняется Compose автоматически.
 
 ## Карта исходников
 
-- [`app/main.py`](../app/main.py) — composition root, legacy API и основные orchestration pipelines.
+- [`app/main.py`](../app/main.py) — HTTP-приложение и слой совместимости.
+- [`app/bootstrap.py`](../app/bootstrap.py) и [`app/wiring.py`](../app/wiring.py) — жизненный цикл и связывание зависимостей.
 - [`app/factory.py`](../app/factory.py) — создание FastAPI, middleware и static mount.
 - [`app/core`](../app/core) — settings, container и runtime executors.
 - [`app/api`](../app/api) — модульные routers и DTO.
 - [`app/services`](../app/services) — application services и VM workflow orchestration.
 - [`app/repositories`](../app/repositories) — граница persistence и доменные SQL-репозитории.
-- [`app/db.py`](../app/db.py) — legacy persistence facade, schema bootstrap и операции PostgreSQL.
+- [`app/db.py`](../app/db.py) — совместимые импорты доступа к данным.
+- [`app/persistence`](../app/persistence) — инициализация схемы и управление соединениями PostgreSQL.
 - [`app/mpvm_client.py`](../app/mpvm_client.py), [`app/mpvm`](../app/mpvm) — facade, transport и auth MP VM.
 - [`src`](../src) — React frontend.
 - [`migrations`](../migrations) — Alembic migrations.

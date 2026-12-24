@@ -4,15 +4,14 @@ import os
 import time
 from typing import TYPE_CHECKING
 
-from fastapi import HTTPException
-
 from ..core.ports import Provider, ServicesMpvmSessionPorts, unbound
-from ..mpvm_client import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
+from ..domain.errors import Conflict
+from ..mpvm.client_base import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
 from ..mpvm_identity import current
 from . import personal_sessions
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
 
 
 ports: Provider[ServicesMpvmSessionPorts] = unbound
@@ -129,5 +128,5 @@ def require_mpvm() -> tuple[MpVmClient, str]:
         return deps.MpVmClient(auth), auth.access_token
     deps.mpvm_session_connected()
     if not deps.SESSION.client or not deps.SESSION.access_token:
-        raise HTTPException(status_code=409, detail="MP VM connection is not configured. Connect first.")
+        raise Conflict("MP VM connection is not configured. Connect first.")
     return deps.SESSION.client, deps.SESSION.access_token

@@ -40,7 +40,7 @@ CHANNEL_FILES = {
     "frontend": "frontend.jsonl",
     "payloads": "debug-payloads.jsonl",
 }
-CONTEXT_FIELDS = ("trace_id", "request_id", "job_id", "asset_id", "stage")
+CONTEXT_FIELDS = ("trace_id", "request_id", "operation_id", "workflow_id", "job_id", "step_id", "asset_id", "stage")
 SENSITIVE_KEY_PARTS = (
     "access_token",
     "accesstoken",
@@ -108,6 +108,9 @@ _stage = contextvars.ContextVar("diagnostic_stage", default=None)
 _CONTEXT_VARS = {
     "trace_id": _trace_id,
     "request_id": _request_id,
+    "operation_id": contextvars.ContextVar("diagnostic_operation_id", default=None),
+    "workflow_id": contextvars.ContextVar("diagnostic_workflow_id", default=None),
+    "step_id": contextvars.ContextVar("diagnostic_step_id", default=None),
     "job_id": _job_id,
     "asset_id": _asset_id,
     "stage": _stage,

@@ -55,3 +55,20 @@ def test_recovery_between_periodic_ticks(test_db):
     assert job["id"] == retry["id"]
     assert not jobs.settle(job)
     assert jobs.settle(retry)
+
+
+def test_embedded_health_does_not_require_external_executors(test_db, monkeypatch):
+    from app.services.job_runtime import job_alerts, worker_status
+
+    monkeypatch.delenv("MPVM_EXTERNAL_WORKERS", raising=False)
+    monkeypatch.delenv("MPVM_EXTERNAL_EXECUTION", raising=False)
+    leader = uuid4()
+    runtime_nodes.heartbeat(leader, "scheduler")
+    runtime_nodes.heartbeat(uuid4(), "worker")
+    scheduler_step(leader)
+    assert job_alerts(set())["unavailable"] == {}
+    assert worker_status(True)["state"] == "ok"
+    monkeypatch.setenv("MPVM_EXTERNAL_WORKERS", "1")
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    assert worker_status(True)["state"] == "degraded"
+    assert job_alerts(set())["unavailable"] == {"remote-worker": "down", "automation-worker": "down"}

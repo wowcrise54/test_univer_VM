@@ -170,3 +170,28 @@ def test_refresh_without_password_or_replaying_mutations(users, monkeypatch):
         assert len(calls) == 4
     finally:
         current.reset(handle)
+
+
+def test_owner_cursor_rotates_without_loading_sessions_beyond_capacity(users):
+    (a, first), (b, second) = users
+    login(first, "alpha")
+    login(second, "beta")
+    for owner in [a, b]:
+        handle = current.set(Principal(owner))
+        try:
+            main.require_mpvm()
+            postprocess.create_scan_postprocess_run(
+                f"waiting-{owner}", mp_task_id=f"task-{owner}", started_from="2026-01-01", options={},
+            )
+        finally:
+            current.reset(handle)
+    order = []
+    cursor = 0
+    for expected in [a, b, a]:
+        before = len(order)
+        cursor = sessions.resume_personal(
+            lambda: order.append(current.get().user_id), after=cursor, has_capacity=lambda start=before: len(order) == start,
+        )
+        assert order[-1] == expected
+        assert current.get() is None
+    assert order == [a, b, a]

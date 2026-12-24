@@ -485,8 +485,9 @@ def test_monitor_reports_child_progress_then_reconciles_terminal_operations():
         {"operation_id": "op-2", "status": "completed", "progress_percent": 50},
     ]
 
-    with patch.object(service, "_operation", side_effect=operations), patch.object(service, "_reconcile") as reconcile:
+    with patch.object(service, "read_children", return_value=operations) as read, patch.object(service, "_reconcile") as reconcile:
         service._monitor("wf-monitor", ["op-1", "op-2"], token)
+        read.assert_called_once_with(["op-1", "op-2"])
 
     step_update = repository.update_step.call_args.kwargs
     assert step_update["progress_percent"] == 75
@@ -509,6 +510,7 @@ def test_run_persists_a_rejected_scan_start_as_failed():
     }
     repository.get.return_value = workflow
     service = VmWorkflowService(repository, runner, remediation=object())
+    repository.update_run.return_value = {**workflow, "status": "running"}
     service.scan_starter = lambda *_args: {"status": "error", "error": "task unavailable"}
 
     service._run("wf-start-error", monitor_only=False)

@@ -1,0 +1,45 @@
+# Optional overlay. Supply both secrets via the environment or an untracked .env.
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./observability/collector.yml:/etc/otelcol-contrib/config.yaml:ro
+    secrets: [metrics_bearer]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - mpvm_prometheus:/prometheus
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=7d"]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - "127.0.0.1:${MPVM_GRAFANA_PORT:-13000}:3000"
+    volumes:
+      - ./observability/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/dashboards:/var/lib/mpvm-dashboards:ro
+      - mpvm_grafana:/var/lib/grafana
+    secrets: [grafana_admin]
+    restart: unless-stopped
+
+secrets:
+  metrics_bearer:
+    environment: MPVM_METRICS_TOKEN
+  grafana_admin:
+    environment: MPVM_GRAFANA_ADMIN_PASSWORD
+volumes:
+  mpvm_prometheus:
+  mpvm_grafana:

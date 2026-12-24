@@ -266,6 +266,7 @@ describe("VulnerabilityPassportsPanel read-only view", () => {
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(api).toHaveBeenCalledWith(
       expect.stringContaining("/api/vulnerability-passports/local?"),
+      { signal: expect.any(AbortSignal) },
     );
   });
 

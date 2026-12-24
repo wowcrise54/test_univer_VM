@@ -109,7 +109,7 @@ def bind_ports(runtime: Application) -> None:
     api_session.ports = lambda: ports.ApiSessionPorts(
         state=runtime.state,
         mpvm_session_connected=services_mpvm_session.mpvm_session_connected,
-        MpVmClient=mpvm_client.MpVmClient,
+        MpVmClient=runtime.CONTAINER.client_factory or mpvm_client.MpVmClient,
         require_mpvm=services_mpvm_session.require_mpvm,
         resume_connected_workflows=runtime.resume_connected_workflows,
         SESSION=runtime.SESSION,
@@ -162,7 +162,7 @@ def bind_ports(runtime: Application) -> None:
         DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS=runtime.DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS,
         DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS=runtime.DOCKER_DYNAMIC_GROUP_SETTLE_SECONDS,
         DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS=runtime.DOCKER_DYNAMIC_GROUP_TIMEOUT_SECONDS,
-        MpVmClient=mpvm_client.MpVmClient,
+        MpVmClient=runtime.CONTAINER.client_factory or mpvm_client.MpVmClient,
         schedule_scan_docker_group_cleanup=services_docker_scan_groups.schedule_scan_docker_group_cleanup,
     )
     services_mpvm_session.ports = lambda: ports.ServicesMpvmSessionPorts(
@@ -172,7 +172,7 @@ def bind_ports(runtime: Application) -> None:
         MPVM_ENV_CONNECT_BACKOFF_SECONDS=runtime.MPVM_ENV_CONNECT_BACKOFF_SECONDS,
         MPVM_ENV_CONNECT_LOCK=runtime.MPVM_ENV_CONNECT_LOCK,
         mpvm_session_connected=services_mpvm_session.mpvm_session_connected,
-        MpVmClient=mpvm_client.MpVmClient,
+        MpVmClient=runtime.CONTAINER.client_factory or mpvm_client.MpVmClient,
         SESSION=runtime.SESSION,
     )
     services_passport_refresh.ports = lambda: ports.ServicesPassportRefreshPorts(
@@ -184,7 +184,7 @@ def bind_ports(runtime: Application) -> None:
         cancel_asset_card_build_job=api_asset_cards.cancel_asset_card_build_job,
         capture_vulnerability_snapshot=services_vulnerability_snapshots.capture_vulnerability_snapshot,
         CONTAINER=runtime.CONTAINER,
-        MpVmClient=mpvm_client.MpVmClient,
+        MpVmClient=runtime.CONTAINER.client_factory or mpvm_client.MpVmClient,
         query_scanned_asset_records=mpvm_scan_results.query_scanned_asset_records,
         register_asset_card_build_job=services_asset_card_build_jobs.register_asset_card_build_job,
         remember_docker_scan_finished_at=services_docker_scan_groups.remember_docker_scan_finished_at,
@@ -225,7 +225,7 @@ def bind_ports(runtime: Application) -> None:
         BACKGROUND_REQUEST_SEMAPHORE=runtime.BACKGROUND_REQUEST_SEMAPHORE,
         CONTAINER=runtime.CONTAINER,
         fetch_asset_grid_records=mpvm_scan_results.fetch_asset_grid_records,
-        MpVmClient=mpvm_client.MpVmClient,
+        MpVmClient=runtime.CONTAINER.client_factory or mpvm_client.MpVmClient,
         PASSPORT_DETAIL_DB_BATCH_SIZE=runtime.PASSPORT_DETAIL_DB_BATCH_SIZE,
         PASSPORT_DETAIL_TTL_HOURS=runtime.PASSPORT_DETAIL_TTL_HOURS,
         PASSPORT_DETAIL_WORKERS=runtime.PASSPORT_DETAIL_WORKERS,

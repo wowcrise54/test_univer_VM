@@ -8,13 +8,14 @@ from typing import Any
 
 import psycopg.errors
 
+from ..domain.workflows import ACTIVE as ACTIVE
+from ..domain.workflows import TERMINAL as TERMINAL
+from ..domain.workflows import predecessors
 from ..mpvm_identity import binding
 from ..mpvm_identity import current as current_principal
 from ..persistence import connection
 from .summary_revisions import revision
 
-ACTIVE = {"queued", "running", "cancelling"}
-TERMINAL = {"completed", "completed_with_errors", "failed", "cancelled"}
 STEP_KEYS = {
     "scan": ("validation", "scan", "postprocess", "reconcile"),
     "verification": ("targets", "scan", "postprocess", "reconcile"),
@@ -155,11 +156,13 @@ class VmWorkflowRepository:
         result["can_retry"] = result["status"] in {"failed", "completed_with_errors", "cancelled"}
         return result
 
-    def active(self) -> builtins.list[dict[str, Any]]:
+    def active(self, *, limit: int | None = None, exclude: tuple[str, ...] = ()) -> builtins.list[dict[str, Any]]:
         with connection.connect() as conn:
             rows = conn.execute(
-                "SELECT workflow_id FROM vm_workflow_runs WHERE execution_identity=%s AND status IN ('queued','running','cancelling') ORDER BY created_at",
-                (binding(),),
+                """SELECT workflow_id FROM vm_workflow_runs WHERE execution_identity=%s
+                   AND status IN ('queued','running','cancelling') AND NOT workflow_id::text=ANY(%s::text[])
+                   ORDER BY cancel_requested DESC, created_at, workflow_id LIMIT %s""",
+                (binding(), list(exclude), limit),
             ).fetchall()
         return [item for row in rows if (item := self.get(str(row["workflow_id"]))) is not None]
 
@@ -189,7 +192,10 @@ class VmWorkflowRepository:
             assignments.append("finished_at=COALESCE(finished_at,NOW())")
         assignments.append("updated_at=NOW()")
         with connection.connect() as conn:
-            conn.execute(f"UPDATE vm_workflow_runs SET {','.join(assignments)} WHERE workflow_id=%s", (*params, workflow_id))
+            conn.execute(
+                f"UPDATE vm_workflow_runs SET {','.join(assignments)} WHERE workflow_id=%s AND status=ANY(%s)",
+                (*params, workflow_id, predecessors(status)),
+            )
         return self.get(workflow_id)
 
     def update_step(self, workflow_id: str, step_key: str, **values: Any) -> None:
@@ -207,8 +213,10 @@ class VmWorkflowRepository:
         assignments.append("updated_at=NOW()")
         with connection.connect() as conn:
             conn.execute(
-                f"UPDATE vm_workflow_steps SET {','.join(assignments)} WHERE workflow_id=%s AND step_key=%s",
-                (*params, workflow_id, step_key),
+                f"""UPDATE vm_workflow_steps SET {','.join(assignments)} WHERE workflow_id=%s AND step_key=%s
+                    AND EXISTS (SELECT FROM vm_workflow_runs r WHERE r.workflow_id=vm_workflow_steps.workflow_id
+                        AND r.status=ANY(%s) FOR SHARE)""",
+                (*params, workflow_id, step_key, sorted(ACTIVE)),
             )
 
     def request_cancel(self, workflow_id: str) -> dict[str, Any] | None:

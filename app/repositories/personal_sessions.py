@@ -43,7 +43,7 @@ def rotate(user_id: int, previous: UUID, version: UUID, ciphertext: bytes) -> bo
         """, (version, ciphertext, user_id, previous)).rowcount)
 
 
-def pending_owners(*, cleanup: bool = False) -> list[int]:
+def pending_owners(*, cleanup: bool = False, after: int = 0, limit: int | None = None) -> list[int]:
     with connect() as conn:
         return [r["user_id"] for r in conn.execute("""
             SELECT user_id FROM mpvm_personal_sessions s WHERE EXISTS (
@@ -60,7 +60,8 @@ def pending_owners(*, cleanup: bool = False) -> list[int]:
                     OR (r.options_json::jsonb #>> '{docker_dynamic_group,cleanup_after}' IS NOT NULL
                         AND r.options_json::jsonb #>> '{docker_dynamic_group,removed_at}' IS NULL))
             ))
-        """, (cleanup,)).fetchall()]
+            ORDER BY (s.user_id<=%s),s.user_id LIMIT %s
+        """, (cleanup, after, limit)).fetchall()]
 
 
 def pause_scan(run_id: str, worker_id: str) -> None:

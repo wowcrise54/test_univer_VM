@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ..mpvm_client import extract_uuid
 from .common import (
     as_dict,
     clean_text,
@@ -13,6 +12,7 @@ from .common import (
     number_or_none,
     number_or_zero,
 )
+from .export_csv import extract_uuid
 
 ASSET_CARD_STAGE_PROGRESS = {
     "queued": 0,

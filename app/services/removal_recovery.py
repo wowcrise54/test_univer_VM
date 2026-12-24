@@ -4,7 +4,7 @@ from threading import Event
 from typing import Any
 
 from ..diagnostics import log_exception
-from ..mpvm_client import parse_asset_removal_operation
+from ..mpvm.task_status import parse_asset_removal_operation
 from ..mpvm_identity import Principal, current
 from ..repositories import execution
 from ..repositories import external_operations as journal

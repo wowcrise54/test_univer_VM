@@ -162,6 +162,32 @@ def rbac_matrix(migrated_db):
     return {"clients": clients, "permissions": permissions}
 
 
+def test_progress_stream_and_scoped_run_enforce_permissions(rbac_matrix, monkeypatch):
+    from app.api import operations
+    from app.repositories.scan_tasks import postprocess
+    from app.services.operation_progress import current_progress
+
+    clients = rbac_matrix["clients"]
+    path = "/api/operations/events/progress"
+    assert clients["none"].get(path).status_code == 403
+
+    async def once(authorized, disconnected):
+        assert await authorized()
+        assert not await disconnected()
+        yield "event: progress\ndata: {}\n\n"
+
+    monkeypatch.setattr(operations, "progress_events", once)
+    response = clients["viewer"].get(path)
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
+    assert "event: progress" in response.text
+    assert current_progress()["active"] >= 0
+    postprocess.create_scan_postprocess_run("pinned-run", mp_task_id="task", started_from="2026-01-01", options={})
+    route = "/api/scanner-tasks/{}/postprocess-runs/pinned-run"
+    assert clients["none"].get(route.format("task")).status_code == 403
+    assert clients["admin"].get(route.format("other")).status_code == 404
+    assert clients["admin"].get(route.format("task")).json()["run_id"] == "pinned-run"
+
+
 def test_removal_evidence_requires_asset_access(rbac_matrix, monkeypatch):
     from app.repositories import external_operations
 
@@ -291,6 +317,7 @@ def test_job_activity(rbac_matrix, monkeypatch):
     from app.automations.repository import AutomationRepository
     from app.repositories import operations, runtime_nodes
 
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
     admin = rbac_matrix["clients"]["admin"]
     node = uuid4()
     runtime_nodes.heartbeat(node, "remote-worker")

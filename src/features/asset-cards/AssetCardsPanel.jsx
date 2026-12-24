@@ -1,5 +1,5 @@
 import { messageLabel } from "../../shared/labels.js";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, createIdempotencyKey } from "../../api/client.js";
 import { formatCount, splitTokens } from "../../shared/format.js";
 import {
@@ -27,25 +27,19 @@ import { TaskPostprocessPanel } from "../tasks/TaskPostprocessPanel.jsx";
 import { AssetCardTable } from "./AssetCardTable.jsx";
 import { clampNumber, formatDateTime } from "../../shared/values.js";
 
-const ACTIVE_ASSET_CARD_JOB_STATUSES = new Set([
-  "queued",
-  "running",
-  "cancelling",
-]);
-
-const ACTIVE_SCAN_POSTPROCESS_STATUSES = new Set([
-  "monitoring",
-  "resolving",
-  "processing",
-  "waiting",
-]);
-
-const ACTIVE_BULK_REFRESH_STATUSES = new Set([
-  "queued",
-  "running",
-  "cancelling",
-  "recovering",
-]);
+import {
+  ACTIVE_ASSET_CARD_JOB_STATUSES,
+  ACTIVE_BULK_REFRESH_STATUSES,
+  ACTIVE_SCAN_POSTPROCESS_STATUSES,
+  useAssetCardProgress,
+} from "./useAssetCardProgress.js";
+import { useLocalCards } from "./useLocalCards.js";
+import {
+  batchCommand,
+  buildCommand,
+  bulkCommand,
+  refreshCommand,
+} from "./assetCommands.ts";
 
 export function AssetCardsPanel({
   defaults,
@@ -73,7 +67,6 @@ export function AssetCardsPanel({
     save_to_db: true,
   });
   const [candidates, setCandidates] = useState([]);
-  const [cards, setCards] = useState([]);
   const [selectedCard, setSelectedCard] = useState(null);
   const [candidateSearch, setCandidateSearch] = useState("");
   const [cardSearch, setCardSearch] = useState("");
@@ -83,11 +76,6 @@ export function AssetCardsPanel({
   const [assetPassportDetail, setAssetPassportDetail] = useState(null);
   const [assetPassportError, setAssetPassportError] = useState("");
   const [assetPassportWindowOpen, setAssetPassportWindowOpen] = useState(false);
-  const [assetCardJob, setAssetCardJob] = useState(null);
-  const [assetCardBatchJobs, setAssetCardBatchJobs] = useState([]);
-  const [assetRefreshRun, setAssetRefreshRun] = useState(null);
-  const [assetBulkRefreshOperation, setAssetBulkRefreshOperation] =
-    useState(null);
   const [assetRefreshTemplates, setAssetRefreshTemplates] = useState([]);
   const [selectedRefreshTemplateId, setSelectedRefreshTemplateId] =
     useState("");
@@ -103,20 +91,29 @@ export function AssetCardsPanel({
   const canBuildAssetCards = permissions.has("asset_cards.build");
   const canManageAssetCards = permissions.has("asset_cards.manage");
 
-  const refreshLocalCards = useCallback(
-    async (sorting = cardSort) => {
-      const params = new URLSearchParams({
-        limit: String(clampNumber(form.asset_limit, 1000, 1, 50000)),
-      });
-      if (cardSearch.trim()) params.set("q", cardSearch.trim());
-      params.set("sort_by", sorting.key);
-      params.set("sort_dir", sorting.direction);
-      const result = await api(`/api/asset-cards/local?${params.toString()}`);
-      setCards(result.rows || []);
-      return result;
-    },
-    [cardSearch, cardSort, form.asset_limit],
+  const { cards, setCards, refreshLocalCards } = useLocalCards(
+    currentUser,
+    cardSearch,
+    form.asset_limit,
+    cardSort,
   );
+  const {
+    assetCardJob,
+    setAssetCardJob,
+    assetCardBatchJobs,
+    setAssetCardBatchJobs,
+    assetRefreshRun,
+    setAssetRefreshRun,
+    assetBulkRefreshOperation,
+    setAssetBulkRefreshOperation,
+  } = useAssetCardProgress({
+    refreshLocalCards,
+    showAlert,
+    openCard: (card) => {
+      setSelectedCard(card);
+      setAssetWindowOpen(true);
+    },
+  });
 
   useEffect(() => {
     if (!defaults) return;
@@ -151,7 +148,7 @@ export function AssetCardsPanel({
     ]).then(([activeRequest, templatesRequest]) => {
       if (!alive) return;
       if (activeRequest.status === "fulfilled" && activeRequest.value.job) {
-        setAssetCardJob(activeRequest.value.job);
+        setAssetCardJob((current) => current ?? activeRequest.value.job);
       }
       if (templatesRequest.status === "rejected") {
         const error = templatesRequest.reason;
@@ -171,219 +168,7 @@ export function AssetCardsPanel({
     return () => {
       alive = false;
     };
-  }, [showAlert]);
-
-  useEffect(() => {
-    if (
-      !assetCardJob?.job_id ||
-      !ACTIVE_ASSET_CARD_JOB_STATUSES.has(assetCardJob.status)
-    )
-      return undefined;
-    let alive = true;
-    let timerId;
-    const poll = async () => {
-      try {
-        const nextJob = await api(
-          `/api/asset-cards/build-jobs/${encodeURIComponent(assetCardJob.job_id)}`,
-        );
-        if (!alive) return;
-        setAssetCardJob(nextJob);
-        if (ACTIVE_ASSET_CARD_JOB_STATUSES.has(nextJob.status)) {
-          timerId = window.setTimeout(poll, 1000);
-          return;
-        }
-        if (nextJob.status === "completed") {
-          const [card] = await Promise.all([
-            api(
-              `/api/asset-cards/${encodeURIComponent(nextJob.asset_id)}/summary`,
-            ),
-            refreshLocalCards(),
-          ]);
-          if (!alive) return;
-          setSelectedCard(card);
-          setAssetWindowOpen(true);
-          showAlert(
-            `Карточка актива ${card.display_name || card.asset_id} собрана.`,
-            "success",
-          );
-        } else {
-          showAlert(
-            `Сборка карточки завершена со статусом «${assetCardJobStatusLabel(nextJob.status)}».`,
-            nextJob.status === "failed" ? "error" : "info",
-          );
-        }
-      } catch (_error) {
-        if (alive) timerId = window.setTimeout(poll, 3000);
-      }
-    };
-    timerId = window.setTimeout(poll, 500);
-    return () => {
-      alive = false;
-      window.clearTimeout(timerId);
-    };
-  }, [
-    assetCardJob?.job_id,
-    assetCardJob?.status,
-    refreshLocalCards,
-    showAlert,
-  ]);
-
-  useEffect(() => {
-    const activeJobs = assetCardBatchJobs.filter(
-      (job) => job.job_id && ACTIVE_ASSET_CARD_JOB_STATUSES.has(job.status),
-    );
-    if (!activeJobs.length) return undefined;
-    let alive = true;
-    let timerId;
-    const poll = async () => {
-      const settled = await Promise.allSettled(
-        activeJobs.map((job) =>
-          api(`/api/asset-cards/build-jobs/${encodeURIComponent(job.job_id)}`),
-        ),
-      );
-      if (!alive) return;
-      const updates = new Map();
-      settled.forEach((result, index) => {
-        if (result.status === "fulfilled") {
-          updates.set(activeJobs[index].job_id, result.value);
-        }
-      });
-      const nextJobs = assetCardBatchJobs.map(
-        (job) => updates.get(job.job_id) || job,
-      );
-      setAssetCardBatchJobs(nextJobs);
-      const stillActive = nextJobs.some((job) =>
-        ACTIVE_ASSET_CARD_JOB_STATUSES.has(job.status),
-      );
-      if (stillActive) {
-        timerId = window.setTimeout(poll, 1000);
-        return;
-      }
-      await refreshLocalCards();
-      if (!alive) return;
-      const completed = nextJobs.filter(
-        (job) => job.status === "completed",
-      ).length;
-      showAlert(
-        `Пакетная сборка завершена: ${formatCount(completed)} из ${formatCount(nextJobs.length)} карточек сохранено.`,
-        completed === nextJobs.length ? "success" : "error",
-      );
-    };
-    timerId = window.setTimeout(poll, 500);
-    return () => {
-      alive = false;
-      window.clearTimeout(timerId);
-    };
-  }, [assetCardBatchJobs, refreshLocalCards, showAlert]);
-
-  useEffect(() => {
-    if (
-      !assetRefreshRun?.mp_task_id ||
-      !ACTIVE_SCAN_POSTPROCESS_STATUSES.has(assetRefreshRun.status)
-    )
-      return undefined;
-    let alive = true;
-    let timerId;
-    const poll = async () => {
-      try {
-        const nextRun = await api(
-          `/api/scanner-tasks/${encodeURIComponent(assetRefreshRun.mp_task_id)}/postprocess-runs/latest`,
-        );
-        if (!alive) return;
-        if (ACTIVE_SCAN_POSTPROCESS_STATUSES.has(nextRun.status)) {
-          setAssetRefreshRun(nextRun);
-          timerId = window.setTimeout(poll, 3000);
-          return;
-        }
-        const refreshed = await refreshLocalCards();
-        if (!alive) return;
-        const completedAssetId = (nextRun.items || []).find(
-          (item) => item.status === "completed",
-        )?.asset_id;
-        const nextCardSummary =
-          (refreshed.rows || []).find(
-            (item) => item.asset_id === completedAssetId,
-          ) ||
-          (refreshed.rows || []).find(
-            (item) => item.ip_address === nextRun.options?.refresh_target_ip,
-          );
-        if (nextRun.status === "completed" && nextCardSummary?.asset_id) {
-          const card = await api(
-            `/api/asset-cards/${encodeURIComponent(nextCardSummary.asset_id)}/summary`,
-          );
-          if (!alive) return;
-          setSelectedCard(card);
-          setAssetWindowOpen(true);
-          showAlert(
-            `Карточка ${card.display_name || card.asset_id} обновлена после повторного сканирования IP.`,
-            "success",
-          );
-        } else {
-          showAlert(
-            nextRun.message ||
-              "Повторное сканирование карточки завершилось с ошибками.",
-            "error",
-          );
-        }
-        if (alive) setAssetRefreshRun(nextRun);
-      } catch (_error) {
-        if (alive) timerId = window.setTimeout(poll, 5000);
-      }
-    };
-    timerId = window.setTimeout(poll, 1000);
-    return () => {
-      alive = false;
-      window.clearTimeout(timerId);
-    };
-  }, [
-    assetRefreshRun?.mp_task_id,
-    assetRefreshRun?.status,
-    refreshLocalCards,
-    showAlert,
-  ]);
-
-  useEffect(() => {
-    if (
-      !assetBulkRefreshOperation?.operation_id ||
-      !ACTIVE_BULK_REFRESH_STATUSES.has(assetBulkRefreshOperation.status)
-    )
-      return undefined;
-    let alive = true;
-    let timerId;
-    const poll = async () => {
-      try {
-        const nextOperation = await api(
-          `/api/operations/${encodeURIComponent(assetBulkRefreshOperation.operation_id)}`,
-        );
-        if (!alive) return;
-        setAssetBulkRefreshOperation(nextOperation);
-        if (ACTIVE_BULK_REFRESH_STATUSES.has(nextOperation.status)) {
-          timerId = window.setTimeout(poll, 3000);
-          return;
-        }
-        await refreshLocalCards();
-        if (!alive) return;
-        const result = nextOperation.result || {};
-        showAlert(
-          nextOperation.message ||
-            `Массовое обновление завершено: ${formatCount(result.completed_count)} из ${formatCount(result.selected_count)}.`,
-          nextOperation.status === "completed" ? "success" : "error",
-        );
-      } catch (_error) {
-        if (alive) timerId = window.setTimeout(poll, 5000);
-      }
-    };
-    timerId = window.setTimeout(poll, 1000);
-    return () => {
-      alive = false;
-      window.clearTimeout(timerId);
-    };
-  }, [
-    assetBulkRefreshOperation?.operation_id,
-    assetBulkRefreshOperation?.status,
-    refreshLocalCards,
-    showAlert,
-  ]);
+  }, [setAssetCardJob]);
 
   const update = (key, value) =>
     setForm((current) => ({ ...current, [key]: value }));
@@ -440,26 +225,7 @@ export function AssetCardsPanel({
       const assetId = form.selected_asset_id.trim();
       if (!assetId)
         throw new Error("Введите asset_id или выберите актив из списка.");
-      const payload = {
-        asset_id: assetId,
-        timeline_timestamp: form.timeline_timestamp
-          ? Number(form.timeline_timestamp)
-          : null,
-        limit_per_collection: clampNumber(
-          form.limit_per_collection,
-          5000,
-          1,
-          5000,
-        ),
-        max_items_per_collection: clampNumber(
-          form.max_items_per_collection,
-          5000,
-          1,
-          50000,
-        ),
-        max_depth: clampNumber(form.max_depth, 64, 0, 64),
-        docker_vulnerability_pdql: form.docker_vulnerability_pdql,
-      };
+      const payload = buildCommand(assetId, form);
       if (form.save_to_db) {
         const result = await api("/api/asset-cards/build-jobs", {
           method: "POST",
@@ -515,26 +281,7 @@ export function AssetCardsPanel({
         headers: {
           "X-Idempotency-Key": createIdempotencyKey("asset-card-batch"),
         },
-        body: JSON.stringify({
-          asset_ids: batchAssetIds,
-          timeline_timestamp: form.timeline_timestamp
-            ? Number(form.timeline_timestamp)
-            : null,
-          limit_per_collection: clampNumber(
-            form.limit_per_collection,
-            5000,
-            1,
-            5000,
-          ),
-          max_items_per_collection: clampNumber(
-            form.max_items_per_collection,
-            5000,
-            1,
-            50000,
-          ),
-          max_depth: clampNumber(form.max_depth, 64, 0, 64),
-          docker_vulnerability_pdql: form.docker_vulnerability_pdql,
-        }),
+        body: JSON.stringify(batchCommand(batchAssetIds, form)),
       });
       const responseJobs =
         result.jobs || result.items || result.batch?.jobs || [];
@@ -553,14 +300,6 @@ export function AssetCardsPanel({
     runBusy("assetCardsLocal", async () => {
       await refreshLocalCards();
     });
-
-  useEffect(() => {
-    refreshLocalCards().catch(() => {
-      // The list keeps its empty state; the refresh button shows errors.
-    });
-    // Only the first render loads automatically.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   const openLocalCard = (row) => {
     setSelectedCard({ ...row, loaded_sections: ["summary"] });
@@ -594,7 +333,7 @@ export function AssetCardsPanel({
               "asset-card-refresh-scan",
             ),
           },
-          body: JSON.stringify({}),
+          body: JSON.stringify(refreshCommand()),
         },
       );
       if (!result.postprocess_run_id || result.status !== "started") {
@@ -604,7 +343,11 @@ export function AssetCardsPanel({
             "Автоматическая задача не была запущена.",
         );
       }
-      setAssetRefreshRun(result.postprocess);
+      setAssetRefreshRun({
+        ...result.postprocess,
+        run_id: result.postprocess_run_id,
+        mp_task_id: result.postprocess?.mp_task_id || result.task_id,
+      });
       showAlert(
         `Создана задача ${result.task_id}; IP ${result.target_ip} отправлен на повторное сканирование.`,
         "info",
@@ -618,16 +361,13 @@ export function AssetCardsPanel({
         headers: {
           "X-Idempotency-Key": createIdempotencyKey("asset-cards-bulk-refresh"),
         },
-        body: JSON.stringify({
-          selection: "all",
-          template_task_id: selectedRefreshTemplateId || null,
-          parallelism: clampNumber(
+        body: JSON.stringify(
+          bulkCommand(
+            selectedRefreshTemplateId,
             form.asset_refresh_parallelism,
             defaults?.asset_card_refresh_workers || 10,
-            1,
-            defaults?.asset_card_refresh_workers || 10,
           ),
-        }),
+        ),
       });
       if (!result.operation_id || !result.operation) {
         throw new Error(
@@ -723,7 +463,7 @@ export function AssetCardsPanel({
     (job) => job.status === "completed",
   ).length;
   const assetCardBatchFailedCount = assetCardBatchJobs.filter((job) =>
-    ["failed", "cancelled", "interrupted"].includes(job.status),
+    ["failed", "cancelled", "interrupted", "unavailable"].includes(job.status),
   ).length;
   const assetCardBatchActiveCount = assetCardBatchJobs.filter((job) =>
     ACTIVE_ASSET_CARD_JOB_STATUSES.has(job.status),

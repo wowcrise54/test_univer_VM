@@ -5,12 +5,10 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from ..core.ports import ServicesScanPostprocessPorts
+from ..mpvm.endpoints import DOCKER_VULNERABILITY_PDQL
 from ..mpvm.scan_results import (
     normalize_scanned_asset_record,
     scanned_asset_record_is_current,
-)
-from ..mpvm_client import (
-    DOCKER_VULNERABILITY_PDQL,
 )
 from ..repositories.scan_tasks import postprocess as postprocess_repo
 from . import scan_lease
@@ -22,7 +20,7 @@ from .scan_progress import (
 )
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
 
 
 def resolve_scanned_target_once(

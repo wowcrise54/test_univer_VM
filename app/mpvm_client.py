@@ -9,11 +9,12 @@ from .mpvm.asset_queries import (
     pdql_quote,
 )
 from .mpvm.asset_removal_api import (
-    AssetRemovalApi,
+    AssetRemovalApi as AssetRemovalApi,
 )
 from .mpvm.asset_tree_api import (
-    AssetTreeApi,
+    AssetTreeApi as AssetTreeApi,
 )
+from .mpvm.client import MpVmClient
 from .mpvm.client_base import (
     AuthConfig,
     MpVmApiError,
@@ -93,10 +94,10 @@ from .mpvm.export_csv import (
     normalize_csv_key as normalize_csv_key,
 )
 from .mpvm.inventory_api import (
-    InventoryApi,
+    InventoryApi as InventoryApi,
 )
 from .mpvm.scanner_api import (
-    ScannerApi,
+    ScannerApi as ScannerApi,
 )
 from .mpvm.scanner_payload import (
     build_credential_overrides,
@@ -207,7 +208,3 @@ __all__ = [
     "status_strings",
     "utc_now_iso_millis",
 ]
-
-
-class MpVmClient(InventoryApi, AssetTreeApi, ScannerApi, AssetRemovalApi):
-    """All resource groups share one authenticated transport and request budget."""

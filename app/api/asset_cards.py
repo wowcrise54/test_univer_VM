@@ -16,10 +16,10 @@ from ..mpvm.asset_metadata import (
     normalize_asset_candidate_record,
     sanitize_asset_card_for_response,
 )
+from ..mpvm.client_base import MpVmApiError
 from ..mpvm.common import http_error
 from ..mpvm.docker_vulnerabilities import docker_scan_group_name, validate_docker_vulnerability_pdql
 from ..mpvm.scanner_task_rows import remote_scanner_task_templates
-from ..mpvm_client import MpVmApiError
 from ..mpvm_identity import binding
 from ..repositories import operations as operations_repo
 from ..repositories.asset_cards import build_jobs as build_jobs_repo
@@ -32,6 +32,7 @@ from ..repositories.scan_tasks.postprocess import release_launch
 from ..services.asset_card_build_jobs import register_asset_card_build_job
 from ..services.asset_card_refresh import (
     build_asset_refresh_task_payload,
+    bulk_admission,
     run_asset_card_bulk_refresh_operation,
 )
 from ..services.execution_mode import external, forward, invoke
@@ -356,34 +357,35 @@ def refresh_asset_cards_bulk(
     label = "Все карточки активов" if payload.selection == "all" else "Карточки старше порога свежести"
     if external():
         deps.require_mpvm()
-    operation = operations_repo.register_operation(
-        operation_id,
-        execution_identity=binding() if external() else None,
-        kind="asset_card_bulk_refresh",
-        source_id=operation_id,
-        status="queued",
-        stage="queued",
-        progress_percent=0,
-        subject_type="asset_cards",
-        subject_label=label,
-        message="Массовое обновление карточек поставлено в очередь.",
-        request=request,
-        idempotency_key=clean_key,
-    )
-    if external():
+    with bulk_admission(deps.CONTAINER.operation_runner):
+        operation = operations_repo.register_operation(
+            operation_id,
+            execution_identity=binding() if external() else None,
+            kind="asset_card_bulk_refresh",
+            source_id=operation_id,
+            status="queued",
+            stage="queued",
+            progress_percent=0,
+            subject_type="asset_cards",
+            subject_label=label,
+            message="Массовое обновление карточек поставлено в очередь.",
+            request=request,
+            idempotency_key=clean_key,
+        )
+        if external():
+            return {"operation_id": operation_id, "operation": operation}
+        cancel_event = deps.CONTAINER.operation_runner.cancellations.register("asset-card-bulk-refresh", operation_id)
+        future = deps.CONTAINER.operation_runner.submit(
+            "asset-card-bulk-refresh",
+            run_asset_card_bulk_refresh_operation,
+            operation_id=operation_id,
+            config=request,
+            cancel_event=cancel_event,
+        )
+        future.add_done_callback(
+            lambda _future: deps.CONTAINER.operation_runner.cancellations.remove("asset-card-bulk-refresh", operation_id)
+        )
         return {"operation_id": operation_id, "operation": operation}
-    cancel_event = deps.CONTAINER.operation_runner.cancellations.register("asset-card-bulk-refresh", operation_id)
-    future = deps.CONTAINER.operation_runner.submit(
-        "asset-card-bulk-refresh",
-        run_asset_card_bulk_refresh_operation,
-        operation_id=operation_id,
-        config=request,
-        cancel_event=cancel_event,
-    )
-    future.add_done_callback(
-        lambda _future: deps.CONTAINER.operation_runner.cancellations.remove("asset-card-bulk-refresh", operation_id)
-    )
-    return {"operation_id": operation_id, "operation": operation}
 
 
 @asset_cards_router.post("/api/asset-cards/{asset_id}/refresh-scan", status_code=202)

@@ -13,19 +13,19 @@ from uuid import uuid4
 import requests
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from fastapi import HTTPException
 
+from ..domain.errors import Conflict, IntegrationUnavailable, ServiceError
+from ..mpvm.client_base import AuthConfig
 from ..mpvm.transport import build_session
-from ..mpvm_client import AuthConfig
 from ..mpvm_identity import Principal, current
 from ..repositories import personal_sessions as store
 
 _refresh_locks = [Lock() for _ in range(64)]
 
 
-class ReconnectRequired(HTTPException):
+class ReconnectRequired(Conflict):
     def __init__(self) -> None:
-        super().__init__(409, "Требуется повторное подключение к MP VM.")
+        super().__init__("Требуется повторное подключение к MP VM.")
 
 
 def _key(*, create: bool = False) -> bytes:
@@ -49,7 +49,7 @@ def _key(*, create: bool = False) -> bytes:
             return key
     except (OSError, KeyError):
         pass
-    raise HTTPException(503, "Ключ шифрования сессий MP VM недоступен.")
+    raise IntegrationUnavailable("Ключ шифрования сессий MP VM недоступен.")
 
 
 def _aad(user_id: int, binding: str, version: Any) -> bytes:
@@ -160,15 +160,26 @@ def invalidate(rejected: str) -> None:
             store.remove(principal.user_id, payload["version"])
 
 
-def resume_personal(resume: Callable[[], None], *, cleanup: bool = False) -> None:
-    for user_id in store.pending_owners(cleanup=cleanup):
+def resume_personal(
+    resume: Callable[[], None], *, cleanup: bool = False, after: int = 0,
+    has_capacity: Callable[[], bool] | None = None,
+) -> int:
+    """Rotate the first eligible owner so a backlog cannot monopolize every poll."""
+    owners = store.pending_owners(cleanup=cleanup, after=after, limit=32 if has_capacity else None)
+    cursor = after
+    for index, user_id in enumerate(owners):
+        if has_capacity and not has_capacity():
+            break
+        if index == 0:
+            cursor = user_id
         principal = Principal(user_id)
         handle = current.set(principal)
         try:
             if read(principal):
                 resume()
-        except HTTPException:
+        except ServiceError:
             # Missing/rotated keys must not prevent unrelated users from starting.
             continue
         finally:
             current.reset(handle)
+    return cursor

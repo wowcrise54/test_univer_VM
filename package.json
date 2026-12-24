@@ -15,8 +15,10 @@
     "test:e2e": "playwright test",
     "coverage:check": "python scripts/check_coverage_ratchet.py --python output/coverage-python.json --frontend output/coverage-js/coverage-summary.json",
     "lint": "eslint .",
-    "format:check": "prettier --check src/app/App.jsx src/app/AppDataContext.jsx src/app/providers.jsx src/app/useAppData.js src/pages/AutomationsPage.jsx src/pages/VulnerabilitiesPage.jsx src/features/vulnerabilities/*.js src/features/vulnerabilities/*.jsx src/test/vulnerabilities-dashboard.test.jsx src/styles/*.css tests/e2e/*.js *.config.js package.json",
-    "quality": "npm run lint && npm test && npm run build"
+    "architecture:check": "node scripts/check_frontend_boundaries.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "format:check": "prettier --check src/app/App.jsx src/app/AppDataContext.jsx src/app/providers.jsx src/app/useAppData.js src/pages/AutomationsPage.jsx src/pages/VulnerabilitiesPage.jsx src/features/vulnerabilities/*.js src/features/vulnerabilities/*.jsx src/features/asset-cards/AssetCardsPanel.jsx src/features/asset-cards/useAssetCardProgress.js src/features/asset-cards/useLocalCards.js src/features/asset-cards/assetCommands.ts src/app/RouteBoundary.tsx src/shared/usePolling.ts src/features/operations/useOperationStream.ts src/test/operation-observers.test.jsx src/test/vulnerabilities-dashboard.test.jsx src/styles/*.css tests/e2e/*.js *.config.js package.json",
+    "quality": "npm run architecture:check && npm run typecheck && npm run lint && npm test && npm run build"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.90.5",
@@ -30,6 +32,8 @@
     "@playwright/test": "^1.55.1",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@vitest/coverage-v8": "^4.1.10",
     "eslint": "^9.39.1",
     "eslint-plugin-react": "^7.37.5",
@@ -38,6 +42,7 @@
     "globals": "^16.5.0",
     "jsdom": "^29.1.1",
     "prettier": "^3.7.4",
+    "typescript": "^5.9.3",
     "vitest": "^4.1.10"
   }
 }

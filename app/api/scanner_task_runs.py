@@ -5,7 +5,7 @@ from typing import Annotated
 import requests
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from app.mpvm_client import MpVmApiError
+from ..mpvm.client_base import MpVmApiError
 
 router = APIRouter(prefix="/api/scanner-tasks", tags=["scanner-tasks"])
 

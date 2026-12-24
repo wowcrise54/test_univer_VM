@@ -3,28 +3,31 @@
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from os import getenv
-from threading import Event, Thread
+from threading import Event
 from time import monotonic
 from uuid import UUID, uuid4
 
 from psycopg import Connection
 
 from .. import auth
-from ..diagnostics import log_event, log_exception
+from ..diagnostics import log_exception
 from ..job_settings import TIMING
 from ..persistence.connection import connect
-from ..repositories import jobs, runtime_nodes
+from ..repositories import jobs, risk_projection, runtime_nodes
 from ..repositories.asset_cards import wazuh_match
 from ..repositories.remediation import RemediationRepository
 from .asset_search_backfill import run_asset_search_backfill
+from .execution_mode import external
 from .wazuh_asset_match import reconcile_asset
 from .wazuh_asset_scheduler import BATCH_SIZE, POLL_SECONDS, RECHECK_INTERVAL
+from .workflow_engine import JobControl, WorkflowEngine
 
 
 def _periodic(conn: Connection[jobs.Row]) -> None:
     now = datetime.now(UTC)
     jobs.enqueue(conn, "audit_retention", now.date().isoformat(), {}, priority=3)
     jobs.enqueue(conn, "sweep", now.strftime("%Y%m%d%H%M"), {}, priority=2)
+    risk_projection.schedule(conn)
 
 
 def schedule() -> None:
@@ -43,15 +46,6 @@ def scheduler_step(node: UUID, *, recover: bool = True) -> int:
         if due:
             _periodic(conn)
         return jobs.dispatch(conn)
-
-
-class JobControl(Event):
-    def __init__(self) -> None:
-        super().__init__()
-        self.last_progress = monotonic()
-
-    def advance(self) -> None:
-        self.last_progress = monotonic()
 
 
 def sweep(job: jobs.Row, stop: JobControl) -> None:
@@ -110,7 +104,16 @@ def analytics(job: jobs.Row, stop: JobControl) -> None:
             refresh_dashboard(stop)
 
 
+def project_risk(job: jobs.Row, stop: JobControl) -> None:
+    try:
+        risk_projection.refresh(stop)
+    except risk_projection.ProjectionInterrupted:
+        if not stop.is_set():
+            raise
+
+
 HANDLERS: dict[str, Callable[[jobs.Row, JobControl], None]] = {
+    "risk_projection": project_risk,
     "analytics": analytics,
     "sweep": sweep,
     "assessment": assess,
@@ -127,11 +130,12 @@ def job_alerts(permissions: set[str]) -> jobs.Row:
         since=(datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds"),
     )
     nodes = runtime_nodes.status()
-    executors = runtime_nodes.execution_status()
+    dedicated = external()
+    executors = runtime_nodes.execution_status() if dedicated else {}
     unavailable = {
         role: executors.get(role, {}).get("state", "down")
         for role in ("remote-worker", "automation-worker")
-        if executors.get(role, {}).get("state") != "ok"
+        if dedicated and executors.get(role, {}).get("state") != "ok"
     }
     if not nodes["workers"]:
         unavailable["worker"] = "down"
@@ -152,7 +156,7 @@ def worker_status(ready: bool) -> jobs.Row:
         return {**counts, "state": "down", "message": "Задания ожидают восстановления обработчиков."}
     if not counts["leader"]:
         return {**counts, "state": "degraded", "message": "Нет активного планировщика."}
-    if counts["schedulers"] < 2:
+    if getenv("MPVM_EXTERNAL_WORKERS") == "1" and counts["schedulers"] < 2:
         return {**counts, "state": "degraded", "message": "Резервный планировщик недоступен."}
     return {**counts, "state": "ok", "message": "Фоновые исполнители готовы."}
 
@@ -161,63 +165,13 @@ def work_once(
     shutdown: Event, node: UUID | None = None, kinds: list[str] | None = None,
     *, terminate_worker: Callable[[], None] | None = None,
 ) -> bool:
-    job = jobs.claim(list(HANDLERS) if kinds is None else kinds, universal=kinds is None)
-    if job is None:
-        return False
-    stop = JobControl()
-    finished = Event()
-    stalled = Event()
-    try:
-        timeout = max(1, int(getenv(f"MPVM_STALL_{job['kind'].upper()}_SECONDS", "1800")))
-    except ValueError:
-        log_event("runtime", "job.invalid_stall_timeout", kind=job["kind"])
-        timeout = 1800
-    heartbeat_failed = Event()
+    def announce() -> None:
+        if node is not None:
+            runtime_nodes.heartbeat(node, "worker", kinds)
 
-    def heartbeat() -> None:
-        next_signal = 0.0
-        while not finished.wait(min(2, TIMING.heartbeat)):
-            try:
-                if monotonic() - stop.last_progress >= timeout:
-                    stalled.set()
-                    stop.set()
-                    log_event("runtime", "job.stalled", job_id=job["id"])
-                    if terminate_worker and not finished.wait(min(5, TIMING.lease / 2)):
-                        terminate_worker()
-                    return
-                if node is not None and monotonic() >= next_signal:
-                    runtime_nodes.heartbeat(node, "worker", kinds)
-                    next_signal = monotonic() + TIMING.heartbeat
-                if shutdown.is_set() or not jobs.renew(job):
-                    stop.set()
-                    return
-            except Exception:
-                heartbeat_failed.set()
-                stop.set()
-                log_exception("runtime", "job.heartbeat.failed", job_id=job["id"])
-                return
-
-    thread = Thread(target=heartbeat, daemon=True)
-    thread.start()
-    error = None
-    try:
-        if shutdown.is_set() or not jobs.renew(job, 1):
-            stop.set()
-        else:
-            HANDLERS[job["kind"]](job, stop)
-    except Exception as exc:
-        error = type(exc).__name__
-        log_exception("runtime", "job.failed", job_id=job["id"])
-    finally:
-        finished.set()
-        thread.join()
-    if stalled.is_set():
-        error = "progress_timeout"
-    elif heartbeat_failed.is_set():
-        error = "heartbeat_failed"
-    if not jobs.settle(job, error, interrupted=stop.is_set() and shutdown.is_set() and not error):
-        log_event("runtime", "job.ownership_lost", job_id=job["id"])
-    return True
+    return WorkflowEngine(jobs, HANDLERS).work_once(
+        shutdown, kinds, announce=announce, terminate_worker=terminate_worker,
+    )
 
 
 def run(

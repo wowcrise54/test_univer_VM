@@ -18,7 +18,7 @@ export default defineConfig(({ command }) => ({
     setupFiles: ["./src/test/setup.js"],
     exclude: ["tests/e2e/**", "node_modules/**"],
     coverage: {
-      include: ["src/**/*.{js,jsx}"],
+      include: ["src/**/*.{js,jsx,ts,tsx}"],
       exclude: ["src/test/**"],
     },
     css: false,

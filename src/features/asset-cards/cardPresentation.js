@@ -33,6 +33,7 @@ export function assetCardJobStatusLabel(status) {
       completed: "завершена",
       failed: "ошибка",
       interrupted: "прервана перезапуском",
+      unavailable: "задание недоступно",
     }[status] ||
     status ||
     "неизвестно"
@@ -57,6 +58,7 @@ export function assetCardJobStageLabel(stage) {
       completed: "готово",
       failed: "ошибка",
       interrupted: "прервано",
+      unavailable: "нет данных",
     }[stage] ||
     stage ||
     "неизвестно"

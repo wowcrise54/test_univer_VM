@@ -8,15 +8,17 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..core.ports import Provider, ServicesDockerScanGroupsPorts, unbound
+from ..domain.errors import QueueFull
+from ..mpvm.client_base import AuthConfig
 from ..mpvm.common import parse_mpvm_datetime
 from ..mpvm.docker_vulnerabilities import docker_dynamic_group_from_options, docker_scan_group_name
-from ..mpvm_client import AuthConfig, is_finished
+from ..mpvm.task_status import is_finished
 from ..persistence import codecs
 from ..repositories.scan_tasks import postprocess as postprocess_repo
 from .scan_postprocess import SCAN_LOG, scan_log
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
 
 ports: Provider[ServicesDockerScanGroupsPorts] = unbound
 
@@ -320,21 +322,21 @@ def schedule_scan_docker_group_cleanup(
         if current and not current.done():
             return True
         cancel_event = deps.CONTAINER.operation_runner.cancellations.register("docker-group-cleanup", run_id)
-        future = deps.CONTAINER.operation_runner.submit(
-            "docker-group-cleanup",
-            run_scan_docker_group_cleanup,
-            run_id=run_id,
-            auth=auth,
-            token=token,
-            cancel_event=cancel_event,
-        )
+        try:
+            future = deps.CONTAINER.operation_runner.submit(
+                "docker-group-cleanup", run_scan_docker_group_cleanup,
+                run_id=run_id, auth=auth, token=token, cancel_event=cancel_event,
+            )
+        except QueueFull:
+            deps.CONTAINER.operation_runner.cancellations.remove("docker-group-cleanup", run_id)
+            return True
         DOCKER_GROUP_CLEANUP_FUTURES[run_id] = future
 
     def forget(_future: Future[Any]) -> None:
         with DOCKER_GROUP_CLEANUP_FUTURES_LOCK:
             if DOCKER_GROUP_CLEANUP_FUTURES.get(run_id) is _future:
                 DOCKER_GROUP_CLEANUP_FUTURES.pop(run_id, None)
-        deps.CONTAINER.operation_runner.cancellations.remove("docker-group-cleanup", run_id)
+                deps.CONTAINER.operation_runner.cancellations.remove("docker-group-cleanup", run_id)
 
     future.add_done_callback(forget)
     scan_log(

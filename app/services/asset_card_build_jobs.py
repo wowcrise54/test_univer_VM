@@ -5,7 +5,7 @@ import threading
 import time
 from typing import Any
 
-from ..api.schemas import ASSET_CARD_MAX_DEPTH
+from ..contracts import ASSET_CARD_MAX_DEPTH
 from ..core.ports import Provider, ServicesAssetCardBuildJobsPorts, unbound
 from ..diagnostics import (
     diagnostic_context,
@@ -15,8 +15,9 @@ from ..diagnostics import (
     set_diagnostic_context,
 )
 from ..mpvm.asset_metadata import ASSET_CARD_STAGE_PROGRESS
+from ..mpvm.client_base import AuthConfig
 from ..mpvm.docker_vulnerabilities import validate_docker_vulnerability_pdql
-from ..mpvm_client import DOCKER_VULNERABILITY_PDQL, AuthConfig
+from ..mpvm.endpoints import DOCKER_VULNERABILITY_PDQL
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..mpvm_lanes import background_call
 from ..repositories.asset_cards import build_jobs as build_jobs_repo

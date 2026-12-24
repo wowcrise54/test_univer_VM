@@ -5,7 +5,36 @@ import hmac
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from ..diagnostics import log_event
+
 router = APIRouter(tags=["system"])
+
+RUNTIME_GAUGES = {
+    "jobs_queued": "Local jobs awaiting execution.",
+    "jobs_running": "Local jobs with an execution owner.",
+    "stuck_jobs": "Running local jobs with expired leases.",
+    "expired_scans": "Scan attempts with expired leases.",
+    "retry_pending": "Local jobs awaiting another attempt.",
+    "retries_1h": "Jobs last claimed in the past hour on a retry.",
+    "recoveries_1h": "Jobs last claimed in the past hour with a prior lease loss.",
+    "queue_oldest_seconds": "Age of oldest queued job, including retry backoff.",
+    "queue_wait_seconds": "Mean enqueue to claim delay of latest attempts claimed in the past hour.",
+    "outbox_pending": "Outbox events awaiting processing.",
+    "outbox_unsupported": "Unprocessed events from an unsupported version.",
+    "projection_lag_seconds": "Age of oldest pending outbox event.",
+    "risk_revision_lag": "Source revisions since risk summary publication.",
+    "risk_current": "Whether the risk projection matches current inputs and deadlines.",
+    "workers": "Local workers with recent heartbeats.",
+    "schedulers": "Schedulers with recent heartbeats.",
+    "worker_capacity_used": "Occupied remote and automation execution slots.",
+    "worker_capacity": "Total remote and automation execution slots.",
+    "requests_waiting": "Requests waiting for an MP VM permit.",
+    "requests_running": "Active MP VM permits.",
+    "request_duration_seconds": "Mean MP VM request duration over live worker lifetimes.",
+    "admission_wait_seconds": "Mean permit wait over live worker lifetimes.",
+    "db_pool_wait_seconds": "Mean database pool checkout time over live worker lifetimes.",
+    "workflow_duration_seconds": "Mean local job execution time over live worker lifetimes.",
+}
 
 
 @router.get("/api/live")
@@ -28,7 +57,10 @@ def _label(value: object) -> str:
     return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
-def render_metrics(*, database_ready: bool, mpvm_connected: bool, operations: dict | None) -> str:
+def render_metrics(
+    *, database_ready: bool, mpvm_connected: bool, operations: dict | None,
+    runtime: dict[str, float] | None = None,
+) -> str:
     """Prometheus text exposition; contains counters only, never identifiers or secrets."""
     lines = [
         "# HELP mpvm_database_ready 1 when PostgreSQL is reachable and recovery has completed.",
@@ -61,6 +93,13 @@ def render_metrics(*, database_ready: bool, mpvm_connected: bool, operations: di
             f'mpvm_operations_by_kind{{kind="{_label(kind)}"}} {int(count)}'
             for kind, count in sorted((operations.get("by_kind") or {}).items())
         ]
+    if runtime is not None:
+        for name, description in RUNTIME_GAUGES.items():
+            if name in runtime:
+                lines.extend((
+                    f"# HELP mpvm_{name} {description}", f"# TYPE mpvm_{name} gauge",
+                    f"mpvm_{name} {runtime[name]:.9g}",
+                ))
     return "\n".join(lines) + "\n"
 
 
@@ -75,13 +114,18 @@ def metrics(request: Request) -> PlainTextResponse:
         raise HTTPException(401, detail={"code": "METRICS_TOKEN_INVALID", "message": "Неверный токен метрик."})
     state = container.database_recovery.check()
     operations = None
+    runtime = None
     if state["ready"]:
         try:
             operations = container.repositories.operations.counters()
         except Exception:
             operations = None
+        try:
+            runtime = container.repositories.runtime_metrics()
+        except Exception as exc:
+            log_event("runtime", "metrics.unavailable", error=type(exc).__name__)
     connected = bool(container.session.client and container.session.access_token)
     return PlainTextResponse(
-        render_metrics(database_ready=bool(state["ready"]), mpvm_connected=connected, operations=operations),
+        render_metrics(database_ready=bool(state["ready"]), mpvm_connected=connected, operations=operations, runtime=runtime),
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )

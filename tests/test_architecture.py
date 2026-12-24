@@ -3,11 +3,13 @@ from __future__ import annotations
 import ast
 import threading
 import unittest
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 from app import db, main
 from app.core.config import Settings
 from app.core.runtime import CancellationRegistry, OperationRunner
+from tests.architecture_rules import import_edges, imports, modules
 
 EXPECTED_API_PATHS = {
     "/api/health",
@@ -111,45 +113,12 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             modules[dotted] = p
         return modules
 
-    @classmethod
-    def _import_edges(cls):
-        """module dotted name -> set of top-level imported app.* modules."""
-        edges: dict[str, set[str]] = {}
-        for dotted, path in cls._module_map().items():
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            pkg = dotted.rsplit(".", 1)[0]
-            targets: set[str] = set()
-            for node in tree.body:
-                if not isinstance(node, ast.ImportFrom) or node.level == 0:
-                    continue
-                base = node.module or ""
-                if node.level == 1:
-                    resolved = base or pkg
-                else:
-                    up = pkg.split(".")[: -(node.level - 1)]
-                    resolved = ".".join(up + ([base] if base else []))
-                if resolved.startswith("app"):
-                    targets.add(resolved)
-            edges[dotted] = targets
-        return edges
-
     def test_repositories_do_not_import_app_db(self):
-        root = Path(__file__).resolve().parent.parent / "app"
-        offenders = []
-        for p in (root / "repositories").rglob("*.py"):
-            tree = ast.parse(p.read_text(encoding="utf-8"))
-            pkg = ".".join(p.relative_to(root).with_suffix("").parts)
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.ImportFrom) or node.level == 0:
-                    continue
-                base = node.module or ""
-                if node.level == 1:
-                    resolved = base or pkg
-                else:
-                    up = pkg.split(".")[: -(node.level - 1)]
-                    resolved = ".".join(up + ([base] if base else []))
-                if resolved == "app.db":
-                    offenders.append(f"{p.name}:{node.lineno}")
+        offenders = [
+            f"{name}:{line}"
+            for name, tree in modules().items() if name.startswith("app.repositories.")
+            for line, target in imports(name, tree) if target == "app.db"
+        ]
         self.assertEqual(offenders, [], "repositories must not import the app.db facade")
 
     def test_backend_does_not_depend_on_compatibility_facades(self):
@@ -174,7 +143,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_repositories_do_not_import_services_or_api(self):
-        edges = self._import_edges()
+        edges = import_edges()
         offenders = []
         for module, targets in edges.items():
             if not module.startswith("app.repositories"):
@@ -185,7 +154,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_persistence_does_not_import_repositories(self):
-        edges = self._import_edges()
+        edges = import_edges()
         offenders = []
         for module, targets in edges.items():
             if not module.startswith("app.persistence"):
@@ -196,19 +165,9 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_no_circular_imports_between_app_modules(self):
-        edges = self._import_edges()
-        cycles: list[list[str]] = []
-
-        def dfs(start: str, current: str, path: list[str]) -> None:
-            for nxt in sorted(edges.get(current, ())):
-                if nxt == start and len(path) >= 2:
-                    cycles.append(path + [start])
-                elif nxt not in path and nxt > start:
-                    dfs(start, nxt, path + [nxt])
-
-        for start in sorted(edges):
-            dfs(start, start, [start])
-        self.assertEqual(cycles, [], f"top-level import cycles: {cycles}")
+        edges = import_edges()
+        order = tuple(TopologicalSorter(edges).static_order())
+        self.assertEqual(set(order), set(edges))
 
     def test_db_facade_is_thin_and_complete(self):
         import importlib

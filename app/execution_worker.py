@@ -1,18 +1,22 @@
 """Singleton MP VM consumers. No credentials or Python callables cross processes."""
+import logging
 import os
 import signal
 import sys
 import time
-from concurrent.futures import Future
+from collections.abc import Callable
+from concurrent.futures import BrokenExecutor, Future
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from fastapi import HTTPException
 from pydantic import ValidationError
 
-from .api.schemas import VulnerabilityPassportQueryRequest
+from .contracts import VulnerabilityPassportQueryRequest
+from .diagnostics import diagnostic_context, log_event
+from .domain.errors import ServiceError
 from .job_settings import TIMING
 from .mpvm_identity import Principal, current
 from .persistence.schema import init_db
@@ -39,29 +43,60 @@ class Consumer:
         self.workflows = container.services.vm_workflows
         self.runner = container.operation_runner
         self.active: dict[str, Future[Any]] = {}
+        self.failures: dict[str, Callable[[], None]] = {}
+        self.previous_owner: str | None = None
+        self.owner_cursor = 0
+        self.service_first = True
         self.next_cleanup = 0.0
+
+    def dispatch(
+        self, key: str, queue: str, action: Callable[..., Any], *args: Any,
+        on_error: Callable[[], None] | None = None,
+    ) -> bool:
+        if key in self.active:
+            return False
+        with diagnostic_context(operation_id=key, stage=queue):
+            task = self.runner.try_submit(queue, action, *args)
+        if task is None:
+            return False
+        self.active[key] = task
+        if on_error:
+            self.failures[key] = on_error
+        return True
 
     def reap(self) -> None:
         for key, task in list(self.active.items()):
-            if task.done():
-                del self.active[key]
+            if not task.done():
+                continue
+            del self.active[key]
+            on_error = self.failures.pop(key, None)
+            try:
                 task.result()
+            except (BrokenExecutor, MemoryError):
+                raise
+            except Exception as exc:
+                # Never log exception text from an external API. A failure to persist
+                # the outcome is a runtime fault; the supervisor must recover it.
+                log_event("runtime", "execution.failed", level=logging.ERROR, job_id=key, error=type(exc).__name__)
+                if on_error:
+                    on_error()
 
     def automation(self, service: AutomationService) -> None:
         def dispatch(key: str) -> None:
-            self.active[key] = self.runner.submit("automation-run", service.execute_run, key)
+            self.dispatch(key, "automation-run", service.execute_run, key, on_error=lambda: service.execution_failed(key))
 
-        service.resume_runs(dispatch=dispatch, active=set(self.active))
+        service.resume_runs(dispatch=dispatch, active=set(self.active), limit=self.runner.available("automation-run"))
 
     def remote(self) -> None:
-        for job in passport_refresh.pending():
+        for job in passport_refresh.pending(slots=self.runner.available("passport-refresh"), active=tuple(self.active)):
             identifier = job["operation_id"]
             if job["worker_cancel"]:
                 if not self.runner.cancellations.cancel("passport-refresh", identifier) and identifier not in self.active:
                     passport_refresh.update(identifier, status="cancelled", stage="cancelled",
                                             percent=0, message="Обновление отменено до запуска.")
             elif job["user_id"] is not None and identifier not in self.active:
-                self.active[identifier] = self.runner.submit("passport-refresh", self.refresh, job)
+                self.dispatch(identifier, "passport-refresh", self.refresh, job,
+                              on_error=partial(execution.fail_operation, identifier, passport_refresh.KIND))
         for item in execution.cancellations():
             if item["kind"] == "scan":
                 event = scan_postprocess_cancel_event(item["id"])
@@ -69,7 +104,10 @@ class Consumer:
                     event.set()
             else:
                 self.runner.cancellations.cancel(item["kind"], item["id"])
-        for row in execution.pending_cards():
+        for row in execution.pending_cards(
+            cards=self.runner.available("asset-card"), bulk=self.runner.available("asset-card-bulk-refresh"),
+            active=tuple(self.active), previous=self.previous_owner,
+        ):
             key = row["operation_id"]
             bulk = row["kind"] == "asset_card_bulk_refresh"
             queue = "asset-card-bulk-refresh" if bulk else "asset-card"
@@ -89,17 +127,32 @@ class Consumer:
                 continue
             if row["execution_identity"] != "service" and row["user_id"] is None:
                 continue
-            self.active[key] = self.runner.submit(queue, self.card, row, queue, bulk)
+            if self.dispatch(key, queue, self.card, row, queue, bulk,
+                             on_error=partial(execution.fail_operation, key, row["kind"])):
+                self.previous_owner = row["execution_identity"]
+
+        def has_capacity() -> bool:
+            return bool(self.runner.available("scan-postprocess") or self.runner.available("vm-workflow"))
 
         def resume() -> None:
-            resume_scan_postprocess_runs(cleanup=False)
-            self.workflows.resume()
+            if self.runner.available("scan-postprocess"):
+                resume_scan_postprocess_runs(cleanup=False)
+            if self.runner.available("vm-workflow"):
+                self.workflows.resume()
 
-        resume()
-        personal_sessions.resume_personal(resume)
+        if has_capacity():
+            if self.service_first:
+                resume()
+            if has_capacity():
+                self.owner_cursor = personal_sessions.resume_personal(
+                    resume, after=self.owner_cursor, has_capacity=has_capacity,
+                )
+            if not self.service_first:
+                resume()
+            self.service_first = not self.service_first
         if time.monotonic() >= self.next_cleanup and "cleanup" not in self.active:
             self.next_cleanup = time.monotonic() + 300
-            self.active["cleanup"] = self.runner.submit("scan-cleanup", self.cleanup)
+            self.dispatch("cleanup", "scan-cleanup", self.cleanup)
 
     def refresh(self, row: dict[str, Any]) -> None:
         key = row["operation_id"]
@@ -120,7 +173,7 @@ class Consumer:
                 if not personal_sessions.read(principal):
                     return
                 payload = VulnerabilityPassportQueryRequest.model_validate(job["request"])
-            except HTTPException:
+            except ServiceError:
                 if job["stage"] != "awaiting_auth":
                     passport_refresh.update(key, status="queued", stage="awaiting_auth", percent=0,
                                             message="Ожидается восстановление личного подключения MP VM.")
@@ -148,6 +201,9 @@ class Consumer:
         try:
             op = operations.get_operation(key)
             if not op or op["status"] not in {"queued", "running", "cancelling", "recovering"}:
+                return
+            if principal and not execution.may_execute(principal.user_id, row["execution_identity"], "asset_cards.build"):
+                execution.fail_operation(key, row["kind"], message="Право сборки карточек больше не действует.")
                 return
             try:
                 client, token = require_mpvm()
@@ -209,7 +265,10 @@ def run(role: str) -> None:
                 raise RuntimeError("Execution socket stopped")
             if not server or server.started:
                 if time.monotonic() >= next_heartbeat:
-                    runtime_nodes.heartbeat(node, f"{role}-worker")
+                    queues = ("automation-run",) if role == "automation" else (
+                        "asset-card", "asset-card-bulk-refresh", "passport-refresh", "vm-workflow", "scan-postprocess",
+                    )
+                    runtime_nodes.heartbeat(node, f"{role}-worker", capacity=consumer.runner.capacity(queues))
                     next_heartbeat = time.monotonic() + TIMING.heartbeat
                 HEARTBEAT.touch()
             elif time.monotonic() - started > 30:

@@ -8,9 +8,12 @@ from typing import Any
 
 from ..domain.errors import DomainError
 from ..persistence import connection
+from . import risk_projection
+from .risk_model import MODEL_VERSION as MODEL_VERSION
+from .risk_model import RISK_COUNTS, queue_source
+from .risk_model import _risk_sql as _risk_sql
 from .summary_revisions import revision
 
-MODEL_VERSION = "local-risk-v2"
 CONTEXT_VALUES = {
     "criticality": {"critical", "high", "medium", "low"},
     "environment": {"production", "test", "development"},
@@ -18,26 +21,7 @@ CONTEXT_VALUES = {
 }
 
 
-def _risk_sql(alias: str = "x") -> str:
-    return f"""LEAST(100, GREATEST(0,
-      CASE c.severity WHEN 'critical' THEN 40 WHEN 'high' THEN 30 WHEN 'medium' THEN 20 WHEN 'low' THEN 10 ELSE 5 END
-      + LEAST(10, COALESCE(c.cvss_score,0))
-      + CASE COALESCE({alias}.criticality,'medium') WHEN 'critical' THEN 20 WHEN 'high' THEN 14 WHEN 'medium' THEN 8 ELSE 3 END
-      + CASE COALESCE({alias}.exposure,'internal') WHEN 'external' THEN 15 WHEN 'internal' THEN 7 ELSE 2 END
-      + CASE WHEN c.status IN ('open','in_progress') AND c.due_at<NOW() THEN 10 ELSE 0 END
-      + CASE WHEN c.first_seen_at<NOW()-INTERVAL '90 days' THEN 5 WHEN c.first_seen_at<NOW()-INTERVAL '30 days' THEN 3 ELSE 0 END
-      + CASE WHEN vp.exploitation_evidence THEN 5 ELSE 0 END
-      + LEAST(5,COALESCE(spread.n,0)-1)
-    ))::integer"""
-
-
-# Count and page must evaluate the same score, including host spread.
-_QUEUE_SOURCE_SQL = """FROM remediation_cases c
-    JOIN asset_cards card ON card.asset_id=c.asset_id
-    LEFT JOIN asset_contexts x ON x.asset_id=c.asset_id
-    LEFT JOIN vulnerability_passports vp ON vp.internal_id=c.passport_internal_id
-    LEFT JOIN (SELECT vulnerability_key,COUNT(*) n FROM remediation_cases GROUP BY vulnerability_key) spread
-      ON spread.vulnerability_key=c.vulnerability_key"""
+_QUEUE_SOURCE_SQL = queue_source()
 
 
 class RiskRepository:
@@ -226,6 +210,9 @@ class RiskRepository:
         }
 
     def summary(self) -> dict[str, Any]:
+        return risk_projection.read() or self.compute_summary()
+
+    def compute_summary(self) -> dict[str, Any]:
         score = _risk_sql()
         # OFFSET 0 prevents PostgreSQL from inlining the score into every FILTER.
         with connection.connect() as conn:
@@ -234,10 +221,7 @@ class RiskRepository:
             conn.execute("SET LOCAL parallel_tuple_cost = 0.01")
             conn.execute("SET LOCAL jit = off")
             row = conn.execute(
-                f"""SELECT COUNT(*) FILTER (WHERE risk_score >= 80) AS urgent,
-                  COUNT(*) FILTER (WHERE risk_score >= 60 AND risk_score < 80) AS high,
-                  COUNT(*) FILTER (WHERE risk_score >= 35 AND risk_score < 60) AS medium,
-                  COUNT(*) FILTER (WHERE risk_score < 35) AS low
+                f"""SELECT {RISK_COUNTS}
                   FROM (SELECT {score} risk_score {_QUEUE_SOURCE_SQL} WHERE c.status<>'resolved' OFFSET 0) scored"""
             ).fetchone()
         counts = {key: int((row or {}).get(key) or 0) for key in ("urgent", "high", "medium", "low")}

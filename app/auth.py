@@ -546,6 +546,10 @@ def cleanup_audit_events(retention_days:int=365)->int:
     return int(result.rowcount or 0)
 
 
+class LoginThrottled(HTTPException):
+    """Shared rate limit signal for UI and scoped token authentication."""
+
+
 class LoginLimiter:
     def __init__(self,attempts:int=8,window_seconds:int=300,max_keys:int=10_000):
         self.attempts = attempts
@@ -566,7 +570,7 @@ class LoginLimiter:
                 self._entries.pop(key, None)
                 return
             if len(entries) >= self.attempts:
-                raise HTTPException(429, detail={"code": "LOGIN_RATE_LIMIT", "message": "Слишком много попыток входа."})
+                raise LoginThrottled(429, detail={"code": "LOGIN_RATE_LIMIT", "message": "Слишком много попыток входа."})
     def fail(self,key:str)->None:
         now = time.monotonic()
         with self._lock:

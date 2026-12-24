@@ -17,12 +17,11 @@ import {
   valueTypeLabel,
   valuePlaceholder,
   friendlyFieldName,
-  contentDispositionFilename,
 } from "./assetQueryModel.js";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatDate } from "../shared/format.js";
-import { api } from "../api/client.js";
+import { api, downloadApiFile } from "../api/client.js";
 import { SortableHeader, useTableSort } from "../shared/table.jsx";
 import { ActionMenu, Button, Disclosure, Panel } from "../shared/ui.jsx";
 
@@ -359,7 +358,7 @@ export function AssetQueryPage({ runBusy, busy, showAlert }) {
 
   const exportCsv = () =>
     runBusy("assetQueryExport", async () => {
-      const response = await fetch("/api/asset-card-query/export", {
+      await downloadApiFile("/api/asset-card-query/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -369,18 +368,7 @@ export function AssetQueryPage({ runBusy, busy, showAlert }) {
           limit: 50000,
           offset: 0,
         }),
-      });
-      if (!response.ok) throw new Error("Не удалось сформировать CSV.");
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download =
-        contentDispositionFilename(
-          response.headers.get("content-disposition"),
-        ) || "asset-query.csv";
-      link.click();
-      URL.revokeObjectURL(url);
+      }, "asset-query.csv");
     });
 
   const incomplete = coverage.indexed_cards < coverage.total_cards;

@@ -6,8 +6,8 @@ import requests
 from fastapi import BackgroundTasks
 
 from ..core.ports import ApiSessionPorts, Provider, unbound
+from ..mpvm.client_base import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
 from ..mpvm.common import http_error, simplify_named_items
-from ..mpvm_client import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
 from ..mpvm_identity import current
 from ..services import personal_sessions
 from .routers import session_router

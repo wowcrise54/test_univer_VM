@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { usePolling } from "../../shared/usePolling.ts";
 import { api } from "../../api/client.js";
 import { Button, ConfirmDialog } from "../../shared/ui.jsx";
 import {
@@ -17,6 +18,8 @@ const states = {
 };
 const kinds = {
   assessment: "Оценка актива",
+  analytics: "Аналитика уязвимостей",
+  risk_projection: "Пересчёт сводки риска",
   sweep: "Поиск активов для оценки",
   audit_retention: "Очистка журнала аудита",
   backfill: "Обновление поискового индекса",
@@ -95,35 +98,34 @@ export function JobsPage({ currentUser }) {
   const before = pages.at(-1);
   const refresh = () => setRevision((n) => n + 1);
 
-  useEffect(() => {
-    let active = true;
-    let timer;
-    async function load() {
-      const params = new URLSearchParams();
-      if (!local) params.set("source", source);
-      if (state) params.set(local ? "state" : "status", state);
-      if (before) params.set(local ? "before" : "offset", before);
+  const params = new URLSearchParams();
+  if (!local) params.set("source", source);
+  if (state) params.set(local ? "state" : "status", state);
+  if (before) params.set(local ? "before" : "offset", before);
+  const url = path + (params.size ? "?" + params : "");
+  const onFailure = (failure) => {
+    setData(null);
+    setError(failure.message);
+  };
+  usePolling(
+    `${url}:${revision}`,
+    10000,
+    async (signal) => {
       try {
-        const result = await api(path + (params.size ? "?" + params : ""));
-        if (active) {
-          setData(result);
-          setError("");
-        }
-      } catch (e) {
-        if (active) {
-          setData(null);
-          setError(e.message);
-        }
-      } finally {
-        if (active) timer = setTimeout(load, 10000);
+        const result = await api(url, { signal });
+        if (signal.aborted) return false;
+        setData(result);
+        setError("");
+      } catch (failure) {
+        if (signal.aborted) return false;
+        onFailure(failure);
+        return ![401, 403, 404].includes(failure.status);
       }
-    }
-    load();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [source, local, state, before, revision]);
+      return true;
+    },
+    onFailure,
+    0,
+  );
 
   async function submit() {
     const retry = pending.state === "failed";
@@ -207,17 +209,21 @@ export function JobsPage({ currentUser }) {
             <span>Обновление каждые 10 с</span>
           </div>
           <div className="jobs-bar">
-            {["remote-worker", "automation-worker"].map((role) => {
-              const node = data.executors?.[role];
-              return (
-                <span key={role}>
-                  <strong>{role}</strong> ·{" "}
-                  {node ? health[node.state] : "Нет сигнала"}
-                  {node &&
-                    " · " + new Date(node.seen_at).toLocaleString("ru-RU")}
-                </span>
-              );
-            })}
+            {data.execution_mode === "embedded" ? (
+              <span>Встроенное исполнение MP VM и автоматизаций</span>
+            ) : (
+              ["remote-worker", "automation-worker"].map((role) => {
+                const node = data.executors?.[role];
+                return (
+                  <span key={role}>
+                    <strong>{role}</strong> ·{" "}
+                    {node ? health[node.state] : "Нет сигнала"}
+                    {node &&
+                      " · " + new Date(node.seen_at).toLocaleString("ru-RU")}
+                  </span>
+                );
+              })
+            )}
             {!local && (
               <a href={"/" + source}>Открыть раздел «{sources[source]}»</a>
             )}

@@ -17,6 +17,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 
 from app.diagnostics import DiagnosticConnection, DiagnosticCursor, log_event, log_exception
+from app.telemetry import observe
 
 from .circuit_breaker import _close_database_circuit, _open_database_circuit, _raise_if_database_circuit_open
 from .transactions import PooledConnection
@@ -123,6 +124,7 @@ def _checkout_pooled_connection(pool: ConnectionPool[PooledConnection]) -> psyco
         raise
     _close_database_circuit()
     connection._mpvm_checkout_pool = pool
+    observe("db_pool_wait", time.perf_counter() - started)
     log_event(
         "database",
         "db.connection.checked_out",

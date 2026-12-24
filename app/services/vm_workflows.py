@@ -4,11 +4,16 @@ import builtins
 import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, wait
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from ..diagnostics import diagnostic_context
+from ..domain.errors import QueueFull
+from ..domain.workflows import OPERATION_TERMINAL, TERMINAL, Resume, recovery
+from ..job_settings import TIMING
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..repositories import operations as operations_repo
-from ..repositories.vm_workflows import ACTIVE, TERMINAL, VmWorkflowRepository
+from ..repositories.vm_workflows import VmWorkflowRepository
 from .deferred_scan import configuration_stamp, validate_deferred
 from .execution_mode import forward
 from .personal_sessions import ReconnectRequired
@@ -20,7 +25,6 @@ if TYPE_CHECKING:
 Starter = Callable[[str, dict[str, Any], str], dict[str, Any]]
 VerificationStarter = Callable[[str, builtins.list[str], dict[str, Any]], dict[str, Any]]
 OperationAction = Callable[[str], Any]
-OPERATION_TERMINAL = {"completed", "completed_with_errors", "failed", "cancelled", "interrupted"}
 ACTIVE_OPERATIONS = {"queued", "running", "cancelling", "recovering"}
 
 
@@ -36,8 +40,12 @@ class VmWorkflowService:
     def __init__(
         self, repository: VmWorkflowRepository, runner: OperationRunner, remediation: Any,
         coverage: Any | None = None, risk: Any | None = None, reconciliation_workers: int = 3,
+        *, read_children: Callable[[builtins.list[str]], builtins.list[dict[str, Any]]] = operations_repo.workflow_children,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
         self.repository = repository
+        self.read_children = read_children
+        self.clock = clock
         self.runner = runner
         self.remediation = remediation
         self.coverage = coverage
@@ -358,11 +366,19 @@ class VmWorkflowService:
         self._schedule(workflow_id, monitor_only=True)
 
     def resume(self) -> None:
-        for workflow in self.repository.active():
+        from .execution_mode import external
+
+        if external():
+            with self._lock:
+                exclude = tuple(self._scheduled)
+            pending = self.repository.active(limit=self.runner.available("vm-workflow"), exclude=exclude)
+        else:
+            pending = self.repository.active()
+        for workflow in pending:
             self._schedule(str(workflow["workflow_id"]), monitor_only=bool(self._operation_ids(workflow)))
 
     def _schedule(self, workflow_id: str, monitor_only: bool = False) -> None:
-        from .execution_mode import owns
+        from .execution_mode import external, owns
 
         if not owns("remote"):
             return
@@ -370,7 +386,18 @@ class VmWorkflowService:
             if workflow_id in self._scheduled:
                 return
             self._scheduled.add(workflow_id)
-        future = self.runner.submit("vm-workflow", self._run, workflow_id, monitor_only)
+        try:
+            submit = self.runner.try_submit if external() else self.runner.submit
+            future = submit("vm-workflow", self._run, workflow_id, monitor_only)
+        except QueueFull:
+            self._forget(workflow_id)
+            return
+        except BaseException:
+            self._forget(workflow_id)
+            raise
+        if future is None:
+            self._forget(workflow_id)
+            return
         future.add_done_callback(lambda _: self._forget(workflow_id))
 
     def _forget(self, workflow_id: str) -> None:
@@ -378,25 +405,43 @@ class VmWorkflowService:
             self._scheduled.discard(workflow_id)
 
     def _run(self, workflow_id: str, monitor_only: bool) -> None:
+        with diagnostic_context(workflow_id=workflow_id):
+            self._drive(workflow_id, monitor_only)
+
+    def _drive(self, workflow_id: str, monitor_only: bool) -> None:
         token = self.runner.cancellations.register("vm-workflow", workflow_id)
         try:
             workflow = self.repository.get(workflow_id)
-            if not workflow or workflow["status"] not in ACTIVE:
+            if not workflow:
                 return
-            if workflow.get("cancel_requested"):
+            operation_ids = self._operation_ids(workflow)
+            action = recovery(
+                workflow["status"], cancelled=bool(workflow.get("cancel_requested")),
+                checkpoint=bool(operation_ids) or monitor_only,
+            )
+            if action == Resume.IGNORE:
+                return
+            if action == Resume.CANCEL:
                 self._finish_cancelled(workflow)
                 return
-            self.repository.update_run(workflow_id, status="running", stage=workflow.get("stage") or "starting")
-            operation_ids = self._operation_ids(workflow)
-            if not monitor_only and not operation_ids:
-                operation_ids = self._start(workflow_id, workflow)
+            started = self.repository.update_run(workflow_id, status="running", stage=workflow.get("stage") or "starting")
+            if started is None:
+                return
+            if started["status"] != "running":
+                if started["status"] == "cancelling":
+                    self._finish_cancelled(started)
+                return
+            if action == Resume.RUN:
+                with diagnostic_context(step_id="scan"):
+                    operation_ids = self._start(workflow_id, workflow)
             if not operation_ids:
                 no_operation_workflow = self.repository.get(workflow_id) or workflow
                 start_errors = (no_operation_workflow.get("result") or {}).get("start_errors") or []
                 if no_operation_workflow.get("kind") == "verification" and start_errors:
                     self._complete_without_operations(workflow_id, no_operation_workflow, start_errors)
                     return
-            self._monitor(workflow_id, operation_ids, token)
+            with diagnostic_context(step_id="postprocess", operation_id=operation_ids[0] if len(operation_ids) == 1 else None):
+                self._monitor(workflow_id, operation_ids, token)
         except ReconnectRequired:
             self.repository.update_run(workflow_id, stage="awaiting_auth")
         except Exception as exc:
@@ -428,7 +473,10 @@ class VmWorkflowService:
             result = self.scan_starter(str(request["task_id"]), request.get("options") or {}, workflow_id)
             if result.get("status") != "started":
                 raise RuntimeError(str(result.get("error") or f"Scan was not started: {result.get('status')}"))
-            operation_id = str(result.get("operation_id") or result.get("postprocess_run_id"))
+            identifier = result.get("operation_id") or result.get("postprocess_run_id")
+            if not identifier:
+                raise RuntimeError("MP VM did not confirm an operation ID. Check the remote result before retrying.")
+            operation_id = str(identifier)
             self.repository.update_step(workflow_id, "validation", status="completed", progress_percent=100)
             self.repository.update_step(workflow_id, "scan", status="completed", progress_percent=100, result={"task_id": request["task_id"]})
             self.repository.update_step(workflow_id, "postprocess", status="running", operation_id=operation_id)
@@ -485,15 +533,23 @@ class VmWorkflowService:
     def _monitor(self, workflow_id: str, operation_ids: builtins.list[str], token: threading.Event) -> None:
         if not operation_ids:
             raise RuntimeError("Workflow has no child operations.")
+        missing_since: float | None = None
         while True:
             current = self.repository.get(workflow_id)
-            if not current:
+            if not current or current.get("status") in TERMINAL:
                 return
             if token.is_set() or current.get("cancel_requested"):
                 self._finish_cancelled(current)
                 return
-            operations = [self._operation(value) for value in operation_ids]
-            known = [item for item in operations if item]
+            known = self.read_children(operation_ids)
+            if len(known) < len(operation_ids):
+                now = self.clock()
+                if missing_since is None:
+                    missing_since = now
+                elif now - missing_since >= TIMING.recovery:
+                    raise RuntimeError("Дочерняя операция не найдена. Проверьте результат запуска в MP VM.")
+            else:
+                missing_since = None
             if not known:
                 if token.wait(1):
                     continue
@@ -511,7 +567,8 @@ class VmWorkflowService:
                 self.repository.update_run(workflow_id, progress_percent=min(90, 35 + round(average * 0.55)))
             if all(item.get("status") in OPERATION_TERMINAL for item in known) and len(known) == len(operation_ids):
                 failed = [item for item in known if item.get("status") != "completed"]
-                self._reconcile(workflow_id, current, known, failed)
+                with diagnostic_context(step_id="reconcile"):
+                    self._reconcile(workflow_id, current, known, failed)
                 return
             token.wait(1)
 
@@ -591,10 +648,6 @@ class VmWorkflowService:
         self.repository.update_run(workflow_id, status="cancelled", stage="cancelled")
         if workflow.get("campaign_id"):
             self.repository.set_campaign_verification(workflow["campaign_id"], workflow_id, "failed", "Проверка отменена.")
-
-    @staticmethod
-    def _operation(operation_id: str) -> dict[str, Any] | None:
-        return operations_repo.get_operation(operation_id, sync_sources=True)
 
     @staticmethod
     def _operation_ids(workflow: dict[str, Any]) -> builtins.list[str]:

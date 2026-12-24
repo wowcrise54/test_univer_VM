@@ -51,7 +51,9 @@ it("filters jobs without granting control to readers", async () => {
   expect(screen.queryByText("Повторить")).toBeNull();
   fireEvent.click(screen.getByText("С ошибкой 1"));
   expect(await screen.findByText(/Оценка актива/)).toBeTruthy();
-  expect(api).toHaveBeenLastCalledWith("/api/system/jobs?state=failed");
+  expect(api).toHaveBeenLastCalledWith("/api/system/jobs?state=failed", {
+    signal: expect.any(AbortSignal),
+  });
 });
 
 it.each([
@@ -113,6 +115,7 @@ it("shows only permitted sources and keeps execution monitoring read-only", asyn
   expect(await screen.findByText("run1")).toBeTruthy();
   expect(api).toHaveBeenLastCalledWith(
     "/api/system/jobs?source=automations&status=failed",
+    { signal: expect.any(AbortSignal) },
   );
 });
 
@@ -139,7 +142,19 @@ it("pages operations independently from local jobs", async () => {
   await screen.findByText("Назад");
   expect(api).toHaveBeenLastCalledWith(
     "/api/system/jobs?source=operations&offset=50",
+    { signal: expect.any(AbortSignal) },
   );
   fireEvent.click(screen.getByText("Локальная очередь"));
-  expect(api).toHaveBeenLastCalledWith("/api/system/jobs");
+  expect(api).toHaveBeenLastCalledWith("/api/system/jobs", {
+    signal: expect.any(AbortSignal),
+  });
+});
+
+it("labels an embedded executor without reporting missing external processes", async () => {
+  api.mockResolvedValue({ ...data, execution_mode: "embedded", executors: {} });
+  render(<JobsPage currentUser={{ permissions: ["security.jobs.read"] }} />);
+  expect(
+    await screen.findByText("Встроенное исполнение MP VM и автоматизаций"),
+  ).toBeTruthy();
+  expect(screen.queryByText("Нет сигнала")).toBeNull();
 });

@@ -27,21 +27,23 @@ docker compose -p mpvm-ui-tests -f compose.test.yml run --rm tests python -m pyt
 
 Каждый тест ограничен 120 секундами (`pytest-timeout`, `addopts` в `pyproject.toml`): зависший тест падает за 2 минуты, а не останавливает весь прогон на неопределённое время. Не запускайте прогон, пока дерево исходников изменяется параллельно (stash/commit во время теста даёт ложные ошибки alembic и зависание).
 
-`frontend-tests` запускает Vitest с покрытием, ESLint, Prettier и Vite build. `e2e` использует системный Chromium внутри образа и запускает приложение в браузере через Playwright. В этих контейнерах внешняя сеть отключена; браузерные API-ответы подменены fixtures, реальные операции MP VM не запускаются.
+`frontend-tests` проверяет границы импортов, запускает TypeScript, Vitest с покрытием, ESLint, Prettier и Vite build. Для сверки команд с OpenAPI выполните `docker compose -p mpvm-ui-tests -f compose.test.yml run --rm --build --no-deps tests python -m scripts.generate_client_types --check`. `e2e` использует системный Chromium внутри образа и запускает приложение в браузере через Playwright. В этих контейнерах внешняя сеть отключена; браузерные API-ответы подменены fixtures, реальные операции MP VM не запускаются.
 
 Отчёты сохраняются в `output/coverage-python.json`, `output/coverage-js/coverage-summary.json`, `output/playwright/report/`; неудачные e2e оставляют traces и screenshots в `output/playwright/results/`. Сборка frontend остаётся внутри временного test-контейнера.
+
+В `tests/test_architecture_contracts.py` сравниваются сигнатуры 211 исходных операций и 68 моделей. В отдельном интерпретаторе внутри Docker проверяется загрузка API, процессов исполнения и модулей интеграции без предварительных импортов. `tests/integration/test_progress_stream_db.py` запускает Uvicorn на loopback и проверяет получение события браузерной сессией через HTTP.
 
 ## Python quality gate и пороги покрытия
 
 После получения обоих отчётов:
 
 ```powershell
-docker compose -p mpvm-ui-tests -f compose.test.yml run --rm --no-deps tests sh -c 'ruff check app/core app/api app/automations app/domain app/mpvm app/repositories app/services app/factory.py mcp_server tests/test_architecture.py tests/test_automations.py tests/mcp_server && mypy app/core app/api app/automations app/domain app/mpvm app/repositories app/services app/factory.py mcp_server && python scripts/check_coverage_thresholds.py --report output/coverage-python.json && python scripts/check_coverage_ratchet.py --python output/coverage-python.json --frontend output/coverage-js/coverage-summary.json'
+docker compose -p mpvm-ui-tests -f compose.test.yml run --rm --no-deps tests sh -c 'ruff check app/core app/api app/automations app/domain app/mpvm app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/wiring.py app/mpvm_client.py mcp_server tests/test_architecture.py tests/architecture_rules.py tests/test_architecture_contracts.py tests/test_automations.py tests/mcp_server && mypy app/core app/api app/automations app/domain app/mpvm app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/wiring.py app/mpvm_client.py mcp_server && python scripts/check_coverage_thresholds.py --report output/coverage-python.json && python scripts/check_coverage_ratchet.py --python output/coverage-python.json --frontend output/coverage-js/coverage-summary.json'
 ```
 
 `.coverage-ratchet.json` защищает общее покрытие строк отдельно для Python и frontend. `.coverage-thresholds.json` задаёт пороги ветвей для критической и остальных групп backend, а `module_floors` — отдельные требования строк/ветвей для выбранных модулей. Отсутствующий в отчёте модуль тоже приводит к отказу gate.
 
-Vitest учитывает все `src/**/*.js` и `src/**/*.jsx`, включая не импортированные тестами исходники; исключены только сами `src/test/`. Для Python измеряются строки и ветви всего `app`. Проценты строк и ветвей считаются отдельно: объединённый `percent_covered` в pytest-cov JSON не является процентом строк.
+Vitest учитывает все `src/**/*.js`, `src/**/*.jsx`, `src/**/*.ts` и `src/**/*.tsx`, включая не импортированные тестами исходники; исключены только сами `src/test/`. Для Python измеряются строки и ветви всего `app`. Проценты строк и ветвей считаются отдельно: объединённый `percent_covered` в pytest-cov JSON не является процентом строк.
 
 ## Что проверяют расширенные наборы
 

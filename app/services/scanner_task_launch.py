@@ -8,21 +8,18 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import requests
-from fastapi import BackgroundTasks, HTTPException
 
-from ..api.schemas import DeleteScannerTaskRequest, ScannerTaskRequest, StartScannerTaskRequest
+from ..contracts import DeleteScannerTaskRequest, ScannerTaskRequest, StartScannerTaskRequest
 from ..core.ports import Provider, ServicesScannerTaskLaunchPorts, unbound
-from ..mpvm.common import as_dict, http_error
+from ..core.tasks import TaskSink
+from ..domain.errors import Conflict, InvalidInput, NotFound
+from ..mpvm.asset_queries import build_asset_id_pdql_for_ips
+from ..mpvm.client_base import MpVmApiError
+from ..mpvm.common import as_dict, request_error
 from ..mpvm.docker_vulnerabilities import docker_scan_group_name
+from ..mpvm.export_csv import extract_asset_ids_from_csv, extract_ips_from_csv
+from ..mpvm.scanner_payload import build_disabled_daily_trigger, build_scanner_task_payload
 from ..mpvm.scanner_task_rows import build_precheck_task_name, remote_scanner_task_exists
-from ..mpvm_client import (
-    MpVmApiError,
-    build_asset_id_pdql_for_ips,
-    build_disabled_daily_trigger,
-    build_scanner_task_payload,
-    extract_asset_ids_from_csv,
-    extract_ips_from_csv,
-)
 from ..persistence import codecs
 from ..repositories import assets as assets_repo
 from ..repositories import operations as operations_repo
@@ -35,7 +32,7 @@ from ..services.execution_mode import external, forward, invoke
 from ..services.scan_postprocess import SCAN_LOG, complete_for_removal, scan_log
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
 
 
 ports: Provider[ServicesScannerTaskLaunchPorts] = unbound
@@ -43,7 +40,7 @@ ports: Provider[ServicesScannerTaskLaunchPorts] = unbound
 
 def _start_scanner_task_request(
     task_id: str, options: StartScannerTaskRequest, clean_idempotency_key: str | None,
-    *, background_tasks: BackgroundTasks | None = None,
+    *, background_tasks: TaskSink | None = None,
 ) -> dict[str, Any]:
     if forward():
         return invoke("start", options, task_id, clean_idempotency_key, defer_start=background_tasks is not None)
@@ -115,7 +112,7 @@ def _start_scanner_task_request(
                     task_id,
                 )
         if isinstance(exc, MpVmApiError | requests.RequestException):
-            raise http_error(exc) from exc
+            raise request_error(exc) from exc
         raise
 
     result["configuration_update"] = configuration_update
@@ -152,9 +149,7 @@ def sync_scanner_task_configuration_before_start(
     local_task = tasks_repo.get_scan_task(task_id)
     task_payload = local_task.get("payload") if isinstance(local_task, dict) else None
     if not isinstance(task_payload, dict) or not task_payload:
-        raise HTTPException(
-            status_code=409,
-            detail={
+        raise Conflict({
                 "code": "LOCAL_SCANNER_TASK_CONFIGURATION_REQUIRED",
                 "message": "Save the scanner task in the client before starting it.",
             },
@@ -188,7 +183,7 @@ def delete_scanner_task_idempotent(
     replay = operations_repo.get_operation_by_idempotency_key(clean_key)
     if replay:
         if replay.get("kind") != "task_delete":
-            raise HTTPException(status_code=409, detail={"code": "IDEMPOTENCY_KEY_CONFLICT", "message": "Idempotency key belongs to another operation.", "component": "operations"})
+            raise Conflict({"code": "IDEMPOTENCY_KEY_CONFLICT", "message": "Idempotency key belongs to another operation.", "component": "operations"})
         return {**(replay.get("result") or {}), "idempotent_replay": True, "operation_id": replay["operation_id"]}
     operation_id = str(uuid.uuid4())
     if payload.mode == "auto":
@@ -286,7 +281,7 @@ def scanner_task_payload(payload: ScannerTaskRequest) -> dict[str, Any]:
         return ports().scanner_task_payload(validated)
     include_targets = [item.strip() for item in payload.include_targets if item.strip()]
     if not include_targets:
-        raise HTTPException(status_code=422, detail="include_targets is required")
+        raise InvalidInput("include_targets is required")
     return build_scanner_task_payload(
         name=payload.name,
         description=payload.description,
@@ -434,7 +429,7 @@ def run_precheck_for_scanner_task(
 ) -> dict[str, Any]:
     local_task = tasks_repo.get_scan_task(task_id)
     if not local_task or not isinstance(local_task.get("payload"), dict):
-        raise HTTPException(status_code=404, detail="Local scanner task payload not found. Create or update the task first.")
+        raise NotFound("Local scanner task payload not found. Create or update the task first.")
 
     audit_payload = copy.deepcopy(local_task["payload"])
     precheck_payload = copy.deepcopy(audit_payload)
@@ -533,13 +528,13 @@ def run_false_targets_precheck(
     source = tasks_repo.get_scan_task(source_precheck_task_id)
     result = source.get("last_remote_response") if source else None
     if not source or not isinstance(result, dict):
-        raise HTTPException(status_code=404, detail="Precheck run not found.")
+        raise NotFound("Precheck run not found.")
     false_targets = result.get("false_targets")
     audit_task_id = result.get("audit_task_id")
     if not isinstance(false_targets, list) or not false_targets:
-        raise HTTPException(status_code=422, detail="This precheck run has no false targets.")
+        raise InvalidInput("This precheck run has no false targets.")
     if not audit_task_id:
-        raise HTTPException(status_code=422, detail="The source audit task is unavailable for this precheck run.")
+        raise InvalidInput("The source audit task is unavailable for this precheck run.")
 
     retry_payload = copy.deepcopy(source.get("payload") or {})
     trigger = as_dict(retry_payload.get("triggerParameters"))
@@ -662,7 +657,7 @@ def delete_scanner_task_impl(task_id: str, payload: DeleteScannerTaskRequest) ->
         deps.CONTAINER.services.scanner_task_folders.unassign_task(task_id)
         return response
     except (MpVmApiError, requests.RequestException) as exc:
-        raise http_error(exc) from exc
+        raise request_error(exc) from exc
 
 
 def remove_assets_after_export(

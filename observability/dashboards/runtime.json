@@ -1,0 +1,320 @@
+{
+  "uid": "mpvm-runtime",
+  "title": "MP VM Client · Фоновые процессы",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Очередь заданий",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mpvm-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpvm_jobs_queued",
+          "legendFormat": "Ожидают"
+        },
+        {
+          "refId": "B",
+          "expr": "mpvm_jobs_running",
+          "legendFormat": "В работе"
+        },
+        {
+          "refId": "C",
+          "expr": "mpvm_retry_pending",
+          "legendFormat": "Повтор"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Исполнители и планировщики",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mpvm-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpvm_workers",
+          "legendFormat": "Исполнители"
+        },
+        {
+          "refId": "B",
+          "expr": "mpvm_schedulers",
+          "legendFormat": "Планировщики"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Возраст очереди",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mpvm-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpvm_queue_oldest_seconds",
+          "legendFormat": "Старейшее задание"
+        },
+        {
+          "refId": "B",
+          "expr": "mpvm_queue_wait_seconds",
+          "legendFormat": "Среднее ожидание"
+        },
+        {
+          "refId": "C",
+          "expr": "mpvm_projection_lag_seconds",
+          "legendFormat": "Старейшее событие"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Время обработки",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mpvm-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpvm_workflow_duration_seconds",
+          "legendFormat": "Задание"
+        },
+        {
+          "refId": "B",
+          "expr": "mpvm_request_duration_seconds",
+          "legendFormat": "Запрос MP VM"
+        },
+        {
+          "refId": "C",
+          "expr": "mpvm_db_pool_wait_seconds",
+          "legendFormat": "Пул PostgreSQL"
+        },
+        {
+          "refId": "D",
+          "expr": "mpvm_admission_wait_seconds",
+          "legendFormat": "Допуск MP VM"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Восстановление",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mpvm-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpvm_stuck_jobs",
+          "legendFormat": "Истекла аренда"
+        },
+        {
+          "refId": "B",
+          "expr": "mpvm_expired_scans",
+          "legendFormat": "Сканирования без владельца"
+        },
+        {
+          "refId": "C",
+          "expr": "mpvm_recoveries_1h",
+          "legendFormat": "Восстановленные за час"
+        },
+        {
+          "refId": "D",
+          "expr": "mpvm_retries_1h",
+          "legendFormat": "Повторы за час"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "События и сводка риска",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mpvm-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpvm_outbox_pending",
+          "legendFormat": "Ожидают обработки"
+        },
+        {
+          "refId": "B",
+          "expr": "mpvm_outbox_unsupported",
+          "legendFormat": "Неизвестная версия"
+        },
+        {
+          "refId": "C",
+          "expr": "mpvm_risk_revision_lag",
+          "legendFormat": "Отставание по версиям"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Слоты исполнения",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mpvm-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpvm_worker_capacity_used",
+          "legendFormat": "Занято"
+        },
+        {
+          "refId": "B",
+          "expr": "mpvm_worker_capacity",
+          "legendFormat": "Всего"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Запросы к MP VM",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mpvm-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mpvm_requests_waiting",
+          "legendFormat": "В ожидании"
+        },
+        {
+          "refId": "B",
+          "expr": "mpvm_requests_running",
+          "legendFormat": "Активны"
+        }
+      ]
+    }
+  ]
+}

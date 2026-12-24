@@ -26,6 +26,7 @@ def workflow_service():
 
     def update_run(_identifier, **values):
         workflow.update(values)
+        return workflow
 
     def update_step(_identifier, step_key, **values):
         step = next((item for item in workflow["steps"] if item["step_key"] == step_key), None)
@@ -45,6 +46,37 @@ def workflow_service():
     return SimpleNamespace(
         service=service, repository=repository, runner=runner, workflow=workflow, remediation=remediation
     )
+
+
+def test_failed_admission_releases_workflow_for_the_next_worker_tick(workflow_service, monkeypatch):
+    state = workflow_service
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    monkeypatch.setenv("MPVM_EXECUTION_ROLE", "remote")
+    state.runner.try_submit.side_effect = [None, RuntimeError("draining"), Future()]
+    state.service._schedule("wf-1")
+    with pytest.raises(RuntimeError, match="draining"):
+        state.service._schedule("wf-1")
+    state.service._schedule("wf-1")
+    state.service._schedule("wf-1")
+    assert state.runner.try_submit.call_count == 3
+
+
+@pytest.mark.parametrize("status", ["cancelling", "completed"])
+def test_state_changed_during_claim_prevents_launch(workflow_service, status):
+    state = workflow_service
+    state.repository.update_run.side_effect = lambda *a, **kw: {**state.workflow, "status": status}
+    state.service.verification_starter = MagicMock()
+    state.service._run("wf-1", False)
+    state.service.verification_starter.assert_not_called()
+    if status == "cancelling":
+        state.repository.update_run.assert_called_with("wf-1", status="cancelled", stage="cancelled")
+
+
+def test_no_child_id_is_not_a_valid_launch_checkpoint(workflow_service):
+    state = workflow_service
+    state.service.scan_starter = MagicMock(return_value={"status": "started"})
+    with pytest.raises(RuntimeError, match="operation ID"):
+        state.service._start("wf-1", {"kind": "scan", "request": {"task_id": "test"}})
 
 
 def test_expired_session_pauses_workflow_without_failing_it(workflow_service):
@@ -253,13 +285,13 @@ def test_monitor_tolerates_missing_operation_then_reconciles_saved_terminal_resu
     state = workflow_service
     state.workflow["request"] = {}
     child = {"operation_id": "child", "status": "completed", "progress_percent": 100}
-    lookup = MagicMock(side_effect=[None, child])
-    monkeypatch.setattr("app.repositories.operations.get_operation", lookup)
+    lookup = MagicMock(side_effect=[[], [child]])
+    monkeypatch.setattr(state.service, "read_children", lookup)
     token = MagicMock()
     token.is_set.return_value = False
     state.service._monitor("wf-1", ["child"], token)
     token.wait.assert_called_once_with(1)
-    lookup.assert_called_with("child", sync_sources=True)
+    lookup.assert_called_with(["child"])
     assert state.workflow["status"] == "completed"
     assert state.workflow["result"]["reconciliation"] == {"created": 1, "reopened": 0, "resolved": 2}
 
@@ -269,7 +301,7 @@ def test_monitor_waits_for_every_child_and_uses_all_children_as_progress_denomin
     state.workflow["request"] = {"options": {"reconcile": False}}
     first = {"operation_id": "one", "status": "completed", "progress_percent": 100}
     second = {"operation_id": "two", "status": "failed", "progress_percent": 100}
-    monkeypatch.setattr("app.repositories.operations.get_operation", MagicMock(side_effect=[first, None, first, second]))
+    monkeypatch.setattr(state.service, "read_children", MagicMock(side_effect=[[first], [first, second]]))
     token = MagicMock()
     token.is_set.return_value = False
     state.service._monitor("wf-1", ["one", "two"], token)
@@ -351,7 +383,7 @@ def test_cancellation_still_sets_the_local_token_without_an_operation_canceller(
 @pytest.mark.parametrize("wait_signaled", [False, True])
 def test_monitor_cancels_after_waiting_for_an_unknown_child(workflow_service, monkeypatch, wait_signaled):
     state = workflow_service
-    monkeypatch.setattr("app.repositories.operations.get_operation", MagicMock(return_value=None))
+    monkeypatch.setattr(state.service, "read_children", MagicMock(return_value=[]))
     token = MagicMock()
     token.is_set.return_value = False
 
@@ -370,7 +402,7 @@ def test_persisted_cancellation_stops_monitor_even_without_a_signaled_token(work
     state = workflow_service
     state.workflow["cancel_requested"] = True
     lookup = MagicMock()
-    monkeypatch.setattr("app.repositories.operations.get_operation", lookup)
+    monkeypatch.setattr(state.service, "read_children", lookup)
     token = MagicMock(is_set=MagicMock(return_value=False))
     state.service._monitor("wf-1", ["child"], token)
     assert state.workflow["status"] == "cancelled"
@@ -401,18 +433,43 @@ def test_monitor_does_not_repeat_unchanged_progress_updates(workflow_service, mo
     state = workflow_service
     state.workflow["steps"][2]["progress_percent"] = 100
     state.workflow["request"] = {"options": {"reconcile": False}}
-    monkeypatch.setattr("app.repositories.operations.get_operation",
-        MagicMock(
-            return_value={
-                "operation_id": "child",
-                "status": "completed",
-                "progress_percent": 100,
-            }
-        ),
-    )
+    monkeypatch.setattr(state.service, "read_children", MagicMock(return_value=[
+        {"operation_id": "child", "status": "completed", "progress_percent": 100},
+    ]))
     state.service._monitor("wf-1", ["child"], MagicMock(is_set=MagicMock(return_value=False)))
     assert state.workflow["status"] == "completed"
     assert not any(
         call.args[1] == "postprocess" and "status" not in call.kwargs
         for call in state.repository.update_step.call_args_list
     )
+
+
+def test_deleted_workflow_cannot_start_after_lost_claim(workflow_service):
+    state = workflow_service
+    state.repository.update_run.side_effect = lambda *a, **kw: None
+    state.service.verification_starter = MagicMock()
+    state.service._run("wf-1", False)
+    state.service.verification_starter.assert_not_called()
+
+
+def test_embedded_admission_leaves_durable_work_for_rediscovery(workflow_service):
+    from app.domain.errors import QueueFull
+
+    state = workflow_service
+    state.runner.submit.side_effect = QueueFull()
+    state.service._schedule("wf-1")
+    assert not state.service._scheduled
+    state.repository.update_run.assert_not_called()
+
+
+def test_missing_child_times_out_without_replaying_scan(workflow_service):
+    state = workflow_service
+    state.workflow["result"] = {"operation_ids": ["unknown"]}
+    state.service.read_children = MagicMock(return_value=[])
+    state.service.clock = MagicMock(side_effect=[0, 0.1, 100000])
+    state.service.verification_starter = MagicMock()
+    state.service._run("wf-1", True)
+    assert state.workflow["status"] == "failed"
+    assert "Дочерняя операция" in state.workflow["error"]["message"]
+    state.service.verification_starter.assert_not_called()
+    state.remediation.reconcile_all.assert_not_called()

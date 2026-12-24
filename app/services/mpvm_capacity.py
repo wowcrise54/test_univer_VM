@@ -12,6 +12,7 @@ import requests
 from ..diagnostics import log_exception
 from ..mpvm_lanes import lane
 from ..repositories import mpvm_capacity as store
+from ..telemetry import observe
 
 # Interleave 6/6/5/3 turns. An idle lane never blocks another one.
 ROTATION = ("interactive", "manual", "automation", "sync") * 3 + (
@@ -52,7 +53,8 @@ def feedback(response: requests.Response, elapsed: float) -> int:
 def permit(url: str) -> Iterator[list[requests.Response]]:
     endpoint = origin(url)
     token = uuid4()
-    deadline = monotonic() + WAIT_SECONDS
+    waiting = monotonic()
+    deadline = waiting + WAIT_SECONDS
     done = Event()
     outcome = 0
     responses: list[requests.Response] = []
@@ -65,6 +67,7 @@ def permit(url: str) -> Iterator[list[requests.Response]]:
             delay = min(0.5, delay * 1.5)
         Thread(target=_renew, args=(token, done), daemon=True, name="mpvm-permit").start()
         started = monotonic()
+        observe("admission", started - waiting)
         try:
             yield responses
         except requests.Timeout:
@@ -73,6 +76,8 @@ def permit(url: str) -> Iterator[list[requests.Response]]:
         else:
             if responses:
                 outcome = feedback(responses[0], monotonic() - started)
+        finally:
+            observe("request", monotonic() - started)
     finally:
         done.set()
         try:

@@ -277,15 +277,18 @@ class AutomationRepository:
         result["steps"] = [self._decode_step(item) for item in _rows(steps)]
         return result
 
-    def resumable_runs(self, *, registered: bool = False) -> list[dict[str, Any]]:
+    def resumable_runs(
+        self, *, registered: bool = False, limit: int | None = None, exclude: tuple[str, ...] = (),
+    ) -> list[dict[str, Any]]:
         with connection.connect() as conn:
             rows = conn.execute(
                 """SELECT run_id FROM automation_runs r WHERE status = ANY(%s)
                    AND (NOT %s OR EXISTS (
                        SELECT FROM operations o WHERE o.kind='automation_run' AND o.source_id=r.run_id::text
                    ) OR r.created_at::timestamptz < now() - interval '1 minute')
-                   ORDER BY created_at""",
-                (["queued", "running", "cancelling"], registered),
+                   AND NOT (r.run_id::text=ANY(%s::text[]))
+                   ORDER BY cancel_requested DESC, created_at, run_id LIMIT %s""",
+                (["queued", "running", "cancelling"], registered, list(exclude), limit),
             ).fetchall()
         result = []
         for row in rows:

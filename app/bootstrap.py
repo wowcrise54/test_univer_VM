@@ -13,8 +13,10 @@ from .diagnostics import log_event
 from .persistence.connection import close_connection_pool
 from .services import asset_card_builder, mpvm_session
 from .services.asset_card_refresh import execute_automation_step
+from .services.execution_mode import external
 from .services.passport_link_repair import PassportLinkRepairScheduler
 from .services.passport_scheduler import PassportSyncScheduler
+from .services.personal_sessions import resume_personal
 from .services.scan_lease import drain as drain_scans
 from .services.scan_postprocess import resume_scan_postprocess_runs, scan_log
 from .services.vulnerability_dashboard import VulnerabilityDashboardScheduler
@@ -23,25 +25,23 @@ from .wiring import bind_ports
 
 
 class Application:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, container: AppContainer | None = None) -> None:
+        if container is not None and container.settings != settings:
+            raise ValueError("Container settings must match the application")
+        self.CONTAINER = container if container is not None else AppContainer(settings)
+        limits = self.CONTAINER.limits
         self.state = RuntimeState()
         self.EXPORTS_DIR = Path(os.getenv("MPVM_EXPORTS_DIR", "exports"))
         self.SAMPLE_CSV = Path("host_software_vulnerabilities_10.104.103.0_24.csv")
         self.SETTINGS = settings
-        self.BACKGROUND_REQUEST_LIMIT = min(32, self.SETTINGS.background_request_limit)
-        self.ASSET_CARD_REQUEST_WORKERS = min(
-            self.BACKGROUND_REQUEST_LIMIT,
-            min(20, self.SETTINGS.asset_card_request_workers),
-        )
-        self.SCAN_POSTPROCESS_WORKERS = min(10, self.SETTINGS.scan_postprocess_workers)
-        self.ASSET_CARD_REFRESH_WORKERS = min(10, self.SETTINGS.asset_card_refresh_workers, self.SCAN_POSTPROCESS_WORKERS)
-        self.SCAN_ASSET_PROCESS_WORKERS = min(4, self.SETTINGS.scan_asset_process_workers)
-        self.SCAN_TARGET_RESOLUTION_WORKERS = min(4, self.SETTINGS.scan_target_resolution_workers)
-        self.RECONCILIATION_WORKERS = min(4, self.SETTINGS.reconciliation_workers)
-        self.PASSPORT_DETAIL_WORKERS = min(
-            self.BACKGROUND_REQUEST_LIMIT,
-            min(32, self.SETTINGS.passport_detail_workers),
-        )
+        self.BACKGROUND_REQUEST_LIMIT = limits.requests
+        self.ASSET_CARD_REQUEST_WORKERS = limits.card_requests
+        self.SCAN_POSTPROCESS_WORKERS = limits.scans
+        self.ASSET_CARD_REFRESH_WORKERS = limits.card_refresh
+        self.SCAN_ASSET_PROCESS_WORKERS = limits.scan_assets
+        self.SCAN_TARGET_RESOLUTION_WORKERS = limits.scan_targets
+        self.RECONCILIATION_WORKERS = limits.reconciliation
+        self.PASSPORT_DETAIL_WORKERS = limits.passport_details
         self.PASSPORT_DETAIL_TTL_HOURS = min(8760, self.SETTINGS.passport_detail_ttl_hours)
         self.PASSPORT_DETAIL_DB_BATCH_SIZE = 100
         self.ASSET_METADATA_TTL_SECONDS = min(86400, self.SETTINGS.asset_metadata_ttl_seconds)
@@ -56,7 +56,6 @@ class Application:
         self.DOCKER_DYNAMIC_GROUP_RETENTION_SECONDS = min(86400, self.SETTINGS.docker_dynamic_group_retention_seconds)
         self.DOCKER_DYNAMIC_GROUP_PARENT_ID = "00000000-0000-0000-0000-000000000002"
         self.DOCKER_DYNAMIC_GROUP_PREDICATE = "(ImageSet)"
-        self.CONTAINER = AppContainer(self.SETTINGS)
         self.SESSION = self.CONTAINER.session
         self.AUTOMATION_REPOSITORY = AutomationRepository()
         self.AUTOMATION_SERVICE: AutomationService | None = None
@@ -64,8 +63,8 @@ class Application:
         self.MPVM_ENV_CONNECT_BACKOFF_SECONDS = 30.0
         self.BACKGROUND_REQUEST_SEMAPHORE = self.CONTAINER.background_request_semaphore
         self.ASSET_CARD_REFRESH_SEMAPHORE = self.CONTAINER.asset_card_refresh_semaphore
-        self.ASSET_CARD_BUILD_WORKERS = 2
-        self.ASSET_CARD_BUILD_SEMAPHORE = threading.BoundedSemaphore(self.ASSET_CARD_BUILD_WORKERS)
+        self.ASSET_CARD_BUILD_WORKERS = limits.card_builds
+        self.ASSET_CARD_BUILD_SEMAPHORE = self.CONTAINER.asset_card_build_semaphore
         self.ASSET_METADATA_CACHE = self.CONTAINER.asset_metadata_cache
         self.ASSET_METADATA_INFLIGHT = self.CONTAINER.asset_metadata_inflight
         self.ASSET_METADATA_CACHE_LOCK = self.CONTAINER.asset_metadata_cache_lock
@@ -116,7 +115,17 @@ class Application:
         )
         return configured and self.SESSION.client is not None and self.SESSION.access_token is not None
 
-    def _ensure_daily_digest(self) -> None:
+    def _housekeeping(self) -> None:
+        retry = self.CONTAINER.operation_runner.rediscover
+        if not external() and retry.is_set():
+            retry.clear()
+            try:
+                self.resume_connected_workflows()
+                resume_personal(self.resume_connected_workflows, cleanup=True)
+                self.get_automation_service().resume_deferred()
+            except Exception:
+                retry.set()
+                raise
         self.CONTAINER.services.remediation.ensure_daily_digest(
             webhook_enabled=bool(self.SETTINGS.automation_webhook_url)
         )
@@ -129,7 +138,7 @@ class Application:
                 self.SETTINGS,
                 execute_automation_step,
                 self.automation_service_account_ready,
-                self._ensure_daily_digest,
+                self._housekeeping,
             )
         return self.AUTOMATION_SERVICE
 

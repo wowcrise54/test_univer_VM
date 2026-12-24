@@ -22,6 +22,7 @@ from ..diagnostics import (
     parse_http_body,
     redact,
 )
+from ..domain.errors import ServiceError
 from ..mpvm_identity import Principal, current
 from ..persistence import connection
 
@@ -299,7 +300,7 @@ def operator_error_message(status_code: int, component: str, message: str) -> st
     return message or f"Ошибка компонента {component}."
 
 
-def structured_http_error(request: Request, exc: HTTPException) -> JSONResponse:
+def structured_http_error(request: Request, exc: HTTPException | ServiceError) -> JSONResponse:
     detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
     message = str(detail.get("message") or detail.get("operator_message") or "Request failed")
     component = str(detail.get("component") or error_component(request.url.path))

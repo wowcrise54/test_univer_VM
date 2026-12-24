@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from ..auth import effective_permissions
 from ..core.ports import ApiSystemPorts, Provider, unbound
-from ..mpvm_client import (
+from ..mpvm.endpoints import (
     ASSET_CARD_PDQL,
     DOCKER_VULNERABILITY_PDQL,
     SOFTWARE_VULN_PDQL,
@@ -20,6 +20,7 @@ from ..mpvm_identity import current
 from ..persistence import circuit_breaker, connection
 from ..repositories import external_operations, jobs, runtime_nodes
 from ..services import personal_sessions
+from ..services.execution_mode import external
 from ..services.job_runtime import job_alerts, worker_status
 from ..services.mpvm_session import mpvm_session_connected
 from .routers import system_router
@@ -53,7 +54,11 @@ def background_jobs(
         if f"{source}.read" not in effective_permissions(getattr(request.state, "user", None) or {}):
             raise HTTPException(403, "Недостаточно прав для просмотра раздела.")
         result = jobs.activity(source, status, offset)
-    return {**result, "nodes": worker_status(True), "executors": runtime_nodes.execution_status()}
+    return {
+        **result, "nodes": worker_status(True),
+        "execution_mode": "external" if external() else "embedded",
+        "executors": runtime_nodes.execution_status() if external() else {},
+    }
 
 
 @system_router.post("/api/system/jobs/{job_id}/{action}")

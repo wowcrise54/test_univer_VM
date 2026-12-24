@@ -7,11 +7,11 @@ from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
 
-from ..api.schemas import VulnerabilityPassportQueryRequest
+from ..contracts import VulnerabilityPassportQueryRequest
 from ..core.config import Settings
 from ..core.runtime import OperationRunner
 from ..diagnostics import log_event, log_exception
-from ..mpvm_client import VULNER_PASSPORT_PDQL
+from ..mpvm.endpoints import VULNER_PASSPORT_PDQL
 from ..repositories import passport_refresh
 from .execution_mode import external
 

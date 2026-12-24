@@ -1,28 +1,90 @@
-import { AssetCardsPage } from "../pages/AssetCardsPage.jsx";
-import { AssetQueryPage } from "../pages/AssetQueryPage.jsx";
-import { ConnectionPage } from "../pages/ConnectionPage.jsx";
-import { ExportPage } from "../pages/ExportPage.jsx";
-import { PassportsPage } from "../pages/PassportsPage.jsx";
-import { OperationsPage } from "../pages/OperationsPage.jsx";
-import { AutomationsPage } from "../pages/AutomationsPage.jsx";
-import { TasksPage } from "../pages/TasksPage.jsx";
-import { DashboardsPage } from "../pages/DashboardsPage.jsx";
 import { VulnerabilitiesPage } from "../pages/VulnerabilitiesPage.jsx";
-import { RemediationPage } from "../pages/RemediationPage.jsx";
 import { AlertStack, Sidebar, SystemBanner, Topbar } from "./layout.jsx";
 import { AppDataProvider, useAppDataContext } from "./AppDataContext.jsx";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { RouteBoundary } from "./RouteBoundary.tsx";
 import { useRouter } from "./router.js";
 import { useTheme } from "./theme.jsx";
 import { AuthGate } from "../features/auth/AuthGate.jsx";
-import { UsersPage } from "../features/auth/UsersPage.jsx";
 import { JobAlerts } from "../features/notifications/JobAlerts.jsx";
-import { JobsPage } from "../features/jobs/JobsPage.jsx";
 import { VmManagementPage } from "../pages/VmManagementPage.jsx";
-import { AssetGroupsPage } from "../pages/AssetGroupsPage.jsx";
-import { TeamTasksPage } from "../features/team-tasks/TeamTasksPage.jsx";
-import { TaskPresetsPage } from "../features/task-presets/TaskPresetsPage.jsx";
 import { defaultRoutePath, landingPathForUser } from "./navigation.js";
+
+const AssetCardsPage = lazy(() =>
+  import("../pages/AssetCardsPage.jsx").then(({ AssetCardsPage }) => ({
+    default: AssetCardsPage,
+  })),
+);
+const AssetQueryPage = lazy(() =>
+  import("../pages/AssetQueryPage.jsx").then(({ AssetQueryPage }) => ({
+    default: AssetQueryPage,
+  })),
+);
+const ConnectionPage = lazy(() =>
+  import("../pages/ConnectionPage.jsx").then(({ ConnectionPage }) => ({
+    default: ConnectionPage,
+  })),
+);
+const ExportPage = lazy(() =>
+  import("../pages/ExportPage.jsx").then(({ ExportPage }) => ({
+    default: ExportPage,
+  })),
+);
+const PassportsPage = lazy(() =>
+  import("../pages/PassportsPage.jsx").then(({ PassportsPage }) => ({
+    default: PassportsPage,
+  })),
+);
+const OperationsPage = lazy(() =>
+  import("../pages/OperationsPage.jsx").then(({ OperationsPage }) => ({
+    default: OperationsPage,
+  })),
+);
+const AutomationsPage = lazy(() =>
+  import("../pages/AutomationsPage.jsx").then(({ AutomationsPage }) => ({
+    default: AutomationsPage,
+  })),
+);
+const TasksPage = lazy(() =>
+  import("../pages/TasksPage.jsx").then(({ TasksPage }) => ({
+    default: TasksPage,
+  })),
+);
+const DashboardsPage = lazy(() =>
+  import("../pages/DashboardsPage.jsx").then(({ DashboardsPage }) => ({
+    default: DashboardsPage,
+  })),
+);
+const RemediationPage = lazy(() =>
+  import("../pages/RemediationPage.jsx").then(({ RemediationPage }) => ({
+    default: RemediationPage,
+  })),
+);
+const UsersPage = lazy(() =>
+  import("../features/auth/UsersPage.jsx").then(({ UsersPage }) => ({
+    default: UsersPage,
+  })),
+);
+const JobsPage = lazy(() =>
+  import("../features/jobs/JobsPage.jsx").then(({ JobsPage }) => ({
+    default: JobsPage,
+  })),
+);
+const AssetGroupsPage = lazy(() =>
+  import("../pages/AssetGroupsPage.jsx").then(({ AssetGroupsPage }) => ({
+    default: AssetGroupsPage,
+  })),
+);
+const TeamTasksPage = lazy(() =>
+  import("../features/team-tasks/TeamTasksPage.jsx").then(
+    ({ TeamTasksPage }) => ({ default: TeamTasksPage }),
+  ),
+);
+const TaskPresetsPage = lazy(() =>
+  import("../features/task-presets/TaskPresetsPage.jsx").then(
+    ({ TaskPresetsPage }) => ({ default: TaskPresetsPage }),
+  ),
+);
 
 export function App({ initialSession }) {
   return (
@@ -112,13 +174,16 @@ function AppShell({ navigate, path, search, route, auth }) {
           <JobAlerts key={auth.user.id} onNavigate={navigate} />
         )}
         <AlertStack alerts={appData.alerts} onDismiss={appData.dismissAlert} />
-        <ActivePage
-          key={`${activeRouteId}:${search}`}
-          routeId={activeRouteId}
-          onNavigate={navigate}
-          currentUser={auth.user}
-          {...appData}
-        />
+        <RouteBoundary key={`${activeRouteId}:${search}`}>
+          <Suspense fallback={<p role="status">Загрузка раздела…</p>}>
+            <ActivePage
+              routeId={activeRouteId}
+              onNavigate={navigate}
+              currentUser={auth.user}
+              {...appData}
+            />
+          </Suspense>
+        </RouteBoundary>
       </main>
     </div>
   );

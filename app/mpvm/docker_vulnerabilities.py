@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from ..mpvm_client import MpVmClient
+from .client import MpVmClient
 from .collection_pages import CollectionPages
 from .common import as_dict, clean_text, first_present, number_or_none
 from .scan_results import extract_asset_grid_records, extract_asset_grid_total

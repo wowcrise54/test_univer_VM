@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { usePolling } from "../../shared/usePolling.ts";
 import { api } from "../../api/client.js";
 
 const labels = {
@@ -13,32 +14,29 @@ export function JobAlerts({ onNavigate }) {
   const [data, setData] = useState(null);
   const [stale, setStale] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    let timer;
-    async function refresh() {
+  const clear = () => {
+    setData(null);
+    setStale(false);
+  };
+  usePolling(
+    "job-alerts",
+    10000,
+    async (signal) => {
       try {
-        const result = await api("/api/system/jobs/alerts");
-        if (!active) return;
+        const result = await api("/api/system/jobs/alerts", { signal });
+        if (signal.aborted) return false;
         setData(result);
         setStale(false);
       } catch (error) {
-        if (!active) return;
-        if ([401, 403].includes(error.status)) {
-          setData(null);
-          setStale(false);
-          return;
-        }
+        if (signal.aborted) return false;
+        if ([401, 403, 404].includes(error.status)) throw error;
         setStale(true);
       }
-      timer = setTimeout(refresh, 10000);
-    }
-    refresh();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, []);
+      return true;
+    },
+    clear,
+    0,
+  );
 
   const counts = data?.counts ?? {};
   const nodes = Object.entries(data?.unavailable ?? {});

@@ -5,9 +5,11 @@ from typing import Any, Literal
 
 import uvicorn
 from fastapi import BackgroundTasks, FastAPI
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ..diagnostics import diagnostic_context
+from ..domain.errors import ServiceError
 from ..mpvm_identity import Principal, current
 from ..services.execution_mode import SOCKET
 from ..services.personal_sessions import ReconnectRequired, read
@@ -17,6 +19,11 @@ from .scanner_tasks import retry_false_precheck
 from .schemas import AssetCardBuildRequest, AssetCardRefreshScanRequest, StartScannerTaskRequest
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(ServiceError)
+def service_failure(_request: Any, exc: ServiceError) -> JSONResponse:
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 
 
 class Command(BaseModel):

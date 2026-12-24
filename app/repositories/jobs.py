@@ -7,6 +7,7 @@ from uuid import uuid4
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
+from ..domain.workflows import settle_attempt
 from ..job_settings import TIMING
 from ..persistence.connection import connect
 
@@ -107,7 +108,8 @@ def control(job_id: int, action: str, version: str) -> bool:
             return False
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("runtime:" + row["kind"],))
         return bool(conn.execute("""
-            UPDATE runtime_jobs j SET state='queued',attempts=0,progress=0,finished_at=NULL,available_at=now()
+            UPDATE runtime_jobs j SET state='queued',attempts=0,progress=0,finished_at=NULL,available_at=now(),
+                queued_at=now(), claimed_at=NULL
             WHERE j.id=%s AND (depends_on IS NULL OR EXISTS (
                 SELECT FROM runtime_jobs p WHERE p.id=j.depends_on AND p.state='done'))
             AND NOT EXISTS (SELECT FROM runtime_jobs a WHERE a.kind=j.kind AND a.state IN ('queued','running')
@@ -163,15 +165,16 @@ def schedule_assessments(key: str, ids: list[str]) -> None:
 def dispatch(connection: Connection[Row] | None = None) -> int:
     with (nullcontext(connection) if connection is not None else connect()) as conn:
         events = conn.execute("""
-            SELECT id,asset_id,topic FROM runtime_outbox WHERE dispatched_at IS NULL
+            SELECT id,asset_id,topic FROM runtime_outbox WHERE dispatched_at IS NULL AND payload_version=1
             AND topic IN ('AssetInventoryUpdated','PassportCatalogUpdated') ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED
         """).fetchall()
         catalog = [event["id"] for event in events if event["topic"] == "PassportCatalogUpdated"]
         if catalog:
             enqueue(conn, "analytics", f"catalog:{max(catalog)}", {}, priority=1)
-        for event in events:
-            if event["topic"] != "AssetInventoryUpdated":
-                continue
+        # An assessment reads the current committed inventory. Multiple writes
+        # for the same host in this batch therefore need just one fresh read.
+        assets = {event["asset_id"]: event for event in events if event["topic"] == "AssetInventoryUpdated"}
+        for event in assets.values():
             enqueue(conn, "assessment", f"inventory:{event['id']}", {"asset_id": event["asset_id"]}, priority=1)
         if events:
             conn.execute(
@@ -185,7 +188,7 @@ def maintain(connection: Connection[Row] | None = None, *, cleanup: bool = True)
         conn.execute(
             """
             UPDATE runtime_jobs SET state=CASE WHEN attempts >= %s THEN 'failed' ELSE 'queued' END,
-                finished_at=CASE WHEN attempts >= %s THEN now() END, owner=NULL, lease_until=NULL,
+                finished_at=CASE WHEN attempts >= %s THEN now() END, owner=NULL, lease_until=NULL,queued_at=now(),
                 errors=errors || jsonb_build_object('at',now(),'error','lease_expired')
             WHERE state='running' AND lease_until <= now()
         """,
@@ -205,24 +208,34 @@ def maintain(connection: Connection[Row] | None = None, *, cleanup: bool = True)
 
 
 def claim(kinds: list[str], *, universal: bool = False) -> Row | None:
+    # Separate indexable probes avoid sorting an entire backlog on every claim.
+    eligible = """
+        SELECT j.id FROM runtime_jobs j
+        WHERE j.kind=ANY(%s) AND j.state='queued' AND j.available_at<=now()
+        AND (NOT %s OR j.available_at<=now()-%s*interval '1 second' OR NOT EXISTS (
+            SELECT FROM runtime_nodes n WHERE n.role='worker' AND j.kind=ANY(n.kinds)
+            AND n.seen_at>now()-%s*interval '1 second'))
+        AND (j.depends_on IS NULL OR EXISTS (
+            SELECT FROM runtime_jobs p WHERE p.id=j.depends_on AND p.state='done'))
+    """
+    args = (kinds, universal, TIMING.warning, TIMING.warning)
     with connect() as conn:
         return conn.execute(
-            """
-            WITH candidate AS (
-                SELECT j.id FROM runtime_jobs j
-                WHERE j.kind=ANY(%s) AND j.state='queued' AND j.available_at<=now()
-                AND (NOT %s OR j.available_at<=now()-%s*interval '1 second' OR NOT EXISTS (
-                    SELECT FROM runtime_nodes n WHERE n.role='worker' AND j.kind=ANY(n.kinds)
-                    AND n.seen_at>now()-%s*interval '1 second'))
-                AND (j.depends_on IS NULL OR EXISTS (
-                    SELECT FROM runtime_jobs p WHERE p.id=j.depends_on AND p.state='done'))
+            f"""
+            WITH aged AS (
+                {eligible} AND j.available_at<=now()-interval '5 minutes'
+                ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
+            ), normal AS (
+                {eligible} AND NOT EXISTS (SELECT FROM aged)
                 ORDER BY priority DESC, available_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+            ), candidate AS (
+                SELECT id FROM aged UNION ALL SELECT id FROM normal
             )
-            UPDATE runtime_jobs j SET state='running',owner=%s,attempts=attempts+1,
+            UPDATE runtime_jobs j SET state='running',owner=%s,attempts=attempts+1,claimed_at=clock_timestamp(),
                 lease_until=now()+%s*interval '1 second',progress=0
             FROM candidate WHERE j.id=candidate.id RETURNING j.*
         """,
-            (kinds, universal, TIMING.warning, TIMING.warning, uuid4(), TIMING.lease),
+            (*args, *args, uuid4(), TIMING.lease),
         ).fetchone()
 
 
@@ -253,18 +266,18 @@ def _cancel(conn: Connection[Row], job_id: int, version: str | None) -> bool:
     """, (job_id, version, version)).rowcount)
 
 
-def settle(job: Row, error: str | None = None, *, interrupted: bool = False) -> bool:
-    state = "done"
-    if interrupted:
-        state = "queued"
-    elif error:
-        state = "failed" if job["attempts"] >= MAX_ATTEMPTS else "queued"
+def settle(job: Row, error: str | None = None, *, interrupted: bool = False, retryable: bool = True) -> bool:
+    outcome = settle_attempt(
+        job["attempts"], MAX_ATTEMPTS, error=error, interrupted=interrupted, retryable=retryable,
+    )
+    state = outcome.state
     with connect() as conn:
         return bool(
             conn.execute(
                 """
             UPDATE runtime_jobs SET state=%s,owner=NULL,lease_until=NULL,
                 attempts=attempts-%s, available_at=now()+%s*interval '1 second',
+                queued_at=CASE WHEN %s THEN now() ELSE queued_at END,
                 progress=CASE WHEN %s THEN 100 ELSE progress END,
                 finished_at=CASE WHEN %s THEN now() END,
                 errors=errors || %s
@@ -272,8 +285,9 @@ def settle(job: Row, error: str | None = None, *, interrupted: bool = False) -> 
         """,
                 (
                     state,
-                    int(interrupted),
-                    2 ** job["attempts"] if error else 0,
+                    int(outcome.restore_attempt),
+                    outcome.delay,
+                    state == "queued",
                     state == "done",
                     state != "queued",
                     Jsonb([{"attempt": job["attempts"], "error": error}] if error else []),

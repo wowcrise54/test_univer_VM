@@ -7,8 +7,8 @@ import requests
 from fastapi import BackgroundTasks, Header, HTTPException
 
 from ..core.ports import ApiScannerTasksPorts, Provider, unbound
+from ..mpvm.client_base import MpVmApiError
 from ..mpvm.common import http_error
-from ..mpvm_client import MpVmApiError
 from ..repositories.scan_tasks import postprocess as postprocess_repo
 from ..repositories.scan_tasks import tasks as tasks_repo
 from ..services.execution_mode import forward, invoke
@@ -179,6 +179,14 @@ def retry_false_precheck(
 def latest_scanner_task_postprocess_run(task_id: str) -> dict[str, Any]:
     run = postprocess_repo.get_latest_scan_postprocess_run(task_id, include_items=True)
     if not run:
+        raise HTTPException(status_code=404, detail="Post-processing run not found.")
+    return run
+
+
+@tasks_router.get("/api/scanner-tasks/{task_id}/postprocess-runs/{run_id}")
+def scanner_task_postprocess_run(task_id: str, run_id: str) -> dict[str, Any]:
+    run = postprocess_repo.get_scan_postprocess_run(run_id, include_items=True)
+    if not run or str(run["mp_task_id"]) != task_id:
         raise HTTPException(status_code=404, detail="Post-processing run not found.")
     return run
 

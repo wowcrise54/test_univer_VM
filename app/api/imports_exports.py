@@ -10,8 +10,8 @@ from fastapi import File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 
 from ..core.ports import ApiImportsExportsPorts, Provider, unbound
+from ..mpvm.client_base import MpVmApiError
 from ..mpvm.common import http_error
-from ..mpvm_client import MpVmApiError
 from ..reports.vulnerability import render_vulnerability_xlsx
 from ..reports.vulnerability_csv import stream_vulnerability_report_csv
 from ..repositories.asset_cards import cards as cards_repo

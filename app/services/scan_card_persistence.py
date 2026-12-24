@@ -7,12 +7,10 @@ from typing import Any
 
 import psycopg
 
-from ..api.schemas import ASSET_CARD_MAX_DEPTH
+from ..contracts import ASSET_CARD_MAX_DEPTH
 from ..core.ports import ServicesScanPostprocessPorts
 from ..diagnostics import new_trace_id
-from ..mpvm_client import (
-    AuthConfig,
-)
+from ..mpvm.client_base import AuthConfig
 from ..persistence import codecs
 from ..repositories.asset_cards import build_jobs as build_jobs_repo
 from ..repositories.asset_cards import cards as cards_repo

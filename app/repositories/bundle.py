@@ -15,6 +15,7 @@ from .operations import OperationsRepository
 from .passports.catalog import get_vulnerability_passport, list_vulnerability_passports
 from .remediation import CoverageRepository, RemediationRepository
 from .risk import RiskRepository
+from .runtime_metrics import collect as runtime_metrics
 from .scan_tasks.tasks import get_scan_task, list_scan_tasks
 from .scanner_task_folders import ScannerTaskFolderRepository
 from .task_presets import TaskPresetRepository
@@ -72,6 +73,7 @@ class AssetQueryRepository:
 class RepositoryBundle:
     def __init__(self, *, coverage_stale_days: int = 14) -> None:
         self.operations = OperationsRepository()
+        self.runtime_metrics = runtime_metrics
         self.tasks = TasksRepository()
         self.scanner_task_folders = ScannerTaskFolderRepository()
         self.task_presets = TaskPresetRepository()

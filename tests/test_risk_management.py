@@ -2,6 +2,7 @@ import inspect
 
 from app import auth
 from app.repositories import risk as risk_repository
+from app.repositories import risk_model
 from app.repositories.remediation import RemediationRepository
 from app.repositories.risk import MODEL_VERSION, RiskRepository, _risk_sql
 
@@ -20,7 +21,9 @@ def test_risk_model_is_versioned_and_bounded():
 
 def test_risk_queue_uses_materialized_exploitation_evidence_flag():
     # The queue and the summary share one source join, defined next to the repository.
-    source = inspect.getsource(RiskRepository.queue) + inspect.getsource(risk_repository)
+    source = inspect.getsource(RiskRepository.queue) + inspect.getsource(risk_repository) + inspect.getsource(risk_model)
+    assert risk_repository._QUEUE_SOURCE_SQL == risk_model.queue_source()
+    assert "spread.vulnerability_key=c.vulnerability_key" in risk_model.queue_source(restricted=True)
     assert "vp.exploitation_evidence" in source
     assert "SIMILAR TO" not in source
     # Host-spread counts come from one pre-aggregated join, not a correlated

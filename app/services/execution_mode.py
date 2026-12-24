@@ -5,10 +5,10 @@ from http.client import HTTPConnection
 from http.client import HTTPException as ProtocolError
 from typing import Any
 
-from fastapi import HTTPException
 from pydantic import BaseModel
 
 from ..diagnostics import current_trace_id
+from ..domain.errors import IntegrationUnavailable, ServiceError
 from ..mpvm_identity import current
 
 SOCKET = "/run/mpvm-execution/remote.sock"
@@ -70,10 +70,10 @@ def invoke(action: str, payload: BaseModel, target: str = "", key: str | None = 
         if not isinstance(data, dict):
             raise ValueError("Invalid execution response")
         if response.status >= 400:
-            raise HTTPException(response.status, detail=data.get("detail"))
+            raise ServiceError(response.status, detail=data.get("detail"))
         return data
     except (OSError, ProtocolError, ValueError) as exc:
         # Never replay an ambiguous remote start automatically.
-        raise HTTPException(503, "Worker MP VM недоступен. Проверьте состояние операции.") from exc
+        raise IntegrationUnavailable("Worker MP VM недоступен. Проверьте состояние операции.") from exc
     finally:
         conn.close()

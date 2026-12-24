@@ -6,9 +6,7 @@ from typing import TYPE_CHECKING, Any
 import psycopg
 import requests
 
-from ..mpvm_client import (
-    MpVmApiError,
-)
+from ..mpvm.client_base import MpVmApiError
 from ..repositories.asset_cards import cards as cards_repo
 from ..repositories.scan_tasks import postprocess as postprocess_repo
 from ..repositories.scan_tasks import tasks as tasks_repo
@@ -18,7 +16,7 @@ from .scan_progress import (
 )
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
 
 
 def cleanup_auto_created_refresh_task(

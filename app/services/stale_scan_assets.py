@@ -7,8 +7,9 @@ from typing import Any
 
 from ..core import get_settings
 from ..core.ports import Provider, ServicesStaleScanAssetsPorts, unbound
+from ..mpvm.client import MpVmClient
+from ..mpvm.client_base import status_strings
 from ..mpvm.common import parse_mpvm_datetime
-from ..mpvm_client import MpVmClient, status_strings
 from ..repositories.assets import delete_stale_local_asset
 
 ports: Provider[ServicesStaleScanAssetsPorts] = unbound

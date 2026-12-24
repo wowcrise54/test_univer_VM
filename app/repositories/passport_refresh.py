@@ -121,13 +121,15 @@ def interrupt_active(*, worker: bool = False) -> int:
     return len(rows)
 
 
-def pending() -> list[dict[str, Any]]:
+def pending(*, slots: int = 1, active: tuple[str, ...] = ()) -> list[dict[str, Any]]:
     with connection.connect() as conn:
         return conn.execute("""
             SELECT o.operation_id, o.execution_identity, s.user_id, o.worker_cancel
             FROM operations o LEFT JOIN mpvm_personal_sessions s ON s.binding=o.execution_identity
             WHERE o.kind=%s AND o.execution_identity IS NOT NULL AND o.status=ANY(%s)
-        """, (KIND, list(ACTIVE))).fetchall()
+              AND (o.worker_cancel OR (%s>0 AND s.user_id IS NOT NULL AND NOT o.operation_id=ANY(%s::text[])))
+            ORDER BY o.worker_cancel DESC, o.created_at, o.operation_id LIMIT %s
+        """, (KIND, list(ACTIVE), slots, list(active), 32 + slots)).fetchall()
 
 
 def request_cancel(operation_id: str) -> dict[str, Any] | None:

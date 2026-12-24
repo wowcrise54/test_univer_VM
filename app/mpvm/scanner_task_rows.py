@@ -4,7 +4,8 @@ import copy
 from datetime import datetime
 from typing import Any
 
-from ..mpvm_client import MpVmApiError, MpVmClient
+from .client import MpVmClient
+from .client_base import MpVmApiError
 from .common import first_present
 
 SCANNER_TASK_TEMPLATE_FIELDS = {

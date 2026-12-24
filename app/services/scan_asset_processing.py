@@ -6,9 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..core.ports import ServicesScanPostprocessPorts
-from ..mpvm_client import (
-    AuthConfig,
-)
+from ..mpvm.client_base import AuthConfig
 from ..persistence import codecs
 from ..repositories.scan_tasks import postprocess as postprocess_repo
 from . import asset_removal, scan_lease
