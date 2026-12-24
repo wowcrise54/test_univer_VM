@@ -5,7 +5,7 @@ import pytest
 
 from app import db, main
 from app.mpvm.docker_vulnerabilities import build_docker_vulnerability_source
-from app.mpvm_client import MpVmApiError
+from app.mpvm_client import MpVmApiError, VulnerabilityGroupsNoContent
 from app.services import asset_card_builder, scan_postprocess, scanner_task_launch
 
 pytestmark = pytest.mark.integration
@@ -40,6 +40,80 @@ def process():
         item={"id": 1, "postprocess_run_id": "run", "asset_id": "asset-1"},
         auth=SimpleNamespace(api_url="https://fixture.invalid"), token="test",
     )
+
+
+@pytest.mark.parametrize("empty", ["HostOSVulnerabilities", "HostSoftVulnerabilities", "both"])
+def test_widget_204_requires_all_header_findings_saved(remote, empty):
+    remote.get_asset_vulnerabilities_header.return_value = {"osSoftVulnerabilitiesCount": 0 if empty == "both" else 2}
+    remote.get_asset_vulnerability_groups.side_effect = lambda _, kind, __: (
+        VulnerabilityGroupsNoContent() if empty in (kind, "both") else {
+            "vulnerabilitiesCount": 2, "items": [{"id": "g", "vulnerabilitiesCount": 2}],
+        }
+    )
+    remote.get_asset_vulnerability_collection.return_value = [{"name": "a"}, {"name": "b"}]
+    process()
+    card = db.get_asset_card("asset-1")
+    assert card["stats"]["complete"] is True
+    assert card["stats"]["warnings"] == []
+    assert card["vulnerabilities"]["stats"]["findings"] == (0 if empty == "both" else 2)
+    remote.remove_assets.assert_called_once_with("test", ["asset-1"])
+
+
+def test_204_with_explicit_empty_peer_and_zero_header(remote):
+    remote.get_asset_vulnerability_groups.side_effect = lambda _, kind, __: (
+        VulnerabilityGroupsNoContent() if kind == "HostOSVulnerabilities"
+        else {"items": [], "vulnerabilitiesCount": 0}
+    )
+    process()
+    remote.get_asset_vulnerability_collection.assert_not_called()
+    assert db.get_asset_card_summary("asset-1")["stats"]["complete"] is True
+    remote.remove_assets.assert_called_once_with("test", ["asset-1"])
+
+
+@pytest.mark.parametrize("total", [None, False, "0", -1, 0.0, 1, "missing", "error"])
+def test_two_204_require_explicit_integer_zero(remote, total):
+    remote.get_asset_vulnerability_groups.return_value = VulnerabilityGroupsNoContent()
+    if total == "error":
+        remote.get_asset_vulnerabilities_header.side_effect = MpVmApiError("timeout")
+    elif total == "missing":
+        remote.get_asset_vulnerabilities_header.return_value = {"networkServicesVulnerabilitiesCount": 0}
+    else:
+        remote.get_asset_vulnerabilities_header.return_value = {"osSoftVulnerabilitiesCount": total}
+    process()
+    remote.remove_assets.assert_not_called()
+    stats = db.get_asset_card_summary("asset-1")["stats"]
+    assert not stats["complete"]
+    assert any("HTTP 204" in warning for warning in stats["warnings"])
+
+
+@pytest.mark.parametrize("failure", ["error", "missing", "short", "excess", "page", "group"])
+def test_204_does_not_hide_unverified_peer_or_replace_previous_card(remote, failure):
+    db.upsert_asset_card({"asset_id": "asset-1", "table_rows": [{"path": "old", "value": "keep"}]})
+    before = db.get_asset_card("asset-1")
+    peer = {"items": [], "vulnerabilitiesCount": 0}
+    if failure == "missing":
+        del peer["vulnerabilitiesCount"]
+    if failure in ("excess", "page", "group"):
+        peer = {"items": [{"id": "g", "vulnerabilitiesCount": 1}], "vulnerabilitiesCount": 1}
+        remote.get_asset_vulnerability_collection.return_value = [{"name": "v"}]
+    if failure == "group":
+        peer["vulnerabilitiesCount"] = 2
+    if failure == "page":
+        remote.get_asset_vulnerability_collection.side_effect = MpVmApiError("timeout")
+    if failure in ("short", "group"):
+        remote.get_asset_vulnerabilities_header.return_value = {"osSoftVulnerabilitiesCount": 1}
+
+    def groups(_, kind, __):
+        if kind == "HostOSVulnerabilities":
+            return VulnerabilityGroupsNoContent()
+        if failure == "error":
+            raise MpVmApiError("timeout")
+        return peer
+
+    remote.get_asset_vulnerability_groups.side_effect = groups
+    process()
+    remote.remove_assets.assert_not_called()
+    assert db.get_asset_card("asset-1") == before
 
 
 def test_removal_only_after_all_pages_committed(remote):

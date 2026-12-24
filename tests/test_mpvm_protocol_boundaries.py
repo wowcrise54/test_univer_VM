@@ -197,6 +197,20 @@ def test_card_and_passport_reads_validate_dictionary_payload(client, method, arg
         getattr(client, method)("token", *args)
 
 
+@pytest.mark.parametrize("kind", ["HostOSVulnerabilities", "HostSoftVulnerabilities"])
+def test_only_empty_204_on_group_widgets_is_a_no_content_signal(client, kind):
+    client.session.get.return_value = response(status=204, raw=b"")
+    assert isinstance(client.get_asset_vulnerability_groups("token", kind, "t"), module.VulnerabilityGroupsNoContent)
+    with pytest.raises(MpVmApiError):
+        client.get_asset_vulnerabilities_header("token", "t")
+    with pytest.raises(MpVmApiError):
+        client.get_asset_vulnerability_collection("token", kind, "t", "g")
+    for status, body in [(200, b""), (200, b"null"), (200, b"{"), (204, b"{}"), (206, b"{}"), (503, b"")]:
+        client.session.get.return_value = response(status=status, raw=body)
+        with pytest.raises(MpVmApiError):
+            client.get_asset_vulnerability_groups("token", kind, "t")
+
+
 @pytest.mark.parametrize(
     "payload,expected",
     [

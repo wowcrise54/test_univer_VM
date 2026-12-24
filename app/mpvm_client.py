@@ -119,6 +119,10 @@ ASSET_RESOLUTION_PDQL = (
 )
 
 
+class VulnerabilityGroupsNoContent:
+    """HTTP 204 for a group widget. The snapshot must still verify the count."""
+
+
 class MpVmApiError(RuntimeError):
     """Raised when MP VM returns an unexpected API response."""
 
@@ -542,7 +546,7 @@ class MpVmClient:
         access_token: str,
         collection_type: str,
         timeline_token: str,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | VulnerabilityGroupsNoContent:
         paths = {
             "HostOSVulnerabilities": ASSET_OS_VULNERABILITIES_PATH,
             "HostSoftVulnerabilities": ASSET_SOFTWARE_VULNERABILITIES_PATH,
@@ -551,10 +555,16 @@ class MpVmClient:
         if not path:
             raise ValueError(f"Unsupported asset vulnerability collection type: {collection_type}")
         safe_token = quote(timeline_token, safe="")
-        data = self.get_json(access_token, path.format(timeline_token=safe_token))
-        if not isinstance(data, dict):
-            raise MpVmApiError(f"Unexpected {collection_type} response: {compact_json_summary(data)}")
-        return data
+        response = self.session.get(
+            self._api_url(path.format(timeline_token=safe_token)),
+            headers=self._bearer_headers(access_token),
+            timeout=self.auth.timeout,
+        )
+        if response.status_code == 204 and not response.content:
+            return VulnerabilityGroupsNoContent()
+        if response.ok and response.status_code != 200:
+            raise MpVmApiError(f"Unexpected {collection_type} HTTP {response.status_code}")
+        return self._json_response(response, f"get {collection_type} groups")
 
     def get_asset_vulnerability_collection(
         self,

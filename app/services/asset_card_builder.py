@@ -42,7 +42,13 @@ from ..mpvm.common import (
     number_or_zero,
 )
 from ..mpvm.docker_vulnerabilities import build_docker_vulnerability_source
-from ..mpvm_client import DOCKER_VULNERABILITY_PDQL, AuthConfig, MpVmApiError, MpVmClient
+from ..mpvm_client import (
+    DOCKER_VULNERABILITY_PDQL,
+    AuthConfig,
+    MpVmApiError,
+    MpVmClient,
+    VulnerabilityGroupsNoContent,
+)
 
 # Process-wide resources owned by the application container. They are bound by
 # configure() when app.main builds the container; the placeholders keep the
@@ -1004,6 +1010,11 @@ def build_asset_card(
     return result
 
 
+def _widget_count(value: Any) -> int | None:
+    # Normalization maps missing or malformed counts to zero. A 204 needs explicit evidence.
+    return value if type(value) is int and value >= 0 else None
+
+
 def build_asset_vulnerability_snapshot(
     *,
     client: MpVmClient,
@@ -1075,6 +1086,10 @@ def build_asset_vulnerability_snapshot(
     else:
         warn("vulnerabilities header: invalid response")
 
+    empty_widgets = [
+        kind for (_, kind, _), (response, error) in zip(widget_sources, initial_results[1:], strict=True)
+        if error is None and isinstance(response, VulnerabilityGroupsNoContent)
+    ]
     group_loads: list[dict[str, Any]] = []
     for source_index, (source, collection_type, title) in enumerate(widget_sources):
         source_doc: dict[str, Any] = {
@@ -1091,6 +1106,9 @@ def build_asset_vulnerability_snapshot(
         if response_error is not None:
             warn(f"{collection_type}: {response_error}")
             continue
+        if isinstance(response, VulnerabilityGroupsNoContent):
+            stats["vulnerability_group_requests"] += 1
+            continue
         if not isinstance(response, dict) or not valid_collection_response(response):
             warn(f"{collection_type}: unexpected group response")
             continue
@@ -1099,6 +1117,11 @@ def build_asset_vulnerability_snapshot(
         source_doc["vulnerabilities_count"] = number_or_zero(response.get("vulnerabilitiesCount"))
         source_doc["cvss_score"] = number_or_none(response.get("cvssScore"))
         groups = extract_collection_items(response)
+        if empty_widgets:
+            count = _widget_count(response.get("vulnerabilitiesCount"))
+            counts = [_widget_count(item.get("vulnerabilitiesCount")) for item in groups if isinstance(item, dict)]
+            if None in counts or count != sum(n for n in counts if n is not None):
+                warn(f"{collection_type}: missing or inconsistent group counts alongside HTTP 204")
         if response.get("truncated") or response.get("hasMore") or (collection_total(response) or 0) > len(groups):
             warn(f"{collection_type}: incomplete group list")
         for group_index, item in enumerate(groups):
@@ -1217,10 +1240,18 @@ def build_asset_vulnerability_snapshot(
     for source_doc in snapshot["sources"]:
         expected = source_doc["vulnerabilities_count"]
         loaded = sum(len(group["items"]) for group in source_doc["groups"])
-        if expected and loaded < expected:
+        if (expected and loaded < expected) or (empty_widgets and loaded != expected):
             warn(f"{source_doc['collection_type']}: loaded {loaded} of {expected} findings")
     expected_total = snapshot["header"].get("os_soft_vulnerabilities_count") or 0
-    if expected_total > sum(len(spec["group"]["items"]) for spec in group_loads):
+    loaded_total = sum(len(spec["group"]["items"]) for spec in group_loads)
+    if empty_widgets:
+        total = _widget_count(header.get("osSoftVulnerabilitiesCount")) if isinstance(header, dict) else None
+        if total != loaded_total or snapshot["stats"]["warnings"]:
+            warn(
+                f"{', '.join(empty_widgets)}: HTTP 204 without confirmed absence of findings "
+                f"(OS/software header={total}, loaded={loaded_total})"
+            )
+    elif expected_total > loaded_total:
         warn("Fewer findings than reported by the OS/software vulnerability header")
 
     def docker_remote_call(operation: Callable[..., Any], label: str) -> Any:
