@@ -76,12 +76,14 @@ class LimitedSession(DiagnosticSession):
         return response
 
     def _attempt(self, method: str, url: str, **kwargs: Any) -> tuple[Response, str | None]:
+        from ..execution_fence import before_mutation
         from ..services.mpvm_capacity import permit
         from ..services.personal_sessions import check_request
 
         with ExitStack() as stack:
             results = stack.enter_context(permit(url))
             token = check_request(url, kwargs.get("headers"))
+            before_mutation(method)
             response = super()._send_request(method, url, **kwargs)
             results.append(response)
             if kwargs.get("stream"):

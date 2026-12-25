@@ -9,7 +9,7 @@ from ..contracts import (
     AssetCardRefreshScanRequest,
     StartScannerTaskRequest,
 )
-from ..core.ports import Provider, ServicesVmWorkflowCallsPorts, unbound
+from ..core.ports import Provider, ServicesVmWorkflowCallsPorts, provider
 from ..core.tasks import PendingCalls
 from ..repositories.scan_tasks import tasks as tasks_repo
 from ..services.scanner_task_launch import (
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from ..mpvm.client import MpVmClient
 
 
-ports: Provider[ServicesVmWorkflowCallsPorts] = unbound
+ports: Provider[ServicesVmWorkflowCallsPorts] = provider(ServicesVmWorkflowCallsPorts)
 
 
 def start_vm_scan_child(task_id: str, options: dict[str, Any], workflow_id: str) -> dict[str, Any]:

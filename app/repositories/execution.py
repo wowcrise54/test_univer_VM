@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 
 from ..persistence.codecs import now_utc
 from ..persistence.connection import DATABASE_URL, connect
+from .database_budget import admit
 
 
 def may_execute(user_id: int, binding: str, permission: str) -> bool:
@@ -22,6 +23,20 @@ def may_execute(user_id: int, binding: str, permission: str) -> bool:
 
 
 REMOTE_ROLE_LOCK = (134783315, 1)
+ROLE_LOCKS = {"remote": REMOTE_ROLE_LOCK, "automation": (134783315, 2)}
+
+
+class RoleBusy(RuntimeError):
+    """A healthy peer owns the session lock."""
+
+
+def verify_leader(owner: psycopg.Connection[Any], role: str) -> None:
+    # A probe must not re-acquire a released lock or increase its hold count.
+    if not owner.execute("""
+        SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted
+          AND pid=pg_backend_pid() AND classid=%s AND objid=%s AND objsubid=2
+    """, ROLE_LOCKS[role]).fetchone():
+        raise RuntimeError("Execution leadership lost")
 
 
 class EmbeddedOwner:
@@ -63,10 +78,11 @@ def leader(role: str) -> psycopg.Connection[Any]:
     # Never return a session lock to the shared connection pool.
     conn = psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=5)
     try:
-        key = {"remote": REMOTE_ROLE_LOCK, "automation": (134783315, 2)}[role]
+        admit(conn)
+        key = ROLE_LOCKS[role]
         row = conn.execute("SELECT pg_try_advisory_lock(%s::int, %s::int)", key).fetchone()
         if not row or not row[0]:
-            raise RuntimeError("Execution role already active")
+            raise RoleBusy("Execution role already active")
         return conn
     except BaseException:
         conn.close()
@@ -111,7 +127,7 @@ def pending_cards(
     with connect() as conn:
         return conn.execute("""
             WITH candidates AS (
-                SELECT o.operation_id, o.kind, o.execution_identity, s.user_id, o.worker_cancel,
+                SELECT o.operation_id, o.kind, o.execution_identity, s.user_id, o.worker_cancel, o.traceparent,
                        j.cancel_requested, o.created_at, o.worker_cancel OR coalesce(j.cancel_requested,false) AS stopping,
                        o.operation_id=ANY(%s::text[]) AS active
                 FROM operations o
@@ -132,7 +148,7 @@ def pending_cards(
                     execution_identity IS NOT DISTINCT FROM %s::text, created_at, operation_id
                 ) AS rank FROM by_owner
             )
-            SELECT operation_id, kind, execution_identity, user_id, worker_cancel, cancel_requested
+            SELECT operation_id, kind, execution_identity, user_id, worker_cancel, cancel_requested, traceparent
             FROM ranked WHERE rank <= CASE WHEN stopping THEN 32 WHEN kind='asset_card_build' THEN %s ELSE %s END
             ORDER BY stopping DESC, rank, kind
         """, (list(active), previous, cards, bulk)).fetchall()

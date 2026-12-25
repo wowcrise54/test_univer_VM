@@ -1,5 +1,45 @@
 # Optional overlay. Supply both secrets via the environment or an untracked .env.
+x-trace: &trace
+  MPVM_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
+
 services:
+  mpvm-client:
+    environment:
+      <<: *trace
+      MPVM_TRACE_SERVICE: mpvm-api
+  worker:
+    environment:
+      <<: *trace
+      MPVM_TRACE_SERVICE: mpvm-worker
+  scheduler:
+    environment:
+      <<: *trace
+      MPVM_TRACE_SERVICE: mpvm-scheduler
+  projection-worker:
+    environment:
+      <<: *trace
+      MPVM_TRACE_SERVICE: mpvm-projection
+  assessment-worker:
+    environment:
+      <<: *trace
+      MPVM_TRACE_SERVICE: mpvm-assessment
+  remote-worker:
+    environment:
+      <<: *trace
+      MPVM_TRACE_SERVICE: mpvm-remote
+  automation-worker:
+    environment:
+      <<: *trace
+      MPVM_TRACE_SERVICE: mpvm-automation
+
+  tempo:
+    image: grafana/tempo:3.1.2
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./observability/tempo.yml:/etc/tempo.yaml:ro
+      - mpvm_tempo:/var/tempo
+    restart: unless-stopped
+
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.167.0
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
@@ -41,5 +81,6 @@ secrets:
   grafana_admin:
     environment: MPVM_GRAFANA_ADMIN_PASSWORD
 volumes:
+  mpvm_tempo:
   mpvm_prometheus:
   mpvm_grafana:

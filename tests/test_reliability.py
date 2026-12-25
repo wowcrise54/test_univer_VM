@@ -134,7 +134,7 @@ class OperationsApiTests(unittest.TestCase):
         self.assertEqual(response.json(), expected)
         summary.assert_called_once_with()
 
-    def test_operations_repository_refreshes_source_jobs_before_reads(self):
+    def test_operations_repository_reads_only_the_published_registry(self):
         repository = main.CONTAINER.repositories.operations
         with (
             patch.object(operations_repo, "list_operations", return_value={"rows": [], "total": 0}) as list_operations,
@@ -145,9 +145,9 @@ class OperationsApiTests(unittest.TestCase):
             repository.summary()
             repository.get("operation-1")
 
-        list_operations.assert_called_once_with(limit=25, sync_sources=True)
-        summary.assert_called_once_with(sync_sources=True)
-        get_operation.assert_called_once_with("operation-1", sync_sources=True)
+        list_operations.assert_called_once_with(limit=25, sync_sources=False)
+        summary.assert_called_once_with(sync_sources=False)
+        get_operation.assert_called_once_with("operation-1", sync_sources=False)
 
     def test_cancel_refreshes_operation_after_source_job_changes(self):
         queued = {
@@ -160,7 +160,7 @@ class OperationsApiTests(unittest.TestCase):
         cancelling = {**queued, "status": "cancelling"}
         with (
             patch("app.repositories.operations.get_operation", side_effect=[queued, cancelling]) as get_operation,
-            patch("app.api.asset_cards.cancel_asset_card_build_job") as cancel,
+            patch("app.modules.assets.application.AssetCommands.cancel_asset_card_build_job") as cancel,
         ):
             result = main.cancel_operation("operation-1")
 

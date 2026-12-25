@@ -4,14 +4,16 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from contextlib import AbstractContextManager
 from pathlib import Path
 
 from .automations import AutomationRepository, AutomationService
 from .core import AppContainer, Settings, get_settings
-from .core.ports import RuntimeState
+from .core.ports import RuntimeState, install_process
 from .diagnostics import log_event
 from .persistence.connection import close_connection_pool
-from .services import asset_card_builder, mpvm_session
+from .repositories import database_budget
+from .services import mpvm_session
 from .services.asset_card_refresh import execute_automation_step
 from .services.execution_mode import external
 from .services.passport_link_repair import PassportLinkRepairScheduler
@@ -68,13 +70,6 @@ class Application:
         self.ASSET_METADATA_CACHE = self.CONTAINER.asset_metadata_cache
         self.ASSET_METADATA_INFLIGHT = self.CONTAINER.asset_metadata_inflight
         self.ASSET_METADATA_CACHE_LOCK = self.CONTAINER.asset_metadata_cache_lock
-        asset_card_builder.configure(
-            background_semaphore=self.BACKGROUND_REQUEST_SEMAPHORE,
-            metadata_cache=self.ASSET_METADATA_CACHE,
-            metadata_inflight=self.ASSET_METADATA_INFLIGHT,
-            metadata_cache_lock=self.ASSET_METADATA_CACHE_LOCK,
-            metadata_ttl_seconds=self.ASSET_METADATA_TTL_SECONDS,
-        )
         self.VULNERABILITY_DASHBOARD_SCHEDULER = VulnerabilityDashboardScheduler(self.CONTAINER.operation_runner)
         self.PASSPORT_LINK_REPAIR = PassportLinkRepairScheduler(
             self.CONTAINER.operation_runner, replace_existing=settings.passport_link_replace_existing,
@@ -106,7 +101,10 @@ class Application:
             "automations.manage", "automations.execute", "imports_exports.manage",
         }
         self.UVICORN_LOGGER = logging.getLogger("uvicorn.error")
-        bind_ports(self)
+        self.bindings = bind_ports(self)
+
+    def scope(self) -> AbstractContextManager[None]:
+        return self.bindings.scope()
 
     def automation_service_account_ready(self) -> bool:
         configured = bool(
@@ -188,4 +186,6 @@ class Application:
         self.CONTAINER.services.vm_workflows.resume()
 
 
+database_budget.install()
 runtime = Application(get_settings())
+install_process(runtime.bindings)

@@ -38,9 +38,13 @@ def test_inventory_event_rollback_and_delivery(test_db):
     assert jobs.dispatch() == 1
     assert jobs.dispatch() == 0
     assert job_runtime.work_once(Event())
+    assert job_runtime.work_once(Event(), kinds=["remediation_batch"])
     assert not job_runtime.work_once(Event())
     with connect() as conn:
-        assert conn.execute("SELECT state,progress FROM runtime_jobs").fetchone() == {"state": "done", "progress": 100}
+        assert conn.execute("SELECT kind,state,progress FROM runtime_jobs ORDER BY kind").fetchall() == [
+            {"kind": "assessment", "state": "done", "progress": 100},
+            {"kind": "remediation_batch", "state": "done", "progress": 100},
+        ]
         assert conn.execute("SELECT asset_id FROM wazuh_asset_assessments").fetchone()["asset_id"] == "inventory-a"
 
 

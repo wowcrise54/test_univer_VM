@@ -7,7 +7,7 @@ from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from ..core.ports import Provider, ServicesDockerScanGroupsPorts, unbound
+from ..core.ports import Provider, ServicesDockerScanGroupsPorts, provider
 from ..domain.errors import QueueFull
 from ..mpvm.client_base import AuthConfig
 from ..mpvm.common import parse_mpvm_datetime
@@ -20,7 +20,7 @@ from .scan_postprocess import SCAN_LOG, scan_log
 if TYPE_CHECKING:
     from ..mpvm.client import MpVmClient
 
-ports: Provider[ServicesDockerScanGroupsPorts] = unbound
+ports: Provider[ServicesDockerScanGroupsPorts] = provider(ServicesDockerScanGroupsPorts)
 
 
 DOCKER_GROUP_CLEANUP_FUTURES: dict[str, Future[Any]] = {}

@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..diagnostics import log_exception
+from ..modules.remediation.domain import ReconciliationResult, empty_result, reconciliation_error
 from ..repositories.remediation import STATUSES, CoverageRepository, RemediationRepository
 from .snapshot_cache import SnapshotCache
 
@@ -116,22 +117,25 @@ class RemediationService:
         self._snapshots.invalidate()
         return result
 
-    def reconcile_asset(self, asset_id: str) -> dict[str, int]:
+    def reconcile_asset(self, asset_id: str) -> ReconciliationResult:
         try:
             result = self.repository.reconcile_asset(asset_id, stale_days=self.stale_days)
             if any(result.values()):
                 self._snapshots.invalidate()
-            return result
+            return {"created": result["created"], "reopened": result["reopened"], "resolved": result["resolved"]}
         except Exception:
             log_exception("remediation", "case.reconcile.failed", asset_id=asset_id)
-            return {"created": 0, "reopened": 0, "resolved": 0}
+            return {**empty_result(), "errors": [reconciliation_error(asset_id)]}
 
-    def reconcile_all(self) -> dict[str, int]:
-        totals = {"created": 0, "reopened": 0, "resolved": 0}
-        for asset_id in self.repository.asset_ids():
+    def reconcile_all(self, *, include_errors: bool = False) -> ReconciliationResult:
+        totals = empty_result()
+        for asset_id in self.repository.iter_asset_ids():
             result = self.reconcile_asset(asset_id)
-            for key in totals:
-                totals[key] += result[key]
+            totals["created"] += result["created"]
+            totals["reopened"] += result["reopened"]
+            totals["resolved"] += result["resolved"]
+            if include_errors and result.get("errors"):
+                totals.setdefault("errors", []).extend(result["errors"])
         return totals
 
     def ensure_daily_digest(self, *, webhook_enabled: bool) -> bool:

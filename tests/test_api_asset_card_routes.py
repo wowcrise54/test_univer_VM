@@ -150,7 +150,7 @@ def job_runtime():
     with (
         patch("app.services.asset_card_build_jobs.run_asset_card_build_job"),
         patch("app.services.asset_card_build_jobs.run_asset_card_build_jobs"),
-        patch("app.api.asset_cards.register_asset_card_build_job", return_value=MagicMock()),
+        patch("app.modules.assets.application.register_asset_card_build_job", return_value=MagicMock()),
     ):
         yield
 

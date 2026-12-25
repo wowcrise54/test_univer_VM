@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from . import execution_fence, tracing
 from .contracts import VulnerabilityPassportQueryRequest
 from .diagnostics import diagnostic_context, log_event
 from .domain.errors import ServiceError
@@ -209,13 +210,15 @@ class Consumer:
                 client, token = require_mpvm()
             except personal_sessions.ReconnectRequired:
                 return
-            if bulk:
-                run_asset_card_bulk_refresh_operation(operation_id=key, config=op["request"], cancel_event=event)
-            else:
-                run_asset_card_build_job(
-                    job_id=key, auth=client.auth, token=token, request=op["request"],
-                    cancel_event=event, trace_id=op["trace_id"],
-                )
+            with tracing.span("executor.bulk_refresh" if bulk else "executor.card",
+                              parent=row.get("traceparent"), kind=tracing.SpanKind.CONSUMER):
+                if bulk:
+                    run_asset_card_bulk_refresh_operation(operation_id=key, config=op["request"], cancel_event=event)
+                else:
+                    run_asset_card_build_job(
+                        job_id=key, auth=client.auth, token=token, request=op["request"],
+                        cancel_event=event, trace_id=op["trace_id"],
+                    )
         finally:
             self.runner.cancellations.remove(queue, key)
             current.reset(handle)
@@ -235,7 +238,19 @@ def run(role: str) -> None:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     init_db()
-    with execution.leader(role) as owner:
+    node = uuid4()
+    while not stop.is_set():
+        try:
+            owner = execution.leader(role)
+            break
+        except execution.RoleBusy:
+            runtime_nodes.heartbeat(node, f"{role}-worker", capacity={"standby": 1})
+            HEARTBEAT.touch()
+            stop.wait(2)
+    else:
+        runtime_nodes.resign(node)
+        return
+    with owner, execution_fence.holding(lambda: execution.verify_leader(owner, role)):
         runtime.CONTAINER.start()
         consumer = Consumer(runtime.CONTAINER)
         server = None
@@ -252,10 +267,9 @@ def run(role: str) -> None:
             runtime.PASSPORT_SYNC_SCHEDULER.start()
         else:
             runtime.get_automation_service().start_scheduler()
-        node = uuid4()
         started = next_heartbeat = time.monotonic()
         while not stop.is_set():
-            owner.execute("SELECT 1")
+            execution.verify_leader(owner, role)
             consumer.reap()
             if role == "remote":
                 consumer.remote()
@@ -288,7 +302,7 @@ def run(role: str) -> None:
         while consumer.runner.active_count() or (listener and listener.is_alive()):
             if time.monotonic() >= deadline:
                 os._exit(0)
-            owner.execute("SELECT 1")
+            execution.verify_leader(owner, role)
             time.sleep(0.25)
         consumer.runner.shutdown(wait=True)
 

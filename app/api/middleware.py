@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .. import auth as app_auth
-from ..core.ports import ApiMiddlewarePorts, Provider, unbound
+from ..core.ports import ApiMiddlewarePorts, Provider, provider
 from ..diagnostics import (
     capture_http_traffic,
     debug_mode_enabled,
@@ -26,7 +26,7 @@ from ..domain.errors import ServiceError
 from ..mpvm_identity import Principal, current
 from ..persistence import connection
 
-ports: Provider[ApiMiddlewarePorts] = unbound
+ports: Provider[ApiMiddlewarePorts] = provider(ApiMiddlewarePorts)
 
 
 def auth_error(status_code: int, code: str, message: str) -> JSONResponse:
@@ -52,7 +52,11 @@ async def application_auth_middleware(request: Request, call_next):
         return await call_next(request)
     try:
         # Session lookup is blocking SQL: keep it off the event loop.
-        user = await run_in_threadpool(app_auth.get_session_user, request.cookies.get(app_auth.COOKIE_NAME))
+        token = request.cookies.get(app_auth.COOKIE_NAME)
+        if request.method in {"GET", "HEAD"} and (path == "/api/operations" or path.startswith("/api/operations/")):
+            user = await run_in_threadpool(app_auth.get_session_user, token, touch=False)
+        else:
+            user = await run_in_threadpool(app_auth.get_session_user, token)
     except psycopg.Error:
         return auth_error(503, "AUTH_DATABASE_UNAVAILABLE", "Авторизация временно недоступна.")
     if not user:
@@ -192,8 +196,32 @@ def _capture_inbound_response(
 
 
 async def diagnostic_http_middleware(request: Request, call_next):
+    from .. import tracing
+    from ..telemetry import observe
+
+    started = time.perf_counter()
+    try:
+        with tracing.span("http.request", parent=request.headers.get("traceparent"), kind=tracing.SpanKind.SERVER) as span:
+            response = await _handle_request(request, call_next)
+            span.set_attribute("http.response.status_code", response.status_code)
+            route = getattr(request.scope.get("route"), "path", None)
+            if route:
+                span.set_attribute("http.route", route)
+            if response.status_code >= 500:
+                tracing.failed()
+            parent = tracing.header()
+            if parent:
+                response.headers["traceparent"] = parent
+            return response
+    finally:
+        observe("http", time.perf_counter() - started)
+
+
+async def _handle_request(request: Request, call_next):
+    from ..tracing import identifier
+
     deps = ports()
-    trace_id = normalize_correlation_id(request.headers.get("x-trace-id")) or new_trace_id()
+    trace_id = normalize_correlation_id(request.headers.get("x-trace-id"), fallback=False) or identifier() or new_trace_id()
     request_id = normalize_correlation_id(request.headers.get("x-request-id")) or new_trace_id()
     started = time.perf_counter()
     request.state.trace_id = trace_id

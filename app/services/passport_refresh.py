@@ -6,12 +6,12 @@ import threading
 from collections.abc import Callable
 from typing import Any, cast
 
-from ..core.ports import Provider, ServicesPassportRefreshPorts, unbound
+from ..core.ports import Provider, ServicesPassportRefreshPorts, provider
 from ..core.tasks import PendingCalls
 from ..repositories import passport_refresh
 from ..repositories.passports import detail_jobs as detail_jobs_repo
 
-ports: Provider[ServicesPassportRefreshPorts] = unbound
+ports: Provider[ServicesPassportRefreshPorts] = provider(ServicesPassportRefreshPorts)
 
 
 class RefreshCancelled(Exception):

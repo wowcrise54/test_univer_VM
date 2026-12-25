@@ -11,6 +11,7 @@ from ..diagnostics import diagnostic_context
 from ..domain.errors import QueueFull
 from ..domain.workflows import OPERATION_TERMINAL, TERMINAL, Resume, recovery
 from ..job_settings import TIMING
+from ..modules.remediation.domain import ReconciliationError, ReconciliationResult, reconciliation_error
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..repositories import operations as operations_repo
 from ..repositories.vm_workflows import VmWorkflowRepository
@@ -582,13 +583,13 @@ class VmWorkflowService:
         request = workflow.get("request") or {}
         assets = builtins.list(dict.fromkeys(request.get("asset_ids") or []))
         should_reconcile = (request.get("options") or {}).get("reconcile", True) is not False
-        reconciliation_errors: builtins.list[dict[str, str]] = []
+        reconciliation_errors: builtins.list[ReconciliationError] = []
         if not should_reconcile:
             totals = {"created": 0, "reopened": 0, "resolved": 0}
         elif assets:
             totals = {"created": 0, "reopened": 0, "resolved": 0}
             worker_count = min(self.reconciliation_workers, len(assets))
-            pending: dict[Future[dict[str, Any]], str] = {}
+            pending: dict[Future[ReconciliationResult], str] = {}
             asset_iterator = iter(assets)
 
             def submit_next(executor: ThreadPoolExecutor) -> bool:
@@ -608,15 +609,19 @@ class VmWorkflowService:
                         asset_id = pending.pop(future)
                         try:
                             result = future.result()
-                        except Exception as exc:
-                            reconciliation_errors.append({"asset_id": asset_id, "message": str(exc)[:1000]})
+                        except Exception:
+                            reconciliation_errors.append(reconciliation_error(asset_id))
                         else:
-                            for key in totals:
-                                totals[key] += int(result.get(key) or 0)
+                            reconciliation_errors.extend(result.get("errors", []))
+                            totals["created"] += result["created"]
+                            totals["reopened"] += result["reopened"]
+                            totals["resolved"] += result["resolved"]
                         submit_next(executor)
             reconciliation_errors.sort(key=lambda item: item["asset_id"])
         else:
-            totals = self.remediation.reconcile_all()
+            aggregate = self.remediation.reconcile_all(include_errors=True)
+            reconciliation_errors.extend(aggregate.get("errors", []))
+            totals = {key: aggregate[key] for key in ("created", "reopened", "resolved")}
         reconcile_update = {
             "status": "skipped" if not should_reconcile else "failed" if reconciliation_errors else "completed",
             "progress_percent": 100,

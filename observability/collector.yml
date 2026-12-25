@@ -1,4 +1,8 @@
 receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: "0.0.0.0:4318"
   prometheus:
     config:
       scrape_configs:
@@ -15,16 +19,19 @@ receivers:
             - source_labels: [__name__]
               regex: "mpvm_.*"
               action: keep
-processors:
-  batch:
-    timeout: 2s
 exporters:
+  otlp/tempo:
+    endpoint: "tempo:4317"
+    tls:
+      insecure: true
   prometheus:
     endpoint: "0.0.0.0:8889"
     metric_expiration: 1m
 service:
   pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlp/tempo]
     metrics:
       receivers: [prometheus]
-      processors: [batch]
       exporters: [prometheus]

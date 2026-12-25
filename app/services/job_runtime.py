@@ -10,12 +10,14 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 
 from .. import auth
+from ..core.config import get_settings
 from ..diagnostics import log_exception
 from ..job_settings import TIMING
 from ..persistence.connection import connect
-from ..repositories import jobs, risk_projection, runtime_nodes
+from ..repositories import jobs, operations, risk_projection, runtime_nodes
 from ..repositories.asset_cards import wazuh_match
 from ..repositories.remediation import RemediationRepository
+from ..repositories.remediation_reconcile import LeaseLost
 from .asset_search_backfill import run_asset_search_backfill
 from .execution_mode import external
 from .wazuh_asset_match import reconcile_asset
@@ -27,6 +29,7 @@ def _periodic(conn: Connection[jobs.Row]) -> None:
     now = datetime.now(UTC)
     jobs.enqueue(conn, "audit_retention", now.date().isoformat(), {}, priority=3)
     jobs.enqueue(conn, "sweep", now.strftime("%Y%m%d%H%M"), {}, priority=2)
+    jobs.enqueue(conn, "operations_repair", str(int(now.timestamp()) // 300), {})
     risk_projection.schedule(conn)
 
 
@@ -34,6 +37,7 @@ def schedule() -> None:
     with connect() as conn:
         jobs.maintain(conn)
         _periodic(conn)
+        jobs.schedule_operations(conn)
 
 
 def scheduler_step(node: UUID, *, recover: bool = True) -> int:
@@ -45,6 +49,7 @@ def scheduler_step(node: UUID, *, recover: bool = True) -> int:
             jobs.maintain(conn, cleanup=due)
         if due:
             _periodic(conn)
+        jobs.schedule_operations(conn)
         return jobs.dispatch(conn)
 
 
@@ -74,21 +79,26 @@ def backfill(job: jobs.Row, stop: JobControl) -> None:
 
 
 def remediation(job: jobs.Row, stop: JobControl) -> None:
+    while not stop.is_set() and jobs.plan_remediation_batch(job, BATCH_SIZE):
+        stop.advance()
+
+
+def remediation_batch(job: jobs.Row, stop: JobControl) -> None:
     repository = RemediationRepository()
-    ids = repository.asset_ids()
+    stale_days = job["payload"].get("stale_days") or get_settings().coverage_stale_days
     failed = False
-    for index, asset_id in enumerate(ids):
+    for asset_id in job["payload"]["ids"]:
         if stop.is_set():
             return
-        if index % BATCH_SIZE == 0 and not jobs.renew(job, index * 100 // len(ids)):
+        try:
+            repository.reconcile_asset(asset_id, stale_days=stale_days, replay=True, job=job)
+        except LeaseLost:
             stop.set()
             return
-        try:
-            repository.reconcile_asset(asset_id, stale_days=job["payload"]["stale_days"])
-            stop.advance()
         except Exception:
             failed = True
             log_exception("remediation", "case.reconcile.failed", asset_id=asset_id)
+        stop.advance()
     if failed:
         raise RuntimeError("Incomplete remediation reconciliation")
 
@@ -104,6 +114,26 @@ def analytics(job: jobs.Row, stop: JobControl) -> None:
             refresh_dashboard(stop)
 
 
+def project_operations(job: jobs.Row, stop: JobControl) -> None:
+    # Bound a single lease even while new events keep arriving.
+    for _ in range(10):
+        if stop.is_set():
+            return
+        with connect() as conn:
+            count = operations.project_pending(conn)
+        stop.advance()
+        if count < 100:
+            return
+
+
+def repair_operations(job: jobs.Row, stop: JobControl) -> None:
+    if not stop.is_set():
+        operations.sync_operations_from_sources()
+        stop.advance()
+    if not stop.is_set():
+        operations.interrupt_stale_operations()
+
+
 def project_risk(job: jobs.Row, stop: JobControl) -> None:
     try:
         risk_projection.refresh(stop)
@@ -113,6 +143,8 @@ def project_risk(job: jobs.Row, stop: JobControl) -> None:
 
 
 HANDLERS: dict[str, Callable[[jobs.Row, JobControl], None]] = {
+    "operations_projection": project_operations,
+    "operations_repair": repair_operations,
     "risk_projection": project_risk,
     "analytics": analytics,
     "sweep": sweep,
@@ -120,6 +152,7 @@ HANDLERS: dict[str, Callable[[jobs.Row, JobControl], None]] = {
     "audit_retention": cleanup,
     "backfill": backfill,
     "remediation": remediation,
+    "remediation_batch": remediation_batch,
 }
 
 

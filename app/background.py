@@ -8,6 +8,7 @@ from threading import Event
 from uuid import UUID, uuid4
 
 from .persistence.connection import close_connection_pool
+from .repositories import database_budget
 from .repositories.runtime_nodes import healthy
 from .services.job_runtime import HANDLERS, run
 
@@ -15,6 +16,7 @@ NODE_FILE = Path("/tmp/mpvm-runtime-node")
 
 
 def main() -> None:
+    database_budget.install()
     parser = argparse.ArgumentParser()
     parser.add_argument("role", choices=("scheduler", "worker", "health"))
     parser.add_argument("--kinds", nargs="+", choices=sorted(HANDLERS))

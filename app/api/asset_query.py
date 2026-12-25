@@ -8,13 +8,15 @@ from typing import Any
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
-from ..core.ports import ApiAssetQueryPorts, Provider, unbound
+from ..core.ports import ApiAssetQueryPorts, Provider, provider
+from ..http_compat import legacy_http
+from ..modules.assets.queries import QueryAssets
 from ..repositories.asset_cards import presets as presets_repo
 from ..repositories.asset_cards import queries as queries_repo
 from .routers import asset_query_router
 from .schemas import AssetCardFieldQueryRequest, AssetCardPresetQueryRequest
 
-ports: Provider[ApiAssetQueryPorts] = unbound
+ports: Provider[ApiAssetQueryPorts] = provider(ApiAssetQueryPorts)
 
 
 @asset_query_router.get("/api/asset-card-query/fields")
@@ -109,21 +111,7 @@ def execute_asset_card_query_preset_assets(
 
 @asset_query_router.post("/api/asset-card-query")
 def asset_card_query(payload: AssetCardFieldQueryRequest) -> dict[str, Any]:
-    deps = ports()
-    deps.start_asset_search_backfill()
-    try:
-        return deps.CONTAINER.services.asset_query.query(
-            payload.query,
-            sort_by=payload.sort_by,
-            sort_dir=payload.sort_dir,
-            limit=payload.limit,
-            offset=payload.offset,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": "INVALID_ASSET_QUERY", "message": str(exc), "component": "asset_cards"},
-        ) from exc
+    return legacy_http(QueryAssets(ports()).asset_card_query)(payload)
 
 
 @asset_query_router.post("/api/asset-card-query/export")

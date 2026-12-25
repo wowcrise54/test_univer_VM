@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from ..contracts import ASSET_CARD_MAX_DEPTH
-from ..core.ports import Provider, ServicesAssetCardBuildJobsPorts, unbound
+from ..core.ports import Provider, ServicesAssetCardBuildJobsPorts, provider
 from ..diagnostics import (
     diagnostic_context,
     log_event,
@@ -25,7 +25,7 @@ from ..repositories.asset_cards import cards as cards_repo
 from ..repositories.scan_tasks import postprocess as postprocess_repo
 from ..services.asset_card_builder import AssetCardBuildCancelled, AssetCardRequestExecutor
 
-ports: Provider[ServicesAssetCardBuildJobsPorts] = unbound
+ports: Provider[ServicesAssetCardBuildJobsPorts] = provider(ServicesAssetCardBuildJobsPorts)
 
 
 def register_asset_card_build_job(job_id: str) -> threading.Event:

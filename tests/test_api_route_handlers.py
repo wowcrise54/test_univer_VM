@@ -154,7 +154,7 @@ def test_run_detail_cancel_and_retry(client, repo, service):
         "run_id": "run-1",
         "steps": [{"child_operation_id": None}, {"child_operation_id": "child-1"}, {"child_operation_id": "child-2"}],
     }
-    with patch("app.repositories.operations.get_operation", return_value={"can_cancel": True}), patch("app.api.operations.cancel_operation") as cancel:
+    with patch("app.repositories.operations.get_operation", return_value={"can_cancel": True}), patch("app.modules.operations.application.OperationCommands.cancel_operation") as cancel:
         result = client.post("/api/automations/runs/run-1/cancel")
     assert result.status_code == 200
     cancel.assert_called_once_with("child-1")  # only the first cancellable child is cancelled
@@ -227,9 +227,9 @@ def test_operation_detail_and_saved_views(client, container):
 @pytest.mark.parametrize(
     ("kind", "handler"),
     [
-        ("asset_card_build", "app.api.asset_cards.cancel_asset_card_build_job"),
-        ("passport_detail_sync", "app.api.passports.cancel_vulnerability_passport_detail_job"),
-        ("passport_catalog_refresh", "app.api.passports.cancel_vulnerability_passport_refresh_job"),
+        ("asset_card_build", "app.modules.assets.application.AssetCommands.cancel_asset_card_build_job"),
+        ("passport_detail_sync", "app.modules.passports.application.PassportCommands.cancel_vulnerability_passport_detail_job"),
+        ("passport_catalog_refresh", "app.modules.passports.application.PassportCommands.cancel_vulnerability_passport_refresh_job"),
         ("scan_postprocess", "app.services.scan_postprocess.cancel_scan_postprocess_run"),
     ],
 )
@@ -249,12 +249,17 @@ def test_cancel_operation_edge_cases(client, container):
         assert client.post("/api/operations/op-1/cancel").json() == finished
 
     automation = {"operation_id": "op-1", "kind": "automation_run", "source_id": "run-9", "can_cancel": True}
-    with patch("app.repositories.operations.get_operation", return_value=automation), patch("app.api.operations.cancel_automation_run") as cancel_run:
+    with patch("app.repositories.operations.get_operation", return_value=automation), patch("app.modules.automations.application.AutomationCommands.cancel_automation_run") as cancel_run:
         assert client.post("/api/operations/op-1/cancel").status_code == 200
     cancel_run.assert_called_once_with("run-9")
 
 
 def test_cancel_bulk_refresh_cancels_children_and_marks_cancelling(client, container):
+    from dataclasses import replace
+
+    from app.api.operations import ports
+
+    cancel_child = MagicMock()
     operation = {
         "operation_id": "op-1",
         "kind": "asset_card_bulk_refresh",
@@ -273,7 +278,7 @@ def test_cancel_bulk_refresh_cancels_children_and_marks_cancelling(client, conta
     with (
         patch("app.repositories.operations.get_operation", side_effect=fake_get),
         patch("app.repositories.operations.register_operation") as register,
-        patch("app.api.operations.cancel_operation") as cancel_child,
+        patch("app.api.operations.ports", return_value=replace(ports(), cancel_operation=cancel_child)),
     ):
         assert client.post("/api/operations/op-1/cancel").status_code == 200
     container.operation_runner.cancellations.cancel.assert_called_once_with("asset-card-bulk-refresh", "bulk-1")
@@ -300,13 +305,13 @@ def test_retry_operation_branches(client, container):
             assert client.post("/api/operations/op-1/retry").json()["detail"]["code"] == "RETRY_CONTEXT_MISSING"
 
         passport = {**base, "kind": "passport_detail_sync", "request": {"pdql": "select()"}}
-        with patch("app.repositories.operations.get_operation", return_value=passport), patch("app.api.passports.query_vulnerability_passports", return_value={"detail_job": None}):
+        with patch("app.repositories.operations.get_operation", return_value=passport), patch("app.modules.passports.application.PassportCommands.query_vulnerability_passports", return_value={"detail_job": None}):
             assert client.post("/api/operations/op-1/retry").json()["detail"]["code"] == "RETRY_NOT_REQUIRED"
 
         container.operation_runner = MagicMock()
         with (
             patch("app.repositories.operations.get_operation", return_value=passport),
-            patch("app.api.passports.query_vulnerability_passports", return_value={"detail_job": {"job_id": "new-1"}}),
+            patch("app.modules.passports.application.PassportCommands.query_vulnerability_passports", return_value={"detail_job": {"job_id": "new-1"}}),
             patch("app.repositories.operations.sync_operations_from_sources"),
             patch("app.repositories.operations.set_operation_retry", return_value={"operation_id": "new-1"}) as set_retry,
         ):
@@ -320,7 +325,7 @@ def test_retry_asset_card_build_and_automation_run(client, container, repo, serv
     with (
         patch("app.repositories.operations.get_operation_by_idempotency_key", return_value=None),
         patch("app.repositories.operations.get_operation", return_value=card),
-        patch("app.api.asset_cards.create_asset_card_build_job", return_value={"job": {"job_id": "job-2"}}),
+        patch("app.modules.assets.application.AssetCommands.create_asset_card_build_job", return_value={"job": {"job_id": "job-2"}}),
         patch("app.repositories.operations.sync_operations_from_sources"),
         patch("app.repositories.operations.set_operation_retry", return_value=None),
         patch("app.repositories.operations.get_operation", side_effect=[card, {"operation_id": "job-2"}]),
@@ -368,7 +373,7 @@ def test_frontend_diagnostics_are_accepted_and_correlated(client):
 
 @pytest.fixture
 def refresh_repo():
-    with patch("app.api.passports.passport_refresh") as module:
+    with patch("app.api.passports.passport_refresh") as module, patch("app.modules.passports.application.passport_refresh", module):
         yield module
 
 
@@ -470,7 +475,7 @@ def test_passport_detail_fetch_update_delete(client, container):
 
 
 def test_passport_query_delegates(client):
-    with patch("app.api.passports._execute_vulnerability_passport_query", return_value={"rows": []}) as query:
+    with patch("app.modules.passports.application._execute_vulnerability_passport_query", return_value={"rows": []}) as query:
         response = client.post("/api/vulnerability-passports/query", json={"pdql": "select()"})
     assert response.json() == {"rows": []}
     assert query.call_args.args[0].pdql == "select()"

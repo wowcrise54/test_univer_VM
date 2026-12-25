@@ -4,7 +4,7 @@ import os
 import time
 from typing import TYPE_CHECKING
 
-from ..core.ports import Provider, ServicesMpvmSessionPorts, unbound
+from ..core.ports import Provider, ServicesMpvmSessionPorts, provider
 from ..domain.errors import Conflict
 from ..mpvm.client_base import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
 from ..mpvm_identity import current
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ..mpvm.client import MpVmClient
 
 
-ports: Provider[ServicesMpvmSessionPorts] = unbound
+ports: Provider[ServicesMpvmSessionPorts] = provider(ServicesMpvmSessionPorts)
 
 
 def configure_session_from_env(*, force: bool = False) -> None:

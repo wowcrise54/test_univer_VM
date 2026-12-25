@@ -1,4 +1,5 @@
-"""Comparable source and projection paths on synthetic rows, with no machine-specific time gate."""
+"""Compare equivalent read paths on the same machine and synthetic snapshot."""
+import os
 from statistics import median
 from threading import Event
 from time import perf_counter
@@ -48,3 +49,6 @@ def test_projection_and_source_agree_on_large_repeated_keys(test_db):
     assert risk_projection.read() == repository.compute_summary()
     print(f"40000 cases, medians (ms) direct={median(direct)*1000:.2f} projected={median(cached)*1000:.2f}, "
           f"full build={full*1000:.2f}, single key={delta*1000:.2f}")
+    if os.getenv("MPVM_ENFORCE_PERFORMANCE") == "1":
+        assert median(cached) < 0.7 * median(direct)
+        assert delta < full or delta < 0.05

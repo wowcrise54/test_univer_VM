@@ -19,6 +19,30 @@ const data = {
   ],
 };
 
+it("connects a waiting reconciliation to its batches and names the projection jobs", async () => {
+  api.mockResolvedValue({
+    ...data,
+    rows: [
+      {
+        ...data.rows[0],
+        kind: "remediation",
+        state: "queued",
+        phase: "waiting_for_batches",
+        progress: 50,
+      },
+      { ...data.rows[0], kind: "remediation_batch", id: 9, parent_id: 8 },
+      { ...data.rows[0], kind: "operations_projection", id: 10 },
+      { ...data.rows[0], kind: "operations_repair", id: 11 },
+    ],
+  });
+  render(<JobsPage currentUser={{ permissions: ["security.jobs.read"] }} />);
+  expect(await screen.findByText("Ожидает завершения пакетов")).toBeTruthy();
+  expect(screen.getByText("Сверка №8")).toBeTruthy();
+  expect(screen.getByText(/Пакет сверки/)).toBeTruthy();
+  expect(screen.getByText(/Публикация операций/)).toBeTruthy();
+  expect(screen.getByText(/Сверка реестра операций/)).toBeTruthy();
+});
+
 it("shows unknown removals for review without a repeat action", async () => {
   api.mockResolvedValue({
     ...data,

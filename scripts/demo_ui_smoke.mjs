@@ -1,6 +1,8 @@
 import { chromium } from "@playwright/test";
+import console from "node:console";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 
 const baseUrl = process.env.DEMO_APP_URL || "http://demo-app:8000";
 const username = process.env.DEMO_USERNAME || "demo-admin";

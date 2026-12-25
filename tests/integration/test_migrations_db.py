@@ -37,7 +37,7 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20270108_0079"
+EXPECTED_HEAD = "20270111_0082"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
@@ -204,6 +204,47 @@ def _sla_seed_present(database_url: str) -> bool:
 # --------------------------------------------------------------------------- #
 # migration graph
 # --------------------------------------------------------------------------- #
+def test_two_processes_can_upgrade_the_same_previous_head(migrated_db):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.conftest import scratch_database
+
+    with scratch_database() as name:
+        url = _scratch_url(name)
+        _run_alembic(url, "upgrade", "20270108_0079")
+        with ThreadPoolExecutor(2) as pool, _conn(url) as blocker:
+            with blocker.transaction():
+                blocker.execute("LOCK TABLE operations IN SHARE MODE")
+                upgrades = [pool.submit(_run_alembic, url, "upgrade", "head") for _ in range(2)]
+                deadline = time.monotonic() + 55
+                while time.monotonic() < deadline:
+                    blocker.execute("SELECT pg_stat_clear_snapshot()")
+                    waiting = blocker.execute("""
+                        SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'
+                    """).fetchone()[0]
+                    if waiting >= 2:
+                        break
+                    time.sleep(0.1)
+                assert waiting == 2, "Both migrators must reach the controlled overlap"
+            for upgrade in upgrades:
+                upgrade.result(timeout=30)
+        assert _current_revisions(url) == [EXPECTED_HEAD]
+        assert _has_index(url, "runtime_remediation_batches")
+        _run_alembic(url, "downgrade", "20270108_0079")
+        assert _current_revisions(url) == ["20270108_0079"]
+        _run_alembic(url, "upgrade", "head")
+        assert _current_revisions(url) == [EXPECTED_HEAD]
+
+
+def test_generated_evidence_resolves_with_pg_restore_search_path(migrated_db):
+    with _conn(db.DATABASE_URL) as conn, conn.transaction():
+        conn.execute("SET LOCAL search_path=''")
+        result = conn.execute("""SELECT public.risk_exploit_state('{"exploit":true}',NULL,NULL),
+                                  public.risk_exploit_source(NULL,'{"exploit":false}',NULL)""").fetchone()
+        assert tuple(result) == (True, "metrics_json:exploit")
+
+
 def test_alembic_graph_has_single_expected_head(migrated_db):
     heads = _run_alembic(db.DATABASE_URL, "heads")
     current = _run_alembic(db.DATABASE_URL, "current")

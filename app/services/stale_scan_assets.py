@@ -6,13 +6,13 @@ from ipaddress import ip_address
 from typing import Any
 
 from ..core import get_settings
-from ..core.ports import Provider, ServicesStaleScanAssetsPorts, unbound
+from ..core.ports import Provider, ServicesStaleScanAssetsPorts, provider
 from ..mpvm.client import MpVmClient
 from ..mpvm.client_base import status_strings
 from ..mpvm.common import parse_mpvm_datetime
 from ..repositories.assets import delete_stale_local_asset
 
-ports: Provider[ServicesStaleScanAssetsPorts] = unbound
+ports: Provider[ServicesStaleScanAssetsPorts] = provider(ServicesStaleScanAssetsPorts)
 
 
 def unavailable_scan_ips(jobs: list[dict[str, Any]], unreachable_errors: set[str]) -> set[str]:

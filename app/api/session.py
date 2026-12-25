@@ -5,15 +5,17 @@ from typing import Any
 import requests
 from fastapi import BackgroundTasks
 
-from ..core.ports import ApiSessionPorts, Provider, unbound
+from ..core.ports import ApiSessionPorts, Provider, provider
+from ..http_compat import legacy_http
+from ..modules.scanning.lookups import ScannerLookups
 from ..mpvm.client_base import AuthConfig, MpVmApiError, build_default_token_url, normalize_url
-from ..mpvm.common import http_error, simplify_named_items
+from ..mpvm.common import http_error
 from ..mpvm_identity import current
 from ..services import personal_sessions
 from .routers import session_router
 from .schemas import ConnectionRequest
 
-ports: Provider[ApiSessionPorts] = unbound
+ports: Provider[ApiSessionPorts] = provider(ApiSessionPorts)
 
 
 @session_router.post("/api/session/connect")
@@ -109,13 +111,4 @@ def session_info() -> dict[str, Any]:
 
 @session_router.get("/api/mpvm/lookups")
 def mpvm_lookups() -> dict[str, Any]:
-    client, token = ports().require_mpvm()
-    try:
-        return {
-            "credentials": simplify_named_items(client.list_credentials(token)),
-            "scopes": simplify_named_items(client.list_scopes(token)),
-            "scanner_profiles": simplify_named_items(client.list_scanner_profiles(token)),
-            "agents": client.list_scanner_agents(token),
-        }
-    except (MpVmApiError, requests.RequestException) as exc:
-        raise http_error(exc) from exc
+    return legacy_http(ScannerLookups(ports()).mpvm_lookups)()

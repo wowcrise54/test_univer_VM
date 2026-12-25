@@ -14,6 +14,7 @@ from psycopg.rows import dict_row
 
 from ..persistence.connection import DATABASE_URL
 from ..repositories import circl_osv as repo
+from ..repositories.database_budget import admit
 from .circl_osv_rules import package_rules
 
 BASE = "https://vulnerability.circl.lu"
@@ -127,6 +128,7 @@ def sync_source(session: requests.Session, source: str, stop: Event) -> None:
     if source not in SOURCES:
         raise ValueError("Unknown CIRCL source")
     with psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True, connect_timeout=5) as conn:
+        admit(conn)
         if not repo.claim(conn, source):
             return
         state = next((s for s in repo.statuses(conn) if s["source"] == source), None)

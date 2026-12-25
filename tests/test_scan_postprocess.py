@@ -1254,13 +1254,13 @@ class AssetCardRefreshScanTests(unittest.TestCase):
     def test_automation_asset_card_step_uses_refresh_scan_pipeline(self):
         registered: list[str] = []
         with (
-            patch("app.api.asset_cards.refresh_asset_card_by_scan", return_value={
+            patch("app.modules.assets.refresh.AssetRefresh.refresh_asset_card_by_scan", return_value={
                 "postprocess_run_id": "refresh-run-1",
                 "operation_id": "refresh-run-1",
             }) as refresh_scan,
             patch("app.services.asset_card_refresh.run_background_tasks"),
             patch("app.services.asset_card_refresh.wait_for_automation_operation", return_value={"status": "completed"}) as wait_operation,
-            patch("app.api.asset_cards.create_asset_card_build_job") as direct_build,
+            patch("app.modules.assets.application.AssetCommands.create_asset_card_build_job") as direct_build,
         ):
             result = main.execute_automation_step(
                 "asset_card_build",
@@ -1434,12 +1434,17 @@ class AssetCardRefreshScanTests(unittest.TestCase):
                 return parent
             return {"operation_id": operation_id, "can_cancel": True}
 
+        from dataclasses import replace
+
+        from app.api.operations import ports
+
         cancel_parent = main.cancel_operation
+        cancel_child = MagicMock()
         with (
             patch("app.repositories.operations.get_operation", side_effect=get_operation),
             patch("app.repositories.operations.register_operation", return_value=parent),
             patch.object(main.CONTAINER.operation_runner.cancellations, "cancel", return_value=True),
-            patch("app.api.operations.cancel_operation") as cancel_child,
+            patch("app.api.operations.ports", return_value=replace(ports(), cancel_operation=cancel_child)),
         ):
             result = cancel_parent("bulk-1")
 

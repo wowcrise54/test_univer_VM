@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import requests
 
 from ..contracts import DeleteScannerTaskRequest, ScannerTaskRequest, StartScannerTaskRequest
-from ..core.ports import Provider, ServicesScannerTaskLaunchPorts, unbound
+from ..core.ports import Provider, ServicesScannerTaskLaunchPorts, provider
 from ..core.tasks import TaskSink
 from ..domain.errors import Conflict, InvalidInput, NotFound
 from ..mpvm.asset_queries import build_asset_id_pdql_for_ips
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from ..mpvm.client import MpVmClient
 
 
-ports: Provider[ServicesScannerTaskLaunchPorts] = unbound
+ports: Provider[ServicesScannerTaskLaunchPorts] = provider(ServicesScannerTaskLaunchPorts)
 
 
 def _start_scanner_task_request(

@@ -351,7 +351,7 @@ def create_session(
     return token
 
 
-def get_session_user(token: str | None) -> dict[str, Any] | None:
+def get_session_user(token: str | None, *, touch: bool = True) -> dict[str, Any] | None:
     if not token: return None
     current, hashed = _iso(_utc_now()), _token_hash(token)
     with connection.connect() as conn:
@@ -362,7 +362,8 @@ def get_session_user(token: str | None) -> dict[str, Any] | None:
             WHERE sessions.token_hash=%s AND sessions.revoked_at IS NULL AND sessions.expires_at>%s AND users.is_active=TRUE
               AND (sessions.mcp_token_id IS NULL OR (tokens.revoked_at IS NULL AND tokens.expires_at>now()))""", (hashed, current)).fetchone()
         if not row: return None
-        conn.execute("UPDATE app_auth_sessions SET last_seen_at=%s WHERE token_hash=%s AND last_seen_at<%s", (current, hashed, _iso(_utc_now()-timedelta(minutes=5))))
+        if touch:
+            conn.execute("UPDATE app_auth_sessions SET last_seen_at=%s WHERE token_hash=%s AND last_seen_at<%s", (current, hashed, _iso(_utc_now()-timedelta(minutes=5))))
         permissions = _permissions_for_user(conn, row["id"])
         mcp_token = None
         if row["mcp_token_id"] is not None:

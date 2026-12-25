@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
+from psycopg import Connection
 from psycopg.errors import DeadlockDetected
 
 from ...diagnostics import log_event
@@ -55,7 +57,7 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
     schema.init_db()
     write_started = datetime.now(UTC)
     # Separate merge statements can encounter shared selectors in opposite
-    # orders. Retry only a rolled-back transaction, never the history write.
+    # orders. The entire unit of work, including history, rolls back together.
     for attempt in range(3):
         try:
             saved = _save_card(card, write_started)
@@ -67,8 +69,6 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
         return None
     row, asset_id, save_duration_ms = saved
     result = decode_asset_card_summary(dict(row)) if row else None
-    if result:
-        record_asset_card_history(result, card)
     log_event(
         "database",
         "db.write.completed",
@@ -196,6 +196,7 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 "UPDATE asset_cards SET stats_json = %s WHERE asset_id = %s",
                 (json.dumps(stats, ensure_ascii=False), asset_id),
             )
+        record_asset_card_history(decode_asset_card_summary(dict(row)), card, transaction=conn)
         # Check at commit so a long inventory build cannot overwrite a newer scan.
         assert_owner(conn)
     return row, asset_id, save_duration_ms
@@ -216,18 +217,20 @@ def asset_card_quality(card: dict[str, Any]) -> dict[str, Any]:
     return {"score": score, "status": "good" if score >= 90 else "warning" if score >= 60 else "poor", "warning_count": len(warnings), "http_error_count": errors}
 
 
-def record_asset_card_history(summary: dict[str, Any], card: dict[str, Any]) -> None:
+def record_asset_card_history(
+    summary: dict[str, Any], card: dict[str, Any], *, transaction: Connection[dict[str, Any]] | None = None,
+) -> None:
     asset_id = str(summary.get("asset_id") or "")
     if not asset_id:
         return
     compact = {k: summary.get(k) for k in ("display_name", "asset_type", "fqdn", "hostname", "ip_address", "os_name", "os_version", "vulnerability_level")}
     compact.update({k: len(card.get(k) or []) for k in ("nodes", "collections", "table_rows")})
     quality = asset_card_quality(card)
-    with connection.connect() as conn:
-        previous = conn.execute("SELECT summary_json FROM asset_card_history WHERE asset_id=%s ORDER BY captured_at DESC LIMIT 1", (asset_id,)).fetchone()
+    with (nullcontext(transaction) if transaction is not None else connection.connect()) as conn:
+        previous = conn.execute("SELECT summary_json FROM asset_card_history WHERE asset_id=%s ORDER BY captured_at DESC,id DESC LIMIT 1", (asset_id,)).fetchone()
         before = json_loads(previous["summary_json"], {}) if previous else {}
         changes = [{"field": k, "before": before.get(k), "after": v} for k, v in compact.items() if k in before and before.get(k) != v]
-        conn.execute("INSERT INTO asset_card_history (asset_id,captured_at,quality_json,changes_json,summary_json) VALUES (%s,%s,%s,%s,%s)", (asset_id, codecs.now_utc(), json.dumps(quality), json.dumps(changes, ensure_ascii=False), json.dumps(compact, ensure_ascii=False)))
+        conn.execute("INSERT INTO asset_card_history (asset_id,captured_at,quality_json,changes_json,summary_json) VALUES (%s,%s,%s,%s,%s)", (asset_id, summary.get("last_seen") or codecs.now_utc(), json.dumps(quality), json.dumps(changes, ensure_ascii=False), json.dumps(compact, ensure_ascii=False)))
     log_event("database", "asset_card.history_recorded", asset_id=asset_id, quality=quality, change_count=len(changes))
 
 

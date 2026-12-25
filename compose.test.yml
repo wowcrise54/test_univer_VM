@@ -61,6 +61,7 @@ services:
     environment:
       DEMO_APP_URL: http://demo-app:8000
       PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: /usr/bin/chromium
+      SMOKE_OUTPUT_DIR: /workspace/output/playwright/demo-ui
     volumes:
       - ./output:/workspace/output
       - ./scripts:/workspace/scripts:ro
@@ -177,6 +178,24 @@ services:
       CI: "true"
     volumes:
       - ./output:/workspace/output
+
+  restore-check:
+    profiles: [recovery]
+    image: postgres:16-alpine
+    user: postgres
+    entrypoint: ["sh", "/checks/verify_restore.sh"]
+    environment:
+      PGPASSWORD: test
+    command: ["--test-fixture"]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+      - /var/lib/postgresql/data:mode=1777
+    volumes:
+      - ./scripts:/checks:ro
+    depends_on:
+      test-postgres:
+        condition: service_healthy
 
   test-postgres:
     image: postgres:16-alpine

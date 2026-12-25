@@ -1,32 +1,9 @@
-import { messageLabel } from "../../shared/labels.js";
 import { useEffect, useMemo, useState } from "react";
 import { api, createIdempotencyKey } from "../../api/client.js";
-import { formatCount, splitTokens } from "../../shared/format.js";
-import {
-  SortableHeader,
-  useSortedRows,
-  useTableSort,
-} from "../../shared/table.jsx";
-import {
-  ActionMenu,
-  Button,
-  ConfirmDialog,
-  Disclosure,
-  Field,
-  Panel,
-  Toggle,
-} from "../../shared/ui.jsx";
-import {
-  assetCardJobStageLabel,
-  assetCardJobStatusLabel,
-  filterAssetCandidates,
-} from "./cardPresentation.js";
-import { AssetCard, assetCardStats } from "./AssetCard.jsx";
-import { PassportCard, PassportModal } from "../passports/PassportCard.jsx";
-import { TaskPostprocessPanel } from "../tasks/TaskPostprocessPanel.jsx";
+import { useTableSort } from "../../shared/table.jsx";
+import { ActionMenu, Button, Panel } from "../../shared/ui.jsx";
 import { AssetCardTable } from "./AssetCardTable.jsx";
-import { clampNumber, formatDateTime } from "../../shared/values.js";
-
+import { clampNumber } from "../../shared/values.js";
 import {
   ACTIVE_ASSET_CARD_JOB_STATUSES,
   ACTIVE_BULK_REFRESH_STATUSES,
@@ -34,12 +11,14 @@ import {
   useAssetCardProgress,
 } from "./useAssetCardProgress.js";
 import { useLocalCards } from "./useLocalCards.js";
-import {
-  batchCommand,
-  buildCommand,
-  bulkCommand,
-  refreshCommand,
-} from "./assetCommands.ts";
+import { bulkCommand, refreshCommand } from "./assetCommands.ts";
+
+import { CardBuildForm } from "./CardBuildForm.jsx";
+import { CardOperations } from "./CardOperations.jsx";
+import { AssetCandidates } from "./AssetCandidates.jsx";
+import { CardDialogs } from "./CardDialogs.jsx";
+import { useCardCollection } from "./useCardCollection.js";
+import { useCardLink } from "./useCardLink.ts";
 
 export function AssetCardsPanel({
   defaults,
@@ -66,23 +45,15 @@ export function AssetCardsPanel({
     asset_refresh_parallelism: "",
     save_to_db: true,
   });
-  const [candidates, setCandidates] = useState([]);
   const [selectedCard, setSelectedCard] = useState(null);
-  const [candidateSearch, setCandidateSearch] = useState("");
   const [cardSearch, setCardSearch] = useState("");
-  const [queryRaw, setQueryRaw] = useState(null);
   const [assetWindowOpen, setAssetWindowOpen] = useState(false);
-  const [selectedPassport, setSelectedPassport] = useState(null);
-  const [assetPassportDetail, setAssetPassportDetail] = useState(null);
-  const [assetPassportError, setAssetPassportError] = useState("");
-  const [assetPassportWindowOpen, setAssetPassportWindowOpen] = useState(false);
   const [assetRefreshTemplates, setAssetRefreshTemplates] = useState([]);
   const [selectedRefreshTemplateId, setSelectedRefreshTemplateId] =
     useState("");
   const [assetRefreshTemplatesError, setAssetRefreshTemplatesError] =
     useState("");
   const [pendingCardDelete, setPendingCardDelete] = useState(null);
-  const [candidateSort, toggleCandidateSort] = useTableSort();
   const [cardSort, toggleCardSort] = useTableSort("last_seen", "desc");
   const permissions = useMemo(
     () => new Set(currentUser?.permissions || []),
@@ -97,6 +68,14 @@ export function AssetCardsPanel({
     form.asset_limit,
     cardSort,
   );
+  const progress = useAssetCardProgress({
+    refreshLocalCards,
+    showAlert,
+    openCard: (card) => {
+      setSelectedCard(card);
+      setAssetWindowOpen(true);
+    },
+  });
   const {
     assetCardJob,
     setAssetCardJob,
@@ -106,14 +85,7 @@ export function AssetCardsPanel({
     setAssetRefreshRun,
     assetBulkRefreshOperation,
     setAssetBulkRefreshOperation,
-  } = useAssetCardProgress({
-    refreshLocalCards,
-    showAlert,
-    openCard: (card) => {
-      setSelectedCard(card);
-      setAssetWindowOpen(true);
-    },
-  });
+  } = progress;
 
   useEffect(() => {
     if (!defaults) return;
@@ -172,12 +144,17 @@ export function AssetCardsPanel({
 
   const update = (key, value) =>
     setForm((current) => ({ ...current, [key]: value }));
-  const filteredCandidates = useMemo(
-    () => filterAssetCandidates(candidates, candidateSearch),
-    [candidates, candidateSearch],
-  );
-  const sortedCandidates = useSortedRows(filteredCandidates, candidateSort);
-
+  const collection = useCardCollection({
+    form,
+    update,
+    runBusy,
+    showAlert,
+    setSelectedCard,
+    setAssetWindowOpen,
+    setCards,
+    setAssetCardJob,
+    setAssetCardBatchJobs,
+  });
   const changeCardSort = (key, initialDirection = "asc") => {
     const next = {
       key,
@@ -192,136 +169,16 @@ export function AssetCardsPanel({
     runBusy("assetCardsLocal", () => refreshLocalCards(next));
   };
 
-  const queryAssets = () =>
-    runBusy("assetCandidateQuery", async () => {
-      const requestedLimit = clampNumber(form.asset_limit, 1001, 1, 50000);
-      const requestedBatchSize = clampNumber(form.batch_size, 5000, 1, 10000);
-      const result = await api("/api/asset-cards/query-assets", {
-        method: "POST",
-        body: JSON.stringify({
-          pdql: form.pdql,
-          utc_offset: form.utc_offset || null,
-          group_ids: splitTokens(form.group_ids),
-          asset_ids: splitTokens(form.asset_ids),
-          include_nested_groups: form.include_nested_groups,
-          limit: requestedLimit,
-          batch_size: requestedBatchSize,
-        }),
-      });
-      const records = result.records || [];
-      setCandidates(records);
-      setQueryRaw(result.raw || null);
-      if (!form.selected_asset_id && records[0]?.asset_id) {
-        update("selected_asset_id", records[0].asset_id);
-      }
-      showAlert(
-        `Получено активов: ${formatCount(records.length)}.`,
-        records.length ? "success" : "info",
-      );
-    });
-
-  const buildCard = () =>
-    runBusy("assetCardBuild", async () => {
-      const assetId = form.selected_asset_id.trim();
-      if (!assetId)
-        throw new Error("Введите asset_id или выберите актив из списка.");
-      const payload = buildCommand(assetId, form);
-      if (form.save_to_db) {
-        const result = await api("/api/asset-cards/build-jobs", {
-          method: "POST",
-          headers: { "X-Idempotency-Key": createIdempotencyKey("asset-card") },
-          body: JSON.stringify(payload),
-        });
-        setAssetCardJob(result.job);
-        showAlert(`Сборка карточки ${assetId} запущена в фоне.`, "info");
-        return;
-      }
-      const result = await api("/api/asset-cards/build", {
-        method: "POST",
-        body: JSON.stringify({ ...payload, save_to_db: false }),
-      });
-      const nextCard = result.card;
-      setSelectedCard(nextCard);
-      setAssetWindowOpen(true);
-      if (result.saved) {
-        setCards((items) => [
-          nextCard,
-          ...items.filter((item) => item.asset_id !== nextCard.asset_id),
-        ]);
-      }
-      const stats = assetCardStats(nextCard);
-      showAlert(
-        `Карточка собрана: ${formatCount(stats.table_rows)} строк data, ${formatCount(stats.collections)} коллекций.`,
-        "success",
-      );
-    });
-
-  const batchAssetIds = useMemo(
-    () => [...new Set(splitTokens(form.batch_asset_ids))],
-    [form.batch_asset_ids],
-  );
-  const batchAssetIdsValid =
-    batchAssetIds.length >= 1 && batchAssetIds.length <= 2;
-
-  const toggleBatchAsset = (assetId) => {
-    if (!assetId) return;
-    const selected = new Set(batchAssetIds);
-    if (selected.has(assetId)) selected.delete(assetId);
-    else if (selected.size < 2) selected.add(assetId);
-    update("batch_asset_ids", [...selected].join("\n"));
-  };
-
-  const buildCardBatch = () =>
-    runBusy("assetCardBatchBuild", async () => {
-      if (!batchAssetIdsValid) {
-        throw new Error("Укажите один или два уникальных asset_id.");
-      }
-      const result = await api("/api/asset-cards/build-jobs/batch", {
-        method: "POST",
-        headers: {
-          "X-Idempotency-Key": createIdempotencyKey("asset-card-batch"),
-        },
-        body: JSON.stringify(batchCommand(batchAssetIds, form)),
-      });
-      const responseJobs =
-        result.jobs || result.items || result.batch?.jobs || [];
-      if (!Array.isArray(responseJobs) || responseJobs.length === 0) {
-        throw new Error("Backend не вернул задачи пакетной сборки.");
-      }
-      const jobs = responseJobs.map((item) => item.job || item);
-      setAssetCardBatchJobs(jobs);
-      showAlert(
-        `Запущена сборка ${formatCount(jobs.length)} карточек активов.`,
-        "info",
-      );
-    });
-
   const loadLocalCards = () =>
     runBusy("assetCardsLocal", async () => {
       await refreshLocalCards();
     });
 
-  const openLocalCard = (row) => {
-    setSelectedCard({ ...row, loaded_sections: ["summary"] });
-    setAssetWindowOpen(true);
-  };
-
-  useEffect(() => {
-    const assetId =
-      typeof window === "undefined"
-        ? null
-        : new URLSearchParams(window.location.search).get("asset");
-    if (!assetId) return;
-    api(`/api/asset-cards/${encodeURIComponent(assetId)}/summary`)
-      .then((card) => {
-        setSelectedCard(card);
-        setAssetWindowOpen(true);
-      })
-      .catch((error) =>
-        showAlert(error.operatorMessage || error.message, "error"),
-      );
-  }, [showAlert]);
-
+  const openLocalCard = useCardLink(
+    setSelectedCard,
+    setAssetWindowOpen,
+    showAlert,
+  );
   const updateLocalCard = (row) =>
     runBusy(`assetCardUpdate:${row.asset_id}`, async () => {
       const result = await api(
@@ -418,56 +275,12 @@ export function AssetCardsPanel({
     });
   };
 
-  const openAssetPassport = (passport) =>
-    runBusy("assetCardPassportDetail", async () => {
-      const passportSummary =
-        typeof passport === "string"
-          ? { internal_id: passport }
-          : passport || {};
-      const passportId = passportSummary.internal_id;
-      if (!passportId)
-        throw new Error("Для этой уязвимости ещё не найден локальный паспорт.");
-      setSelectedPassport(passportSummary);
-      setAssetPassportDetail(null);
-      setAssetPassportError("");
-      setAssetPassportWindowOpen(true);
-      try {
-        const result = await api(
-          `/api/vulnerability-passports/${encodeURIComponent(passportId)}`,
-        );
-        const nextPassport = result.passport || {
-          ...passportSummary,
-          internal_id: passportId,
-          raw_detail: result.raw || null,
-          has_detail: Boolean(result.raw),
-        };
-        setSelectedPassport(nextPassport);
-        setAssetPassportDetail(result.raw || nextPassport.raw_detail || {});
-      } catch (error) {
-        setAssetPassportError(error.message || String(error));
-        throw error;
-      }
-    });
-
-  const assetCardJobProgress = Math.max(
-    0,
-    Math.min(100, Number(assetCardJob?.progress_percent) || 0),
-  );
   const assetCardJobActive = ACTIVE_ASSET_CARD_JOB_STATUSES.has(
     assetCardJob?.status,
   );
   const assetCardBatchActive = assetCardBatchJobs.some((job) =>
     ACTIVE_ASSET_CARD_JOB_STATUSES.has(job.status),
   );
-  const assetCardBatchCompletedCount = assetCardBatchJobs.filter(
-    (job) => job.status === "completed",
-  ).length;
-  const assetCardBatchFailedCount = assetCardBatchJobs.filter((job) =>
-    ["failed", "cancelled", "interrupted", "unavailable"].includes(job.status),
-  ).length;
-  const assetCardBatchActiveCount = assetCardBatchJobs.filter((job) =>
-    ACTIVE_ASSET_CARD_JOB_STATUSES.has(job.status),
-  ).length;
   const assetRefreshActive = ACTIVE_SCAN_POSTPROCESS_STATUSES.has(
     assetRefreshRun?.status,
   );
@@ -531,589 +344,46 @@ export function AssetCardsPanel({
           setPendingCardDelete={setPendingCardDelete}
         />
       </div>
-      {canBuildAssetCards ? (
-        <Disclosure className="asset-card-build" title="Сбор из MP VM">
-          <Disclosure
-            title="Обновление карточек из MP VM"
-            meta={selectedRefreshTemplateId ? "Шаблон выбран" : "Не настроено"}
-          >
-            <Field label="Задача MP VM для обновления карточек">
-              <select
-                value={selectedRefreshTemplateId}
-                onChange={(event) =>
-                  setSelectedRefreshTemplateId(event.target.value)
-                }
-              >
-                <option value="">Выберите задачу-шаблон</option>
-                {assetRefreshTemplates.map((task) => (
-                  <option key={task.mp_task_id} value={task.mp_task_id}>
-                    {task.name || task.mp_task_id}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="Параллельных обновлений">
-              <input
-                type="number"
-                min="1"
-                max={defaults?.asset_card_refresh_workers || 10}
-                value={form.asset_refresh_parallelism}
-                onChange={(event) =>
-                  update("asset_refresh_parallelism", event.target.value)
-                }
-              />
-            </Field>
-            {assetRefreshTemplatesError ? (
-              <small className="error-text">
-                Не удалось загрузить задачи-шаблоны:{" "}
-                {assetRefreshTemplatesError}
-              </small>
-            ) : assetRefreshTemplates.length === 0 ? (
-              <small className="error-text">
-                В MP VM не найдено задач с заполненными scope и scanner profile.
-                Создайте такую задачу перед массовым обновлением карточек.
-              </small>
-            ) : null}
-          </Disclosure>
-          <Field label="PDQL-запрос активов">
-            <textarea
-              className="code-input"
-              rows={4}
-              value={form.pdql}
-              onChange={(event) => update("pdql", event.target.value)}
-            />
-          </Field>
-          <Disclosure
-            title="Параметры поиска"
-            meta={
-              form.group_ids || form.asset_ids
-                ? "Есть ограничения"
-                : "По умолчанию"
-            }
-          >
-            <div className="form-grid form-grid--four">
-              <Field label="Часовой пояс">
-                <input
-                  value={form.utc_offset}
-                  onChange={(event) => update("utc_offset", event.target.value)}
-                />
-              </Field>
-              <Field label="Группы">
-                <input
-                  value={form.group_ids}
-                  onChange={(event) => update("group_ids", event.target.value)}
-                  placeholder="ID через запятую"
-                />
-              </Field>
-              <Field label="Активы">
-                <input
-                  value={form.asset_ids}
-                  onChange={(event) => update("asset_ids", event.target.value)}
-                  placeholder="ID через запятую"
-                />
-              </Field>
-              <Field label="Сколько загрузить">
-                <input
-                  value={form.asset_limit}
-                  onChange={(event) =>
-                    update("asset_limit", event.target.value)
-                  }
-                  type="number"
-                  min="1"
-                  max="50000"
-                />
-              </Field>
-              <Field label="Размер пачки">
-                <input
-                  value={form.batch_size}
-                  onChange={(event) => update("batch_size", event.target.value)}
-                  type="number"
-                  min="1"
-                  max="10000"
-                />
-              </Field>
-              <Toggle
-                label="Включая вложенные группы"
-                checked={form.include_nested_groups}
-                onChange={(value) => update("include_nested_groups", value)}
-              />
-            </div>
-          </Disclosure>
-          <div className="action-row">
-            <Button busy={busy.assetCandidateQuery} onClick={queryAssets}>
-              Найти активы
-            </Button>
-            <div className="inline-metric">
-              Найдено: <span>{formatCount(filteredCandidates.length)}</span>
-            </div>
-          </div>
-
-          <div className="asset-card-builder">
-            <div className="asset-card-build-primary">
-              <Field label="ID актива">
-                <input
-                  value={form.selected_asset_id}
-                  onChange={(event) =>
-                    update("selected_asset_id", event.target.value)
-                  }
-                  placeholder="ID из списка или вручную"
-                />
-              </Field>
-              <Button
-                busy={busy.assetCardBuild}
-                disabled={assetCardJobActive || assetCardBatchActive}
-                onClick={buildCard}
-              >
-                Собрать карточку
-              </Button>
-            </div>
-            <Disclosure
-              title="Параметры сборки"
-              meta={form.save_to_db ? "Сохранить в БД" : "Без сохранения"}
-            >
-              <Field label="PDQL уязвимостей Docker-контейнеров">
-                <textarea
-                  className="code-input"
-                  rows={6}
-                  value={form.docker_vulnerability_pdql}
-                  onChange={(event) =>
-                    update("docker_vulnerability_pdql", event.target.value)
-                  }
-                />
-              </Field>
-              <div className="form-grid form-grid--two form-grid--spaced">
-                <Field label="Момент времени (Unix)">
-                  <input
-                    value={form.timeline_timestamp}
-                    onChange={(event) =>
-                      update("timeline_timestamp", event.target.value)
-                    }
-                    type="number"
-                    placeholder="Сейчас"
-                  />
-                </Field>
-                <Field label="Лимит запроса коллекции">
-                  <input
-                    value={form.limit_per_collection}
-                    onChange={(event) =>
-                      update("limit_per_collection", event.target.value)
-                    }
-                    type="number"
-                    min="1"
-                    max="5000"
-                  />
-                </Field>
-                <Field label="Максимум элементов коллекции">
-                  <input
-                    value={form.max_items_per_collection}
-                    aria-describedby="asset-card-limit-help"
-                    onChange={(event) =>
-                      update("max_items_per_collection", event.target.value)
-                    }
-                    type="number"
-                    min="1"
-                    max="50000"
-                  />
-                </Field>
-                <Field label="Глубина обхода">
-                  <input
-                    value={form.max_depth}
-                    onChange={(event) =>
-                      update("max_depth", event.target.value)
-                    }
-                    type="number"
-                    min="0"
-                    max="64"
-                  />
-                </Field>
-                <Toggle
-                  label="Сохранить карточку локально"
-                  checked={form.save_to_db}
-                  onChange={(value) => update("save_to_db", value)}
-                />
-              </div>
-              <small id="asset-card-limit-help">
-                При значении 5000 загружаются все страницы коллекции. Другие
-                значения ограничивают общее число элементов. Неполная карточка
-                не заменяет сохранённую и не разрешает удаление из MP VM.
-              </small>
-            </Disclosure>
-          </div>
-
-          <Disclosure
-            title="Пакетная сборка"
-            meta={
-              batchAssetIds.length
-                ? `Выбрано: ${batchAssetIds.length}`
-                : "Не выбрано"
-            }
-          >
-            <Field label="ID активов для пакетной сборки" wide>
-              <textarea
-                rows={4}
-                value={form.batch_asset_ids}
-                onChange={(event) =>
-                  update("batch_asset_ids", event.target.value)
-                }
-                placeholder="До двух ID, по одному в строке"
-                aria-describedby="asset-card-batch-help"
-              />
-            </Field>
-            <small
-              id="asset-card-batch-help"
-              className={batchAssetIds.length > 2 ? "error-text" : undefined}
-            >
-              Выбрано: {formatCount(batchAssetIds.length)} из 2
-              {batchAssetIds.length > 2 ? ". Удалите лишние значения." : ""}
-            </small>
-            <div className="action-row">
-              <Button
-                busy={busy.assetCardBatchBuild}
-                disabled={
-                  !batchAssetIdsValid ||
-                  assetCardJobActive ||
-                  assetCardBatchActive
-                }
-                onClick={buildCardBatch}
-              >
-                Собрать выбранные карточки
-              </Button>
-            </div>
-          </Disclosure>
-        </Disclosure>
-      ) : null}
-
-      {canBuildAssetCards && assetCardBatchJobs.length ? (
-        <section className="passport-job asset-card-job" aria-live="polite">
-          <div className="passport-job__header">
-            <strong>Пакетная сборка карточек</strong>
-            <span>
-              Готово: {formatCount(assetCardBatchCompletedCount)} · Ошибки:{" "}
-              {formatCount(assetCardBatchFailedCount)} · В работе:{" "}
-              {formatCount(assetCardBatchActiveCount)}
-            </span>
-          </div>
-          {assetCardBatchJobs.map((job, index) => {
-            const progress = Math.max(
-              0,
-              Math.min(100, Number(job.progress_percent) || 0),
-            );
-            return (
-              <div key={job.job_id || job.asset_id || index}>
-                <div className="asset-local-header">
-                  <div>
-                    <strong>{job.asset_id || `Карточка ${index + 1}`}</strong>
-                    <small>
-                      {assetCardJobStatusLabel(job.status)} ·{" "}
-                      {assetCardJobStageLabel(job.stage)} ·{" "}
-                      {formatCount(progress)}%
-                    </small>
-                  </div>
-                  <span
-                    className={`status-pill ${ACTIVE_ASSET_CARD_JOB_STATUSES.has(job.status) ? "status-pill--running" : ""}`}
-                  >
-                    {assetCardJobStatusLabel(job.status)}
-                  </span>
-                </div>
-                <div
-                  className="passport-job__track"
-                  role="progressbar"
-                  aria-label={`Прогресс сборки карточки ${
-                    job.asset_id || index + 1
-                  }`}
-                  aria-valuemin="0"
-                  aria-valuemax="100"
-                  aria-valuenow={progress}
-                  aria-valuetext={`${progress}% — ${assetCardJobStageLabel(job.stage)}`}
-                >
-                  <span style={{ width: `${progress}%` }} />
-                </div>
-                {job.message ? (
-                  <small>{messageLabel(job.message)}</small>
-                ) : null}
-              </div>
-            );
-          })}
-        </section>
-      ) : null}
-
-      {canBuildAssetCards && assetCardJob ? (
-        <section
-          className={`passport-job asset-card-job passport-job--${assetCardJob.status}${assetCardJobActive ? " asset-card-job--active" : ""}`}
-          aria-live="polite"
-        >
-          <div className="passport-job__header">
-            <div>
-              <strong>
-                Сборка карточки {assetCardJob.asset_id}:{" "}
-                {assetCardJobStatusLabel(assetCardJob.status)}
-              </strong>
-              <span>
-                Этап: {assetCardJobStageLabel(assetCardJob.stage)} ·{" "}
-                {formatCount(assetCardJobProgress)}% · запросов{" "}
-                {formatCount(assetCardJob.completed_requests)} /{" "}
-                {formatCount(assetCardJob.discovered_requests)} · узлов{" "}
-                {formatCount(assetCardJob.node_count)} · коллекций{" "}
-                {formatCount(assetCardJob.collection_count)} · уязвимостей{" "}
-                {formatCount(assetCardJob.finding_count)} · предупреждений{" "}
-                {formatCount(assetCardJob.warning_count)}
-              </span>
-            </div>
-            {assetCardJobActive ? (
-              <Button
-                variant="tiny-danger"
-                busy={busy.assetCardJobCancel}
-                onClick={cancelAssetCardJob}
-              >
-                Остановить
-              </Button>
-            ) : null}
-          </div>
-          {assetCardJob.trace_id ? (
-            <small>
-              Trace ID: <code>{assetCardJob.trace_id}</code>
-            </small>
-          ) : null}
-          <div
-            className="passport-job__track"
-            role="progressbar"
-            aria-label="Прогресс сборки карточки"
-            aria-valuemin="0"
-            aria-valuemax="100"
-            aria-valuenow={assetCardJobProgress}
-            aria-valuetext={`${assetCardJobProgress}% — ${assetCardJobStageLabel(assetCardJob.stage)}`}
-          >
-            <span style={{ width: `${assetCardJobProgress}%` }} />
-          </div>
-          {assetCardJob.message ? (
-            <small>{messageLabel(assetCardJob.message)}</small>
-          ) : null}
-        </section>
-      ) : null}
-
-      {canBuildAssetCards && assetRefreshRun ? (
-        <div className="asset-refresh-scan">
-          <div className="asset-local-header">
-            <div>
-              <strong>Обновление карточки через повторное сканирование</strong>
-              <small>
-                Задача MP VM: <code>{assetRefreshRun.mp_task_id}</code>
-              </small>
-            </div>
-            {assetRefreshActive ? (
-              <span className="status-pill status-pill--running">
-                Выполняется
-              </span>
-            ) : null}
-          </div>
-          <TaskPostprocessPanel run={assetRefreshRun} />
-        </div>
-      ) : null}
-
-      {canBuildAssetCards && assetBulkRefreshOperation ? (
-        <section className="passport-job asset-refresh-scan" aria-live="polite">
-          <div className="asset-local-header">
-            <div>
-              <strong>Массовое обновление карточек активов</strong>
-              <small>
-                {messageLabel(assetBulkRefreshOperation.message) ||
-                  "Операция поставлена в очередь."}
-              </small>
-            </div>
-            <span
-              className={`status-pill ${assetBulkRefreshActive ? "status-pill--running" : ""}`}
-            >
-              {formatCount(assetBulkRefreshOperation.progress_percent)}%
-            </span>
-          </div>
-          <div
-            className="passport-job__track"
-            role="progressbar"
-            aria-label="Прогресс массового обновления карточек"
-            aria-valuemin="0"
-            aria-valuemax="100"
-            aria-valuenow={
-              Number(assetBulkRefreshOperation.progress_percent) || 0
-            }
-          >
-            <span
-              style={{
-                width: `${Math.max(0, Math.min(100, Number(assetBulkRefreshOperation.progress_percent) || 0))}%`,
-              }}
-            />
-          </div>
-        </section>
-      ) : null}
-
-      {canBuildAssetCards && candidates.length ? (
-        <>
-          <div className="passport-controls">
-            <input
-              value={candidateSearch}
-              onChange={(event) => setCandidateSearch(event.target.value)}
-              placeholder="Поиск по asset_id, имени, ОС"
-            />
-            <select
-              value={form.selected_asset_id}
-              onChange={(event) =>
-                update("selected_asset_id", event.target.value)
-              }
-            >
-              <option value="">Выберите актив</option>
-              {sortedCandidates.slice(0, 1000).map((row, index) => (
-                <option
-                  value={row.asset_id || ""}
-                  key={row.asset_id || `${row.display_name}-${index}`}
-                >
-                  {[row.display_name, row.os_name, row.asset_id]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="table-shell asset-candidates-shell">
-            <table className="asset-candidates-table">
-              <thead>
-                <tr>
-                  <SortableHeader
-                    column="display_name"
-                    sort={candidateSort}
-                    onSort={toggleCandidateSort}
-                  >
-                    Актив
-                  </SortableHeader>
-                  <SortableHeader
-                    column="os_name"
-                    sort={candidateSort}
-                    onSort={toggleCandidateSort}
-                  >
-                    ОС
-                  </SortableHeader>
-                  <SortableHeader
-                    column="creation_time"
-                    sort={candidateSort}
-                    onSort={toggleCandidateSort}
-                    initialDirection="desc"
-                  >
-                    Создан
-                  </SortableHeader>
-                  <SortableHeader
-                    column="update_time"
-                    sort={candidateSort}
-                    onSort={toggleCandidateSort}
-                    initialDirection="desc"
-                  >
-                    Обновлён
-                  </SortableHeader>
-                  <SortableHeader
-                    column="asset_id"
-                    sort={candidateSort}
-                    onSort={toggleCandidateSort}
-                  >
-                    ID актива
-                  </SortableHeader>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {sortedCandidates.slice(0, 300).map((row, index) => (
-                  <tr key={row.asset_id || `${row.display_name}-${index}`}>
-                    <td>{row.display_name || "—"}</td>
-                    <td>{row.os_name || "—"}</td>
-                    <td>{formatDateTime(row.creation_time)}</td>
-                    <td>{formatDateTime(row.update_time)}</td>
-                    <td>
-                      <code>{row.asset_id || "n/a"}</code>
-                    </td>
-                    <td>
-                      <Button
-                        variant="tiny"
-                        disabled={!row.asset_id}
-                        onClick={() =>
-                          update("selected_asset_id", row.asset_id || "")
-                        }
-                      >
-                        Выбрать
-                      </Button>
-                      <Button
-                        variant="tiny"
-                        disabled={
-                          !row.asset_id ||
-                          (!batchAssetIds.includes(row.asset_id) &&
-                            batchAssetIds.length >= 2)
-                        }
-                        aria-pressed={batchAssetIds.includes(row.asset_id)}
-                        onClick={() => toggleBatchAsset(row.asset_id)}
-                      >
-                        {batchAssetIds.includes(row.asset_id)
-                          ? "Убрать из пакета"
-                          : "В пакет"}
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </>
-      ) : canBuildAssetCards && queryRaw ? (
-        <details className="raw-details">
-          <summary>Raw-ответ PDQL запроса активов</summary>
-          <pre>{JSON.stringify(queryRaw, null, 2)}</pre>
-        </details>
-      ) : null}
-
-      {assetWindowOpen ? (
-        <PassportModal
-          title="Карточка актива"
-          className="asset-modal"
-          overlayClassName="asset-modal-overlay"
-          closeLabel="Закрыть"
-          onClose={() => setAssetWindowOpen(false)}
-        >
-          <AssetCard
-            card={selectedCard}
-            loading={busy.assetCardBuild || busy.assetCardOpen}
-            onOpenPassport={openAssetPassport}
-          />
-        </PassportModal>
-      ) : null}
-      {assetPassportWindowOpen ? (
-        <PassportModal
-          title="Паспорт уязвимости"
-          className="asset-modal"
-          overlayClassName="asset-modal-overlay"
-          closeLabel="Назад к активу"
-          onClose={() => setAssetPassportWindowOpen(false)}
-        >
-          {assetPassportError ? (
-            <div className="passport-load-error" role="alert">
-              Не удалось загрузить паспорт: {assetPassportError}
-            </div>
-          ) : null}
-          <PassportCard
-            row={selectedPassport}
-            detail={assetPassportDetail}
-            loading={busy.assetCardPassportDetail && !assetPassportDetail}
-          />
-        </PassportModal>
-      ) : null}
-      <ConfirmDialog
-        open={Boolean(pendingCardDelete)}
-        title="Удалить локальную карточку?"
-        description={`Карточка «${pendingCardDelete?.display_name || pendingCardDelete?.hostname || pendingCardDelete?.asset_id || ""}» будет удалена только из PostgreSQL.`}
-        impact={[
-          "Актив в MP VM не изменится",
-          "Карточку можно собрать заново из MP VM",
-        ]}
-        confirmLabel="Удалить из БД"
-        busy={Boolean(
-          pendingCardDelete &&
-          busy[`assetCardDelete:${pendingCardDelete.asset_id}`],
-        )}
-        onClose={() => setPendingCardDelete(null)}
-        onConfirm={() => deleteLocalCard(pendingCardDelete)}
+      <CardBuildForm
+        form={form}
+        templates={{
+          assetRefreshTemplates,
+          selectedRefreshTemplateId,
+          setSelectedRefreshTemplateId,
+          assetRefreshTemplatesError,
+        }}
+        canBuildAssetCards={canBuildAssetCards}
+        update={update}
+        collection={collection}
+        assetCardJobActive={assetCardJobActive}
+        assetCardBatchActive={assetCardBatchActive}
+        busy={busy}
+        defaults={defaults}
+      />
+      <CardOperations
+        canBuildAssetCards={canBuildAssetCards}
+        progress={progress}
+        cancelAssetCardJob={cancelAssetCardJob}
+        assetCardJobActive={assetCardJobActive}
+        assetRefreshActive={assetRefreshActive}
+        assetBulkRefreshActive={assetBulkRefreshActive}
+        busy={busy}
+      />
+      <AssetCandidates
+        form={form}
+        update={update}
+        canBuildAssetCards={canBuildAssetCards}
+        collection={collection}
+      />
+      <CardDialogs
+        selectedCard={selectedCard}
+        assetWindowOpen={assetWindowOpen}
+        setAssetWindowOpen={setAssetWindowOpen}
+        pendingCardDelete={pendingCardDelete}
+        setPendingCardDelete={setPendingCardDelete}
+        deleteLocalCard={deleteLocalCard}
+        runBusy={runBusy}
+        busy={busy}
       />
     </Panel>
   );

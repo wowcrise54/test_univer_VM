@@ -16,6 +16,7 @@ from .passports.catalog import get_vulnerability_passport, list_vulnerability_pa
 from .remediation import CoverageRepository, RemediationRepository
 from .risk import RiskRepository
 from .runtime_metrics import collect as runtime_metrics
+from .runtime_metrics import series as runtime_series
 from .scan_tasks.tasks import get_scan_task, list_scan_tasks
 from .scanner_task_folders import ScannerTaskFolderRepository
 from .task_presets import TaskPresetRepository
@@ -74,6 +75,7 @@ class RepositoryBundle:
     def __init__(self, *, coverage_stale_days: int = 14) -> None:
         self.operations = OperationsRepository()
         self.runtime_metrics = runtime_metrics
+        self.runtime_series = runtime_series
         self.tasks = TasksRepository()
         self.scanner_task_folders = ScannerTaskFolderRepository()
         self.task_presets = TaskPresetRepository()

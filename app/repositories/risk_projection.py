@@ -23,13 +23,14 @@ _SOURCE = f"""
     FROM ({_REVISION}) sources LEFT JOIN risk_projection ON singleton
 """
 _PENDING = "topic='RiskCasesChanged' AND dispatched_at IS NULL AND payload_version=1"
+CURRENT_SQL = "built_revision=source_revision AND model=%s AND NOT expired"
 
 
 def read() -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute(f"""
             SELECT result FROM ({_SOURCE}) p
-            WHERE built_revision=source_revision AND model=%s AND NOT expired
+            WHERE {CURRENT_SQL}
         """, (MODEL_VERSION,)).fetchone()
         return row["result"] if row else None
 
@@ -37,7 +38,8 @@ def read() -> dict[str, Any] | None:
 def schedule(conn: Connection[jobs.Row]) -> None:
     """Called under scheduler leadership. Coalesce bursts into a single rebuild."""
     row = conn.execute(f"""
-        SELECT * FROM ({_SOURCE}) p
+        SELECT p.*,(SELECT traceparent FROM runtime_outbox WHERE {_PENDING} ORDER BY id LIMIT 1) AS parent
+        FROM ({_SOURCE}) p
         WHERE (built_revision IS DISTINCT FROM source_revision OR model IS DISTINCT FROM %s OR expired)
           AND (built_revision IS NOT NULL OR EXISTS (SELECT FROM remediation_cases)
                OR EXISTS (SELECT FROM runtime_outbox WHERE {_PENDING}))
@@ -46,7 +48,8 @@ def schedule(conn: Connection[jobs.Row]) -> None:
     if row:
         # A time boundary can change the result without a write to any input table.
         boundary = row["valid_until"].isoformat() if row["expired"] else "write"
-        jobs.enqueue(conn, "risk_projection", f"{MODEL_VERSION}:{row['source_revision']}:{boundary}", {}, priority=1)
+        key = f"{MODEL_VERSION}:{row['source_revision']}:{boundary}"
+        jobs.schedule_projection(conn, "risk_projection", key, 1, row["parent"])
 
 
 def _changes(conn: Connection[jobs.Row]) -> list[str] | None:

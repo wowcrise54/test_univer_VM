@@ -52,13 +52,16 @@ def boundary_violations() -> list[str]:
                 violations.append(f"{name}:{line} -> {target}")
             if name.startswith("app.repositories.") and target.startswith(("app.api.", "app.services.", "app.db")):
                 violations.append(f"{name}:{line} -> {target}")
-            if name.startswith("app.domain.") and target.startswith(
+            domain = name.startswith("app.domain.") or (
+                name.startswith("app.modules.") and name.endswith((".domain", ".projections"))
+            )
+            if domain and target.startswith(
                 ("app.api", "app.services", "app.repositories", "app.persistence", "fastapi", "starlette", "psycopg")
             ):
                 violations.append(f"{name}:{line} -> {target}")
-            if name.startswith("app.services.") and target.startswith(("app.api", "fastapi")):
+            if (name.startswith(("app.services.", "app.modules.")) or name == "app.wiring") and not domain and target.startswith(("app.api", "fastapi")):
                 violations.append(f"{name}:{line} -> {target}")
-        if name.startswith("app.api."):
+        if name.startswith(("app.api.", "app.modules.")):
             aliases = {}
             for entry in ast.walk(tree):
                 if isinstance(entry, ast.Import):

@@ -59,6 +59,7 @@ def execution_status() -> dict[str, Row]:
                         WHEN max(seen_at)>now()-%s*interval '1 second' THEN 'delayed'
                         ELSE 'down' END AS state
             FROM runtime_nodes WHERE role IN ('remote-worker','automation-worker')
+              AND coalesce((metrics->>'standby')::int,0)=0
             GROUP BY role
         """, (TIMING.warning, TIMING.recovery)).fetchall()
     return {row["role"]: row for row in rows}

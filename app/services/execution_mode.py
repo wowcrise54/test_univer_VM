@@ -7,11 +7,13 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .. import tracing
 from ..diagnostics import current_trace_id
 from ..domain.errors import IntegrationUnavailable, ServiceError
 from ..mpvm_identity import current
 
 SOCKET = "/run/mpvm-execution/remote.sock"
+PROTOCOL_VERSION = 2
 
 
 def external() -> bool:
@@ -49,6 +51,8 @@ def invoke(action: str, payload: BaseModel, target: str = "", key: str | None = 
         if existing:
             return existing
     body = json.dumps({
+        "protocol_version": PROTOCOL_VERSION,
+        "traceparent": tracing.header(),
         "user_id": principal.user_id, "binding": principal.binding, "trace": current_trace_id(),
         "payload": payload.model_dump(mode="json"), "target": target, "key": key,
     })

@@ -12,7 +12,9 @@ import requests
 from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import StreamingResponse
 
-from ..core.ports import ApiPassportsPorts, Provider, unbound
+from ..core.ports import ApiPassportsPorts, Provider, provider
+from ..http_compat import legacy_http
+from ..modules.passports.application import PassportCommands
 from ..mpvm.client_base import MpVmApiError
 from ..mpvm.common import http_error
 from ..mpvm.endpoints import VULNER_PASSPORT_PDQL
@@ -27,14 +29,13 @@ from ..repositories.passports.wazuh_cti import iter_refresh_failures
 from ..services import wazuh_cti
 from ..services.execution_mode import forward
 from ..services.vulnerability_passport_jobs import (
-    _execute_vulnerability_passport_query,
     run_vulnerability_passport_refresh_job,
     run_wazuh_cti_passport_refresh_job,
 )
 from .routers import passports_router
 from .schemas import VulnerabilityPassportQueryRequest
 
-ports: Provider[ApiPassportsPorts] = unbound
+ports: Provider[ApiPassportsPorts] = provider(ApiPassportsPorts)
 
 
 @passports_router.post("/api/vulnerability-passports/query")
@@ -42,7 +43,7 @@ def query_vulnerability_passports(
     payload: VulnerabilityPassportQueryRequest,
     background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
-    return _execute_vulnerability_passport_query(payload, background_tasks)
+    return legacy_http(PassportCommands(ports()).query_vulnerability_passports)(payload, background_tasks)
 
 
 @passports_router.post("/api/vulnerability-passports/refresh-jobs", status_code=202)
@@ -91,11 +92,7 @@ def vulnerability_passport_refresh_job(operation_id: str) -> dict[str, Any]:
 
 @passports_router.post("/api/vulnerability-passports/refresh-jobs/{operation_id}/cancel")
 def cancel_vulnerability_passport_refresh_job(operation_id: str) -> dict[str, Any]:
-    job = passport_refresh.get(operation_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Passport refresh job not found.")
-    ports().CONTAINER.operation_runner.cancellations.cancel("passport-refresh", operation_id)
-    return passport_refresh.request_cancel(operation_id) or job
+    return legacy_http(PassportCommands(ports()).cancel_vulnerability_passport_refresh_job)(operation_id)
 
 
 @passports_router.get("/api/vulnerability-passports/refresh-jobs/{operation_id}/wazuh-errors.csv")
@@ -177,14 +174,7 @@ def vulnerability_passport_detail_job(job_id: str) -> dict[str, Any]:
 
 @passports_router.post("/api/vulnerability-passports/detail-jobs/{job_id}/cancel")
 def cancel_vulnerability_passport_detail_job(job_id: str) -> dict[str, Any]:
-    current = detail_jobs_repo.get_vulnerability_passport_detail_job(job_id)
-    if not current:
-        raise HTTPException(status_code=404, detail="Vulnerability passport detail job not found.")
-    if current["status"] not in {"queued", "running", "cancelling"}:
-        return current
-    job = detail_jobs_repo.request_vulnerability_passport_detail_job_cancel(job_id) or current
-    ports().CONTAINER.operation_runner.cancellations.cancel("passport-detail", job_id)
-    return job
+    return legacy_http(PassportCommands(ports()).cancel_vulnerability_passport_detail_job)(job_id)
 
 
 @passports_router.get("/api/vulnerability-passports/{passport_id}/asset-links")

@@ -10,63 +10,27 @@ from contextvars import copy_context
 from datetime import UTC, datetime
 from typing import Any
 
+from ..core.ports import provider
 from ..diagnostics import log_event
+from ..modules.assets.resources import AssetResources
+from ..modules.assets.source import AssetTreeSource
+from ..modules.assets.tree import traverse_tree
 from ..mpvm.asset_metadata import (
-    asset_value_to_text,
-    filter_windows_asset_metadata,
-    is_excluded_windows_asset_card_branch,
-    is_hidden_asset_technical_field,
-    is_object_ref,
     is_windows_asset_card_root,
-    labelize_asset_key,
-    metadata_collection_name,
-    metadata_collection_properties,
-    metadata_data_has_property,
-    metadata_properties_by_name,
-    metadata_property_for_name,
-    should_fetch_collection,
 )
 from ..mpvm.client import MpVmClient
 from ..mpvm.client_base import AuthConfig
-from ..mpvm.collection_limits import collection_maximum, collection_total, valid_collection_response
-from ..mpvm.collection_pages import CollectionPages
+from ..mpvm.collection_limits import collection_maximum
 from ..mpvm.common import (
-    as_dict,
     clean_text,
-    extract_collection_items,
     first_present,
 )
 from ..mpvm.endpoints import DOCKER_VULNERABILITY_PDQL
-from ..mpvm_identity import binding
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
-from .asset_vulnerability_snapshot import AssetCardBuildCancelled
+from .asset_vulnerability_snapshot import AssetCardBuildCancelled as AssetCardBuildCancelled
 from .asset_vulnerability_snapshot import build_asset_vulnerability_snapshot as build_asset_vulnerability_snapshot
 
-# Process-wide resources owned by the application container. They are bound by
-# configure() during application bootstrap; the placeholders keep the
-# module importable on its own.
-BACKGROUND_REQUEST_SEMAPHORE: Any = threading.BoundedSemaphore(1)
-ASSET_METADATA_CACHE: Any = {}
-ASSET_METADATA_INFLIGHT: Any = {}
-ASSET_METADATA_CACHE_LOCK: Any = threading.Lock()
-ASSET_METADATA_TTL_SECONDS = 3600
-
-
-def configure(
-    *,
-    background_semaphore: Any,
-    metadata_cache: Any,
-    metadata_inflight: Any,
-    metadata_cache_lock: Any,
-    metadata_ttl_seconds: int,
-) -> None:
-    global BACKGROUND_REQUEST_SEMAPHORE, ASSET_METADATA_CACHE, ASSET_METADATA_INFLIGHT
-    global ASSET_METADATA_CACHE_LOCK, ASSET_METADATA_TTL_SECONDS
-    BACKGROUND_REQUEST_SEMAPHORE = background_semaphore
-    ASSET_METADATA_CACHE = metadata_cache
-    ASSET_METADATA_INFLIGHT = metadata_inflight
-    ASSET_METADATA_CACHE_LOCK = metadata_cache_lock
-    ASSET_METADATA_TTL_SECONDS = metadata_ttl_seconds
+resources = provider(AssetResources, fallback=AssetResources)
 
 
 class AssetCardRequestExecutor:
@@ -79,6 +43,7 @@ class AssetCardRequestExecutor:
         cancel_event: threading.Event | None = None,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> None:
+        self.resources = resources()
         self.auth = auth
         self.token = token
         self.cancel_event = cancel_event or threading.Event()
@@ -101,7 +66,7 @@ class AssetCardRequestExecutor:
     def _client(self) -> MpVmClient:
         client = getattr(self._worker_state, "client", None)
         if client is None:
-            client = MpVmClient(self.auth)
+            client = (self.resources.client_factory or MpVmClient)(self.auth)
             self._worker_state.client = client
             with self._clients_lock:
                 self._clients.append(client)
@@ -110,7 +75,7 @@ class AssetCardRequestExecutor:
     def _run(self, operation: Callable[..., Any], queued_at: float, label: str) -> Any:
         if self.cancel_event.is_set():
             raise AssetCardBuildCancelled("Asset card build was cancelled.")
-        with BACKGROUND_REQUEST_SEMAPHORE:
+        with self.resources.semaphore:
             if self.cancel_event.is_set():
                 raise AssetCardBuildCancelled("Asset card build was cancelled.")
             with self._progress_lock:
@@ -327,13 +292,9 @@ def build_asset_card(
     maximum = collection_maximum(max_items_per_collection)
     windows_asset = is_windows_asset_card_root(root)
 
-    metadata_cache: dict[str, dict[str, Any]] = {}
     nodes: list[dict[str, Any]] = []
     collections: list[dict[str, Any]] = []
     table_rows: list[dict[str, Any]] = []
-    seen_nodes: set[str] = set()
-    seen_collections: set[str] = set()
-    node_cache: dict[str, dict[str, Any]] = {}
     stats: dict[str, Any] = {
         "metadata_requests": 0,
         "node_requests": 0,
@@ -370,511 +331,10 @@ def build_asset_card(
             endpoint=endpoint_match.group(1) if endpoint_match else None,
         )
 
-    def metadata_for_types(asset_types: list[str]) -> None:
-        ordered_types = list(dict.fromkeys(item for item in asset_types if item and item not in metadata_cache))
-        owned: list[tuple[str, tuple[str, str], threading.Event]] = []
-        waiting: list[tuple[str, tuple[str, str], threading.Event]] = []
-        now = time.monotonic()
-        with ASSET_METADATA_CACHE_LOCK:
-            for asset_type in ordered_types:
-                cache_key = (f"{binding()}:{api_url}", asset_type)
-                cached = ASSET_METADATA_CACHE.get(cache_key)
-                if ASSET_METADATA_TTL_SECONDS and cached and now - cached[0] <= ASSET_METADATA_TTL_SECONDS:
-                    metadata_cache[asset_type] = cached[1]
-                    continue
-                event = ASSET_METADATA_INFLIGHT.get(cache_key)
-                if event is None:
-                    event = threading.Event()
-                    ASSET_METADATA_INFLIGHT[cache_key] = event
-                    owned.append((asset_type, cache_key, event))
-                else:
-                    waiting.append((asset_type, cache_key, event))
-
-        operations = [
-            (
-                "metadata",
-                lambda remote, asset_type=asset_type: remote.get_asset_metadata(token, asset_type),
-            )
-            for asset_type, _cache_key, _event in owned
-        ]
-        try:
-            if request_executor and operations:
-                settled = request_executor.map_labeled_settled(operations)
-            else:
-                settled = []
-                for _label, operation in operations:
-                    try:
-                        if client is None:
-                            raise RuntimeError("A direct MP VM client is required for metadata loading.")
-                        settled.append((operation(client), None))
-                    except Exception as exc:
-                        settled.append((None, exc))
-        except BaseException:
-            with ASSET_METADATA_CACHE_LOCK:
-                for _asset_type, cache_key, event in owned:
-                    ASSET_METADATA_INFLIGHT.pop(cache_key, None)
-                    event.set()
-            raise
-
-        for (asset_type, cache_key, event), (value, error) in zip(owned, settled, strict=False):
-            metadata = value if isinstance(value, dict) else {}
-            if windows_asset:
-                metadata = filter_windows_asset_metadata(metadata)
-            if error is not None or not isinstance(value, dict) or not value:
-                warn(f"metadata {asset_type}: {error or 'invalid response'}")
-            else:
-                stats["metadata_requests"] += 1
-            metadata_cache[asset_type] = metadata
-            with ASSET_METADATA_CACHE_LOCK:
-                if metadata and ASSET_METADATA_TTL_SECONDS:
-                    ASSET_METADATA_CACHE[cache_key] = (time.monotonic(), metadata)
-                    if len(ASSET_METADATA_CACHE) > 128:
-                        oldest_key = min(ASSET_METADATA_CACHE, key=lambda key: ASSET_METADATA_CACHE[key][0])
-                        ASSET_METADATA_CACHE.pop(oldest_key, None)
-                ASSET_METADATA_INFLIGHT.pop(cache_key, None)
-                event.set()
-
-        for asset_type, cache_key, event in waiting:
-            event.wait()
-            with ASSET_METADATA_CACHE_LOCK:
-                cached = ASSET_METADATA_CACHE.get(cache_key)
-            metadata_cache[asset_type] = cached[1] if cached else {}
-            if not cached:
-                warn(f"metadata {asset_type}: unavailable after concurrent load")
-
-    def add_table_row(
-        *,
-        path: str,
-        name: str,
-        title: str | None,
-        value: Any,
-        value_type: str | None = None,
-        kind: str | None = None,
-        parent_type: str | None = None,
-        parent_object_id: str | None = None,
-    ) -> None:
-        table_rows.append(
-            {
-                "path": path,
-                "name": name,
-                "title": title or name,
-                "type": value_type,
-                "kind": kind,
-                "value": asset_value_to_text(value),
-                "parent_type": parent_type,
-                "parent_object_id": parent_object_id,
-            }
-        )
-
-    def add_value_rows(
-        *,
-        path: str,
-        name: str,
-        title: str | None,
-        value: Any,
-        value_type: str | None = None,
-        kind: str | None = None,
-        parent_type: str | None = None,
-        parent_object_id: str | None = None,
-    ) -> None:
-        add_table_row(
-            path=path,
-            name=name,
-            title=title,
-            value=value,
-            value_type=value_type,
-            kind=kind,
-            parent_type=parent_type,
-            parent_object_id=parent_object_id,
-        )
-        add_embedded_value_rows(
-            value=value,
-            path=path,
-            name=name,
-            title=title or name,
-            parent_type=parent_type,
-            parent_object_id=parent_object_id,
-        )
-
-    def add_embedded_value_rows(
-        *,
-        value: Any,
-        path: str,
-        name: str,
-        title: str,
-        parent_type: str | None,
-        parent_object_id: str | None,
-        depth: int = 1,
-    ) -> None:
-        if depth > 4 or value is None:
-            return
-        if isinstance(value, list):
-            for index, item in enumerate(value):
-                child_path = f"{path}[{index}]"
-                child_name = f"{name}[{index}]"
-                child_title = f"{title} {index + 1}"
-                add_table_row(
-                    path=child_path,
-                    name=child_name,
-                    title=child_title,
-                    value=item,
-                    kind="item",
-                    parent_type=parent_type,
-                    parent_object_id=parent_object_id,
-                )
-                add_embedded_value_rows(
-                    value=item,
-                    path=child_path,
-                    name=child_name,
-                    title=child_title,
-                    parent_type=parent_type,
-                    parent_object_id=parent_object_id,
-                    depth=depth + 1,
-                )
-            return
-        if not isinstance(value, dict) or "hasItems" in value:
-            return
-
-        nested_data = value.get("data")
-        nested: dict[str, Any] = nested_data if isinstance(nested_data, dict) else value
-        for key, item in nested.items():
-            if is_hidden_asset_technical_field(key):
-                continue
-            child_path = f"{path}.{key}"
-            child_name = f"{name}.{key}"
-            child_title = labelize_asset_key(key)
-            add_table_row(
-                path=child_path,
-                name=child_name,
-                title=child_title,
-                value=item,
-                parent_type=parent_type,
-                parent_object_id=parent_object_id,
-            )
-            add_embedded_value_rows(
-                value=item,
-                path=child_path,
-                name=child_name,
-                title=child_title,
-                parent_type=parent_type,
-                parent_object_id=parent_object_id,
-                depth=depth + 1,
-            )
-
-    def add_embedded_data_rows(item: dict[str, Any], path: str, parent_type: str, parent_object_id: str) -> None:
-        data = as_dict(item.get("data"))
-        for key, embedded_value in data.items():
-            if is_hidden_asset_technical_field(key):
-                continue
-            add_value_rows(
-                path=f"{path}.{key}",
-                name=key,
-                title=labelize_asset_key(key),
-                value=embedded_value,
-                value_type=None,
-                kind=None,
-                parent_type=parent_type,
-                parent_object_id=parent_object_id,
-            )
-
-    def run_operations(
-        operations: list[tuple[str, Callable[..., Any]]],
-    ) -> list[tuple[Any | None, Exception | None]]:
-        if request_executor:
-            return request_executor.map_labeled_settled(operations)
-        settled: list[tuple[Any | None, Exception | None]] = []
-        for _label, operation in operations:
-            try:
-                if client is None:
-                    raise RuntimeError("A direct MP VM client is required for asset tree loading.")
-                settled.append((operation(client), None))
-            except Exception as exc:
-                settled.append((None, exc))
-        return settled
-
-    def fetch_node_specs(specs: list[dict[str, Any]]) -> None:
-        unique: list[dict[str, Any]] = []
-        scheduled: set[str] = set()
-        for spec in specs:
-            key = f"{spec['type']}|{spec['id']}"
-            if key in node_cache or key in scheduled:
-                continue
-            scheduled.add(key)
-            unique.append(spec)
-        operations = [
-            (
-                "tree_node",
-                lambda remote, spec=spec: remote.get_asset_tree_node(
-                    token, spec["type"], spec["id"], timeline_token
-                ),
-            )
-            for spec in unique
-        ]
-        for spec, (value, error) in zip(unique, run_operations(operations), strict=False):
-            key = f"{spec['type']}|{spec['id']}"
-            if error is not None:
-                warn(f"node {spec['path']} ({spec['type']}/{spec['id']}): {error}")
-                continue
-            if isinstance(value, dict):
-                node_cache[key] = value
-                stats["node_requests"] += 1
-                if value.get("objectId") != spec["id"] or not isinstance(value.get("data"), dict):
-                    warn(f"node {spec['path']}: incomplete or mismatched response")
-            else:
-                warn(f"node {spec['path']}: invalid response")
-
-    def fetch_collection_specs(specs: list[dict[str, Any]]) -> None:
-        pending = []
-        for spec in specs:
-            spec["items"] = []
-            pending.append((spec, CollectionPages(limit_per_collection, maximum)))
-
-        # One outstanding page per collection. Independent collections still
-        # share the bounded executor, without guessing offsets of later pages.
-        while pending:
-            operations = [
-                (
-                    "tree_collection",
-                    lambda remote, spec=spec, page=page: remote.get_asset_tree_collection(
-                        token, spec["parent_type"], spec["object_id"], spec["name"],
-                        timeline_token, full=True, limit=page.limit, offset=page.offset,
-                    ),
-                )
-                for spec, page in pending
-            ]
-            current, pending = pending, []
-            for (spec, page), (response, error) in zip(current, run_operations(operations), strict=True):
-                if error is not None:
-                    page.error = str(error) or type(error).__name__
-                elif not valid_collection_response(response):
-                    page.error = "invalid collection response"
-                else:
-                    stats["collection_requests"] += 1
-                    batch = extract_collection_items(response)
-                    if page.accept(batch, collection_total(response)):
-                        spec["items"].extend(batch)
-                    if page.done and isinstance(response, dict) and (response.get("hasMore") or response.get("truncated")):
-                        page.error = "server reports incomplete collection"
-                    if page.done and not page.offset and spec.get("has_items"):
-                        page.error = "empty collection marked as nonempty"
-                if page.error:
-                    warn(f"collection {spec['path']} offset {page.offset}: {page.error}")
-                elif not page.done:
-                    pending.append((spec, page))
-                    continue
-                spec["reported_count"] = page.total
-                spec["truncated"] = bool(page.error)
-
-    def traverse_tree() -> None:
-        pending_nodes: list[dict[str, Any]] = [
-            {"node": root, "path": "asset", "depth": 0, "title": root.get("displayName")}
-        ]
-        while pending_nodes:
-            current_nodes: list[dict[str, Any]] = []
-            for entry in sorted(pending_nodes, key=lambda item: item["path"]):
-                node = entry["node"]
-                node_type = clean_text(first_present(node.get("type"), ""))
-                object_id = clean_text(first_present(node.get("objectId"), ""))
-                key = f"{node_type}|{object_id}"
-                if object_id and key in seen_nodes:
-                    continue
-                if object_id:
-                    seen_nodes.add(key)
-                    node_cache[key] = node
-                entry["type"] = node_type
-                entry["id"] = object_id
-                current_nodes.append(entry)
-                if entry["path"] != "asset":
-                    nodes.append(
-                        {
-                            "path": entry["path"],
-                            "title": entry.get("title") or node.get("displayName") or entry["path"],
-                            "display_name": node.get("displayName"),
-                            "object_id": object_id,
-                            "type": node_type,
-                            "vulnerability_level": node.get("vulnerabilityLevel"),
-                            "data": node.get("data") if isinstance(node.get("data"), dict) else {},
-                        }
-                    )
-                    stats["nodes"] += 1
-            if not current_nodes:
-                break
-
-            metadata_for_types([entry["type"] for entry in current_nodes])
-            collection_specs: list[dict[str, Any]] = []
-            direct_refs: list[dict[str, Any]] = []
-            for entry in current_nodes:
-                node = entry["node"]
-                node_type = entry["type"]
-                object_id = entry["id"]
-                depth = int(entry["depth"])
-                path = entry["path"]
-                metadata = metadata_cache.get(node_type) or {}
-                properties = metadata_properties_by_name(metadata)
-                data = node.get("data") if isinstance(node.get("data"), dict) else {}
-                for name, value in data.items():
-                    prop = metadata_property_for_name(properties, name)
-                    title = clean_text(first_present(prop.get("title"), name))
-                    value_type = clean_text(
-                        first_present(prop.get("type"), value.get("type") if isinstance(value, dict) else None)
-                    )
-                    kind = clean_text(prop.get("kind"))
-                    current_path = f"{path}.{name}"
-                    if windows_asset and is_excluded_windows_asset_card_branch(
-                        name, prop.get("collectionName"), prop.get("collection_name"), title,
-                    ):
-                        continue
-                    if should_fetch_collection(prop, value):
-                        add_table_row(
-                            path=current_path, name=name, title=title, value=value,
-                            value_type=value_type, kind=kind or "collection",
-                            parent_type=node_type, parent_object_id=object_id,
-                        )
-                        if depth >= max_depth:
-                            warn(f"max depth reached before collection {current_path}")
-                        else:
-                            collection_specs.append(
-                                {
-                                    "parent_type": node_type,
-                                    "object_id": object_id or root_asset_id,
-                                    "name": metadata_collection_name(prop, name),
-                                    "has_items": isinstance(value, dict) and value.get("hasItems") is True,
-                                    "prop": prop,
-                                    "path": current_path,
-                                    "depth": depth + 1,
-                                }
-                            )
-                        continue
-                    if is_object_ref(value):
-                        add_table_row(
-                            path=current_path, name=name, title=title, value=value,
-                            value_type=value_type, kind=kind or "node",
-                            parent_type=node_type, parent_object_id=object_id,
-                        )
-                        if depth >= max_depth:
-                            warn(f"max depth reached before node {current_path}")
-                        else:
-                            child_type = clean_text(value.get("type"))
-                            child_id = clean_text(value.get("objectId"))
-                            if child_type and child_id:
-                                direct_refs.append(
-                                    {"type": child_type, "id": child_id, "path": current_path,
-                                     "depth": depth + 1, "title": title}
-                                )
-                        continue
-                    add_value_rows(
-                        path=current_path, name=name, title=title, value=value,
-                        value_type=value_type, kind=kind,
-                        parent_type=node_type, parent_object_id=object_id,
-                    )
-
-                for prop in metadata_collection_properties(metadata):
-                    name = metadata_collection_name(prop)
-                    if not name or metadata_data_has_property(data, name):
-                        continue
-                    current_path = f"{path}.{name}"
-                    if windows_asset and is_excluded_windows_asset_card_branch(
-                        name, prop.get("collectionName"), prop.get("collection_name"), prop.get("title"),
-                    ):
-                        continue
-                    if depth >= max_depth:
-                        warn(f"max depth reached before collection {current_path}")
-                    else:
-                        collection_specs.append(
-                            {"parent_type": node_type, "object_id": object_id or root_asset_id,
-                             "name": name, "prop": prop, "path": current_path, "depth": depth + 1}
-                        )
-
-            unique_collections: list[dict[str, Any]] = []
-            for spec in sorted(collection_specs, key=lambda item: item["path"]):
-                key = f"{spec['parent_type']}|{spec['object_id']}|{spec['name']}"
-                if not spec["parent_type"] or not spec["object_id"]:
-                    warn(f"collection {spec['path']}: parent type or object id is empty")
-                elif key not in seen_collections:
-                    seen_collections.add(key)
-                    unique_collections.append(spec)
-
-            # Узлы по прямым ссылкам не зависят от коллекций уровня — грузим одновременно.
-            if request_executor and direct_refs and unique_collections:
-                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="asset-card-direct-nodes") as side:
-                    direct_future = side.submit(copy_context().run, fetch_node_specs, list(direct_refs))
-                    try:
-                        fetch_collection_specs(unique_collections)
-                    finally:
-                        direct_future.result()
-            else:
-                fetch_collection_specs(unique_collections)
-                fetch_node_specs(direct_refs)
-            child_refs = list(direct_refs)
-            for spec in unique_collections:
-                items = spec.get("items") or []
-                prop = spec["prop"]
-                collection_doc: dict[str, Any] = {
-                    "path": spec["path"], "name": spec["name"],
-                    "title": clean_text(first_present(prop.get("title"), spec["name"])),
-                    "type": prop.get("type"), "kind": prop.get("kind"),
-                    "parent_type": spec["parent_type"], "parent_object_id": spec["object_id"],
-                    "count": spec.get("reported_count") if spec.get("reported_count") is not None else len(items),
-                    "fetched_count": len(items), "truncated": bool(spec.get("truncated")), "items": [],
-                }
-                collections.append(collection_doc)
-                stats["collections"] += 1
-                for index, item in enumerate(items):
-                    item_path = f"{spec['path']}[{index}]"
-                    if not isinstance(item, dict):
-                        collection_doc["items"].append({"path": item_path, "value": item})
-                        add_table_row(
-                            path=item_path, name=spec["name"], title=collection_doc["title"], value=item,
-                            value_type=prop.get("type"), kind=prop.get("kind"),
-                            parent_type=spec["parent_type"], parent_object_id=spec["object_id"],
-                        )
-                        continue
-                    item_doc = {
-                        "path": item_path, "display_name": item.get("displayName"),
-                        "object_id": item.get("objectId"), "type": item.get("type"),
-                        "vulnerability_level": item.get("vulnerabilityLevel"),
-                        "data": item.get("data") if isinstance(item.get("data"), dict) else {},
-                    }
-                    collection_doc["items"].append(item_doc)
-                    add_table_row(
-                        path=item_path, name=spec["name"], title=collection_doc["title"], value=item,
-                        value_type=item.get("type") or prop.get("type"), kind=prop.get("kind"),
-                        parent_type=spec["parent_type"], parent_object_id=spec["object_id"],
-                    )
-                    if int(spec["depth"]) <= max_depth and is_object_ref(item):
-                        child_type = clean_text(item.get("type"))
-                        child_id = clean_text(item.get("objectId"))
-                        if child_type and child_id:
-                            child_refs.append(
-                                {"type": child_type, "id": child_id, "path": item_path,
-                                 "depth": spec["depth"], "title": item_doc.get("display_name"),
-                                 "item": item, "item_doc": item_doc,
-                                 "parent_type": spec["parent_type"], "parent_object_id": spec["object_id"]}
-                            )
-                            continue
-                    if int(spec["depth"]) > max_depth:
-                        warn(f"max depth reached inside collection {item_path}")
-                    add_embedded_data_rows(item, item_path, spec["parent_type"], spec["object_id"])
-
-            fetch_node_specs(child_refs)
-            pending_nodes = []
-            for ref in sorted(child_refs, key=lambda item: item["path"]):
-                child = node_cache.get(f"{ref['type']}|{ref['id']}")
-                if child:
-                    if ref.get("item_doc") is not None:
-                        ref["item_doc"]["node"] = child
-                    pending_nodes.append(
-                        {"node": child, "path": ref["path"], "depth": ref["depth"], "title": ref.get("title")}
-                    )
-                elif ref.get("item") is not None:
-                    add_embedded_data_rows(
-                        ref["item"], ref["path"], ref["parent_type"], ref["parent_object_id"]
-                    )
-
-        nodes.sort(key=lambda item: item.get("path") or "")
-        collections.sort(key=lambda item: item.get("path") or "")
-        table_rows.sort(key=lambda item: item.get("path") or "")
-
+    source = AssetTreeSource(
+        request_executor.resources if request_executor else resources(), client, request_executor,
+        token, api_url, timeline_token, windows_asset, limit_per_collection, maximum, stats, warn,
+    )
     vulnerability_args = {
         "client": client,
         "token": token,
@@ -892,7 +352,7 @@ def build_asset_card(
     def timed_tree() -> None:
         started = time.perf_counter()
         try:
-            traverse_tree()
+            traverse_tree(source, root, root_asset_id, max_depth, nodes, collections, table_rows)
         finally:
             phase_duration_ms["tree"] = round((time.perf_counter() - started) * 1000, 2)
 
@@ -958,7 +418,7 @@ def build_asset_card(
         "timeline_timestamp": timestamp,
         "timeline_token": timeline_token,
         "root": root,
-        "metadata": metadata_cache,
+        "metadata": source.metadata_cache,
         "nodes": nodes,
         "collections": collections,
         "table_rows": table_rows,

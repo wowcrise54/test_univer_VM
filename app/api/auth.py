@@ -6,11 +6,11 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from .. import auth as app_auth
-from ..core.ports import ApiAuthPorts, Provider, unbound
+from ..core.ports import ApiAuthPorts, Provider, provider
 from ..repositories import access_catalog
 from .routers import auth_router
 
-ports: Provider[ApiAuthPorts] = unbound
+ports: Provider[ApiAuthPorts] = provider(ApiAuthPorts)
 
 
 @auth_router.get("/bootstrap-status")

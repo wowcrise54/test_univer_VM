@@ -5,6 +5,7 @@ import hmac
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from .. import telemetry
 from ..diagnostics import log_event
 
 router = APIRouter(tags=["system"])
@@ -57,9 +58,42 @@ def _label(value: object) -> str:
     return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
+def _histogram(lines: list[str], values: dict, key: str, name: str, queue: str = "") -> None:
+    label = f'queue="{queue}"' if queue else ""
+    prefix = f"{label}," if label else ""
+    suffix = "{" + label + "}" if label else ""
+    count = 0
+    for index, bound in enumerate((*telemetry.BOUNDS, "+Inf")):
+        count += int(values.get(f"{key}_bucket_{index}", 0))
+        lines.append(f'{name}_bucket{{{prefix}le="{bound}"}} {count}')
+    lines.append(f"{name}_count{suffix} {count}")
+    lines.append(f"{name}_sum{suffix} {values.get(key + '_seconds', 0):.9g}")
+
+
+def _series(lines: list[str], data: dict) -> None:
+    values = data["histograms"]
+    for key in telemetry.METRICS:
+        name = f"mpvm_{key}_latency_seconds"
+        lines.append(f"# TYPE {name} histogram")
+        _histogram(lines, values, key, name)
+    lines.append("# TYPE mpvm_job_wait_seconds histogram")
+    for queue in telemetry.QUEUES:
+        _histogram(lines, values, "wait_" + queue, "mpvm_job_wait_seconds", queue)
+    for metric, field in (("depth", "depth"), ("oldest_queued_seconds", "oldest")):
+        lines.append(f"# TYPE mpvm_queue_{metric} gauge")
+        for queue, row in data["queues"].items():
+            lines.append(f'mpvm_queue_{metric}{{queue="{_label(queue)}"}} {row[field]:.9g}')
+    lines.append("# TYPE mpvm_projection_oldest_seconds gauge")
+    for name, lag in data["lag"].items():
+        lines.append(f'mpvm_projection_oldest_seconds{{projection="{_label(name)}"}} {lag:.9g}')
+    lines.extend(("# TYPE mpvm_database_slots_used gauge", f"mpvm_database_slots_used {data['connections']}",
+                  "# TYPE mpvm_execution_standbys gauge", f"mpvm_execution_standbys {data['standbys']}"))
+
+
 def render_metrics(
     *, database_ready: bool, mpvm_connected: bool, operations: dict | None,
     runtime: dict[str, float] | None = None,
+    series: dict | None = None,
 ) -> str:
     """Prometheus text exposition; contains counters only, never identifiers or secrets."""
     lines = [
@@ -100,6 +134,8 @@ def render_metrics(
                     f"# HELP mpvm_{name} {description}", f"# TYPE mpvm_{name} gauge",
                     f"mpvm_{name} {runtime[name]:.9g}",
                 ))
+    if series:
+        _series(lines, series)
     return "\n".join(lines) + "\n"
 
 
@@ -115,6 +151,7 @@ def metrics(request: Request) -> PlainTextResponse:
     state = container.database_recovery.check()
     operations = None
     runtime = None
+    series = None
     if state["ready"]:
         try:
             operations = container.repositories.operations.counters()
@@ -122,10 +159,12 @@ def metrics(request: Request) -> PlainTextResponse:
             operations = None
         try:
             runtime = container.repositories.runtime_metrics()
+            series = container.repositories.runtime_series()
         except Exception as exc:
             log_event("runtime", "metrics.unavailable", error=type(exc).__name__)
     connected = bool(container.session.client and container.session.access_token)
     return PlainTextResponse(
-        render_metrics(database_ready=bool(state["ready"]), mpvm_connected=connected, operations=operations, runtime=runtime),
+        render_metrics(database_ready=bool(state["ready"]), mpvm_connected=connected, operations=operations,
+                       runtime=runtime, series=series),
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )

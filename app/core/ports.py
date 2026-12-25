@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Never, TypeVar
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -20,8 +23,50 @@ T = TypeVar("T")
 Provider = Callable[[], T]
 
 
-def unbound() -> Never:
-    raise RuntimeError("Service dependencies have not been configured")
+class Bindings:
+    """Immutable constructor wiring per application, including background tasks."""
+
+    def __init__(self, providers: Mapping[type[Any], Provider[Any]]) -> None:
+        self._providers = MappingProxyType(dict(providers))
+
+    def resolve(self, contract: type[T]) -> T:
+        return self._providers[contract]()
+
+    @property
+    def contracts(self) -> tuple[type[Any], ...]:
+        return tuple(self._providers)
+
+    @contextmanager
+    def scope(self) -> Iterator[None]:
+        marker = _active.set(self)
+        try:
+            yield
+        finally:
+            _active.reset(marker)
+
+
+_active: ContextVar[Bindings | None] = ContextVar("application_bindings", default=None)
+_process: Bindings | None = None
+
+
+def install_process(bindings: Bindings) -> None:
+    """Only the process entry point publishes a fallback for legacy call sites."""
+    global _process
+    if _process is not None and _process is not bindings:
+        raise RuntimeError("The process application is already configured")
+    _process = bindings
+
+
+def provider[T](contract: type[T], *, fallback: Provider[T] | None = None) -> Provider[T]:
+    def resolve() -> T:
+        bindings = _active.get() or _process
+        if bindings is None:
+            if fallback is not None:
+                return fallback()
+            raise RuntimeError("Service dependencies have not been configured")
+        return bindings.resolve(contract)
+
+    return resolve
 
 
 @dataclass(slots=True)
@@ -92,6 +137,7 @@ class ApiMiddlewarePorts:
 
 @dataclass(frozen=True, slots=True)
 class ApiOperationsPorts:
+    cancel_automation_run: Callable[..., Any]
     AUTOMATION_REPOSITORY: AutomationRepository
     cancel_asset_card_build_job: Callable[..., Any]
     cancel_operation: Callable[..., Any]

@@ -12,10 +12,11 @@ from threading import Event, Thread
 from time import monotonic
 from typing import Any, Protocol
 
+from .. import tracing
 from ..diagnostics import diagnostic_context, log_event, log_exception
 from ..domain.errors import DomainError
 from ..job_settings import TIMING, JobTiming
-from ..telemetry import observe
+from ..telemetry import observe, observe_wait, queue_name
 
 Row = dict[str, Any]
 
@@ -67,9 +68,14 @@ class WorkflowEngine:
         job = self.store.claim(accepted, universal=kinds is None)
         if job is None:
             return False
+        if job.get("claimed_at") and job.get("queued_at"):
+            observe_wait(job["kind"], (job["claimed_at"] - job["queued_at"]).total_seconds())
         started = self.clock()
         try:
-            with diagnostic_context(job_id=str(job["id"]), stage=job["kind"]):
+            with tracing.span("job." + queue_name(job["kind"]), parent=job.get("traceparent"),
+                              kind=tracing.SpanKind.CONSUMER), diagnostic_context(
+                job_id=str(job["id"]), stage=job["kind"], trace_id=tracing.identifier(),
+            ):
                 self._execute(job, shutdown, announce, terminate_worker)
         finally:
             observe("workflow", self.clock() - started)
@@ -131,5 +137,7 @@ class WorkflowEngine:
         if heartbeat_error:
             error, retryable = heartbeat_error, True
         interrupted = stop.is_set() and shutdown.is_set() and not error
+        if error:
+            tracing.failed()
         if not self.store.settle(job, error, interrupted=interrupted, retryable=retryable):
             log_event("runtime", "job.ownership_lost", job_id=job["id"])

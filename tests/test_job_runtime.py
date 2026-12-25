@@ -64,16 +64,18 @@ def test_retry_partial_start_preserves_scheduler(monkeypatch):
 
 
 def test_composition_root_resolves_all_declared_dependencies():
-    from app import main, wiring
+    from app import main
 
-    for name, module in vars(wiring).items():
-        if name.startswith(("api_", "services_")):
-            dependencies = module.ports()
-            assert dependencies is not main
-            assert not hasattr(dependencies, "__dict__")
-            if hasattr(dependencies, "state"):
-                assert dependencies.state is main.runtime.state
-                assert not hasattr(dependencies.state, "CONTAINER")
+    bindings = main.runtime.bindings
+    assert bindings.contracts
+    for contract in bindings.contracts:
+        dependencies = bindings.resolve(contract)
+        assert isinstance(dependencies, contract)
+        assert dependencies is not main
+        assert not hasattr(dependencies, "__dict__")
+        if hasattr(dependencies, "state"):
+            assert dependencies.state is main.runtime.state
+            assert not hasattr(dependencies.state, "CONTAINER")
 
 
 def test_worker_bootstrap_does_not_load_http_application():

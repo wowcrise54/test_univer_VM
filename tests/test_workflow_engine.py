@@ -57,14 +57,14 @@ def test_container_uses_injected_resources_and_consistent_limits():
 
 
 def test_scoped_factory_override_reaches_all_external_handlers(monkeypatch):
-    from app import main, wiring
+    from app import main
 
     factory = Mock()
     monkeypatch.setattr(main.CONTAINER, "client_factory", factory)
+    bindings = main.runtime.bindings
     configured = [
-        module.ports().MpVmClient
-        for name, module in vars(wiring).items()
-        if name.startswith(("api_", "services_")) and hasattr(module.ports(), "MpVmClient")
+        deps.MpVmClient for contract in bindings.contracts
+        if hasattr(deps := bindings.resolve(contract), "MpVmClient")
     ]
     assert len(configured) == 5
     assert all(handler is factory for handler in configured)

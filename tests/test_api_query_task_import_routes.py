@@ -11,7 +11,7 @@ import requests
 from fastapi.testclient import TestClient
 
 from app import auth, main
-from app.api import imports_exports, scanner_tasks
+from app.api import scanner_tasks
 from app.mpvm_client import MpVmApiError
 
 ADMIN = {"id": 1, "username": "admin", "display_name": "Admin", "role": "admin", "is_active": True}
@@ -189,28 +189,28 @@ def test_create_update_validate_stop_tasks(client, mpvm):
 
 def test_start_task_tracks_workflow_and_survives_tracking_failure(client, container):
     container.services.vm_workflows.track_scan.return_value = {"workflow_id": "wf-1"}
-    with patch.object(scanner_tasks, "_start_scanner_task_request", return_value={"operation_id": "op-1"}) as start:
+    with patch("app.modules.scanning.application._start_scanner_task_request", return_value={"operation_id": "op-1"}) as start:
         started = client.post("/api/scanner-tasks/t1/start", json={"precheck_enabled": True}, headers={"X-Idempotency-Key": "k"})
     assert started.status_code == 202
     assert started.json()["workflow_id"] == "wf-1"
     assert start.call_args.args[2] == "k" and start.call_args.args[1].precheck_enabled is True
 
     container.services.vm_workflows.track_scan.side_effect = psycopg.OperationalError("db down")
-    with patch.object(scanner_tasks, "_start_scanner_task_request", return_value={"postprocess_run_id": "pp-1"}), patch("app.diagnostics.log_exception") as log:
+    with patch("app.modules.scanning.application._start_scanner_task_request", return_value={"postprocess_run_id": "pp-1"}), patch("app.diagnostics.log_exception") as log:
         degraded = client.post("/api/scanner-tasks/t1/start")
     assert degraded.status_code == 202 and "workflow_id" not in degraded.json()
     log.assert_called_once()
 
-    with patch.object(scanner_tasks, "_start_scanner_task_request", return_value={"started": True}):
+    with patch("app.modules.scanning.application._start_scanner_task_request", return_value={"started": True}):
         assert client.post("/api/scanner-tasks/t1/start").json() == {"started": True}
     container.services.vm_workflows.track_scan.assert_called()
 
 
 def test_retry_false_precheck_latest_run_and_delete(client, mpvm):
-    with patch.object(scanner_tasks, "run_false_targets_precheck", return_value={"retried": 2}) as retry:
+    with patch("app.modules.scanning.application.run_false_targets_precheck", return_value={"retried": 2}) as retry:
         assert client.post("/api/scanner-tasks/t1/retry-false").json() == {"retried": 2}
         assert retry.call_args.kwargs["source_precheck_task_id"] == "t1"
-    with patch.object(scanner_tasks, "run_false_targets_precheck", side_effect=requests.ConnectionError("down")):
+    with patch("app.modules.scanning.application.run_false_targets_precheck", side_effect=requests.ConnectionError("down")):
         assert client.post("/api/scanner-tasks/t1/retry-false").status_code >= 400
 
     with patch("app.repositories.scan_tasks.postprocess.get_latest_scan_postprocess_run", return_value=None):
@@ -245,7 +245,7 @@ def test_pdql_export_imports_then_removes_assets_in_order(client, mpvm, tmp_path
     with (
         patch.object(main.runtime, "EXPORTS_DIR", tmp_path),
         patch("app.repositories.imports.csv_import.import_csv_text", side_effect=lambda *a, **k: order.append("import") or {"run_id": 7}),
-        patch.object(imports_exports, "remove_assets_after_export", side_effect=lambda **k: order.append("remove") or {"removed": 1}) as remove,
+        patch("app.modules.assets.export.remove_assets_after_export", side_effect=lambda **k: order.append("remove") or {"removed": 1}) as remove,
     ):
         result = client.post("/api/exports/pdql", json={"delete_assets_after_export": True}).json()
     assert order == ["import", "remove"], "assets must only be removed after the local import"

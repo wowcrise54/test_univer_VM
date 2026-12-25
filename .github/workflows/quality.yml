@@ -5,6 +5,31 @@ on:
   pull_request:
 
 jobs:
+  recovery-and-load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: compose.test.yml
+      COMPOSE_PROJECT_NAME: mpvm-runtime-ci
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose build tests
+      - name: Seed a disposable database
+        run: docker compose run --rm -T tests python scripts/seed_demo.py
+      - name: Dump and restore into a fresh private cluster
+        run: docker compose --profile recovery run --rm -T restore-check
+      - name: Enforce queue and projection budgets
+        run: >-
+          docker compose run --rm -T -e MPVM_ENFORCE_PERFORMANCE=1 tests
+          python -m pytest -p no:cacheprovider -q -s
+          tests/integration/test_runtime_load_db.py tests/integration/test_risk_projection_cost_db.py
+      - name: Validate failover and trace propagation
+        run: >-
+          docker compose run --rm -T tests python -m pytest -p no:cacheprovider -q
+          tests/integration/test_executor_resilience_db.py tests/integration/test_runtime_telemetry_db.py
+          tests/integration/test_consistency_db.py
+      - if: always()
+        run: docker compose --profile recovery down
   quality:
     runs-on: ubuntu-latest
     services:
@@ -40,8 +65,8 @@ jobs:
       - run: python -m scripts.generate_client_types --check
       - run: npm run architecture:check
       - run: npm run typecheck
-      - run: ruff check app/core app/api app/automations app/domain app/mpvm app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/wiring.py app/mpvm_client.py mcp_server tests/test_architecture.py tests/architecture_rules.py tests/test_architecture_contracts.py tests/test_automations.py tests/mcp_server
-      - run: mypy app/core app/api app/automations app/domain app/mpvm app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/wiring.py app/mpvm_client.py mcp_server
+      - run: ruff check app/core app/api app/automations app/domain app/mpvm app/modules app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/tracing.py app/execution_fence.py app/persistence/connection.py app/background.py app/wiring.py app/mpvm_client.py mcp_server tests/test_architecture.py tests/test_module_isolation.py tests/test_card_assembly.py tests/integration/test_executor_resilience_db.py tests/integration/test_runtime_telemetry_db.py tests/integration/test_consistency_db.py tests/integration/test_runtime_load_db.py tests/architecture_rules.py tests/test_architecture_contracts.py tests/test_automations.py tests/mcp_server
+      - run: mypy app/core app/api app/automations app/domain app/mpvm app/modules app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/tracing.py app/execution_fence.py app/persistence/connection.py app/background.py app/wiring.py app/mpvm_client.py mcp_server
       - run: pytest --cov=app --cov-branch --cov-report=term-missing --cov-report=json:output/coverage-python.json
       - run: npm run lint
       - run: npm run format:check

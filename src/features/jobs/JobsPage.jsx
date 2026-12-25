@@ -20,10 +20,13 @@ const kinds = {
   assessment: "Оценка актива",
   analytics: "Аналитика уязвимостей",
   risk_projection: "Пересчёт сводки риска",
+  operations_projection: "Публикация операций",
+  operations_repair: "Сверка реестра операций",
   sweep: "Поиск активов для оценки",
   audit_retention: "Очистка журнала аудита",
   backfill: "Обновление поискового индекса",
   remediation: "Сверка устранения уязвимостей",
+  remediation_batch: "Пакет сверки",
 };
 const path = "/api/system/jobs";
 
@@ -281,12 +284,17 @@ export function JobsPage({ currentUser }) {
                       <tr key={row.id}>
                         <td>
                           №{row.id} · {kinds[row.kind] ?? row.kind}
+                          {row.parent_id && (
+                            <small>Сверка №{row.parent_id}</small>
+                          )}
                           {row.depends_on && (
                             <small>Зависит от №{row.depends_on}</small>
                           )}
                         </td>
                         <td>
-                          {states[row.state]}
+                          {row.phase === "waiting_for_batches"
+                            ? "Ожидает завершения пакетов"
+                            : states[row.state]}
                           {row.expired && <small>Ожидает восстановления</small>}
                           {row.last_error && <small>{row.last_error}</small>}
                         </td>

@@ -5,19 +5,18 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
-import requests
 from fastapi import File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 
-from ..core.ports import ApiImportsExportsPorts, Provider, unbound
-from ..mpvm.client_base import MpVmApiError
-from ..mpvm.common import http_error
+from ..core.ports import ApiImportsExportsPorts, Provider, provider
+from ..http_compat import legacy_http
+from ..modules.assets.export import ExportAssets
+from ..modules.assets.export import decode_csv_bytes as decode_csv_bytes
 from ..reports.vulnerability import render_vulnerability_xlsx
 from ..reports.vulnerability_csv import stream_vulnerability_report_csv
 from ..repositories.asset_cards import cards as cards_repo
 from ..repositories.imports import csv_import as csv_import_repo
 from ..repositories.reports import vulnerability_rows as vulnerability_rows_repo
-from ..services.scanner_task_launch import remove_assets_after_export
 from .routers import imports_router
 from .schemas import (
     CsvTextImportRequest,
@@ -26,74 +25,12 @@ from .schemas import (
     VulnerabilityXlsxReportRequest,
 )
 
-ports: Provider[ApiImportsExportsPorts] = unbound
-
-
-def decode_csv_bytes(content: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "cp1251"):
-        try:
-            return content.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return content.decode("utf-8", errors="replace")
+ports: Provider[ApiImportsExportsPorts] = provider(ApiImportsExportsPorts)
 
 
 @imports_router.post("/api/exports/pdql")
 def export_pdql(payload: PdqlExportRequest) -> dict[str, Any]:
-    deps = ports()
-    client, token = deps.require_mpvm()
-    try:
-        pdql_token = client.create_pdql_token(
-            token,
-            payload.pdql,
-            utc_offset=payload.utc_offset,
-            selected_group_ids=payload.group_ids,
-            include_nested_groups=payload.include_nested_groups,
-            asset_ids=payload.asset_ids,
-        )
-        csv_text = client.fetch_csv(token, pdql_token)
-    except (MpVmApiError, requests.RequestException) as exc:
-        raise http_error(exc) from exc
-
-    filename = f"mpvm_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-    output_path = deps.EXPORTS_DIR / filename
-    output_path.write_text(csv_text, encoding="utf-8-sig")
-
-    import_result: dict[str, Any] | None = None
-    run_id: int | None = None
-    if payload.import_results:
-        import_result = csv_import_repo.import_csv_text(
-            csv_text,
-            source="mpvm_pdql_export",
-            pdql=payload.pdql,
-            csv_filename=filename,
-            delete_after_export=payload.delete_assets_after_export,
-        )
-        run_id = int(import_result["run_id"])
-
-    removal_result: dict[str, Any] | None = None
-    if payload.delete_assets_after_export:
-        removal_result = remove_assets_after_export(
-            client=client,
-            token=token,
-            csv_text=csv_text,
-            import_run_id=run_id,
-            utc_offset=payload.utc_offset,
-            group_ids=payload.group_ids,
-            include_nested_groups=payload.include_nested_groups,
-            asset_ids=payload.asset_ids,
-            timeout_minutes=payload.delete_timeout_minutes,
-            poll_seconds=payload.delete_poll_seconds,
-        )
-
-    return {
-        "pdql_token": pdql_token,
-        "csv_filename": filename,
-        "csv_path": str(output_path),
-        "csv_bytes": output_path.stat().st_size,
-        "import": import_result,
-        "removal": removal_result,
-    }
+    return legacy_http(ExportAssets(ports()).export_pdql)(payload)
 
 
 @imports_router.post("/api/import/csv-text")

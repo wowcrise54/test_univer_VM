@@ -29,7 +29,9 @@ def remote(test_db, monkeypatch):
     client.wait_for_asset_removal.return_value = (True, "done", {})
     monkeypatch.setattr("app.mpvm_client.MpVmClient", lambda auth: client)
     monkeypatch.setattr(asset_card_builder, "MpVmClient", lambda auth: client)
-    monkeypatch.setattr(asset_card_builder, "ASSET_METADATA_CACHE", {})
+    from app.bootstrap import runtime
+
+    monkeypatch.setattr(runtime.CONTAINER, "asset_metadata_cache", {})
     monkeypatch.setattr(asset_vulnerability_snapshot, "build_docker_vulnerability_source",
                         lambda **kw: ({"groups": [], "vulnerabilities_count": 0}, None))
     monkeypatch.setattr(scan_postprocess, "refresh_docker_containers_for_scanned_asset", Mock())

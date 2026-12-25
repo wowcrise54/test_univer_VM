@@ -49,6 +49,22 @@ describe("AssetCardsPanel batch builds", () => {
     });
   });
 
+  it("aborts pending deep-link lookups when the panel is closed", async () => {
+    const before = window.location.href;
+    try {
+      window.history.replaceState({}, "", "?asset=late");
+      const { unmount } = renderPanel();
+      const call = api.mock.calls.find(([path]) =>
+        path.endsWith("/late/summary"),
+      );
+      expect(call).toBeDefined();
+      unmount();
+      expect(call[1]?.signal?.aborted).toBe(true);
+    } finally {
+      window.history.replaceState({}, "", before);
+    }
+  });
+
   it("submits up to two deduplicated asset IDs as one batch", async () => {
     const jobs = [job("asset-1"), job("asset-2")];
     api.mockImplementation((path) => {
@@ -112,12 +128,9 @@ describe("AssetCardsPanel batch builds", () => {
         target: { value: "asset-1" },
       },
     );
-    fireEvent.change(
-      screen.getByLabelText("Момент времени (Unix)"),
-      {
-        target: { value: "1712345678" },
-      },
-    );
+    fireEvent.change(screen.getByLabelText("Момент времени (Unix)"), {
+      target: { value: "1712345678" },
+    });
     fireEvent.change(screen.getByLabelText("Лимит запроса коллекции"), {
       target: { value: "123" },
     });
@@ -251,9 +264,7 @@ describe("AssetCardsPanel batch builds", () => {
       />,
     );
 
-    expect(
-      screen.queryByText("PDQL-запрос активов"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText("PDQL-запрос активов")).not.toBeInTheDocument();
     expect(screen.queryByText("Параметры поиска")).not.toBeInTheDocument();
     expect(screen.queryByText("Параметры сборки")).not.toBeInTheDocument();
     expect(screen.queryByText("Пакетная сборка")).not.toBeInTheDocument();

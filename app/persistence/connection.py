@@ -10,6 +10,7 @@ import atexit
 import os
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import psycopg
@@ -44,6 +45,34 @@ _DB_POOL: ConnectionPool[PooledConnection] | None = None
 _DB_POOL_URL: str | None = None
 
 _DB_POOL_LOCK = threading.Lock()
+
+
+class BudgetFull(psycopg.OperationalError):
+    """Admission pressure is not a database outage."""
+
+
+_admit: Callable[[psycopg.Connection[Any]], None] | None = None
+_last_denial = 0.0
+
+
+def configure_admission(admit: Callable[[psycopg.Connection[Any]], None]) -> None:
+    global _admit
+    _admit = admit
+
+
+def _admit_session(conn: psycopg.Connection[Any]) -> None:
+    global _last_denial
+    if _admit is None:
+        return
+    try:
+        _admit(conn)
+    except BudgetFull:
+        _last_denial = time.perf_counter()
+        conn.close()
+        raise
+    except Exception:
+        conn.close()
+        raise
 
 def database_label() -> str:
     if "@" not in DATABASE_URL:
@@ -84,6 +113,7 @@ def _get_connection_pool() -> ConnectionPool[PooledConnection] | None:
             timeout=DATABASE_POOL_TIMEOUT_SECONDS,
             max_waiting=DATABASE_POOL_MAX_WAITING,
             check=_check_connection,
+            configure=_admit_session,
             open=False,
             name="mpvm-db",
         )
@@ -111,6 +141,8 @@ def _checkout_pooled_connection(pool: ConnectionPool[PooledConnection]) -> psyco
         # Local backpressure must not trip the database circuit breaker.
         raise psycopg.OperationalError("Database connection pool queue full") from exc
     except PoolTimeout as exc:
+        if _last_denial >= started:
+            raise BudgetFull("Shared database connection budget exhausted") from exc
         # New connection errors while waiting mean the database is unreachable
         # (the pool's workers cannot connect); a plain timeout is only
         # saturation and must not trip the circuit breaker.
@@ -150,6 +182,9 @@ def _connect_direct() -> psycopg.Connection[dict[str, Any]]:
             cursor_factory=DiagnosticCursor,
             connect_timeout=DATABASE_CONNECT_TIMEOUT_SECONDS,
         )
+        _admit_session(connection)
+    except BudgetFull:
+        raise
     except Exception as exc:
         _open_database_circuit(exc)
         log_exception("database", "db.connection.failed", database=database_label())

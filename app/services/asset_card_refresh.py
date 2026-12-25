@@ -20,7 +20,7 @@ from ..contracts import (
     StartScannerTaskRequest,
     VulnerabilityPassportQueryRequest,
 )
-from ..core.ports import Provider, ServicesAssetCardRefreshPorts, unbound
+from ..core.ports import Provider, ServicesAssetCardRefreshPorts, provider
 from ..core.runtime import OperationRunner
 from ..core.tasks import PendingCalls
 from ..domain.errors import Conflict, QueueFull
@@ -34,7 +34,7 @@ from ..repositories.execution import freeze_selection
 from ..repositories.scan_tasks import tasks as tasks_repo
 from .execution_mode import external
 
-ports: Provider[ServicesAssetCardRefreshPorts] = unbound
+ports: Provider[ServicesAssetCardRefreshPorts] = provider(ServicesAssetCardRefreshPorts)
 _bulk_admission = threading.Lock()
 
 

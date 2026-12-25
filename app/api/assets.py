@@ -4,10 +4,10 @@ from typing import Any, Literal
 
 from fastapi import HTTPException
 
-from ..core.ports import ApiAssetsPorts, Provider, unbound
+from ..core.ports import ApiAssetsPorts, Provider, provider
 from .routers import assets_router
 
-ports: Provider[ApiAssetsPorts] = unbound
+ports: Provider[ApiAssetsPorts] = provider(ApiAssetsPorts)
 
 
 @assets_router.get("/api/assets")

@@ -10,7 +10,7 @@ import psycopg
 import requests
 
 from ..core import get_settings
-from ..core.ports import Provider, ServicesScanPostprocessPorts, unbound
+from ..core.ports import Provider, ServicesScanPostprocessPorts, provider
 from ..domain.errors import NotFound, QueueFull, ServiceError
 from ..mpvm.client_base import AuthConfig, MpVmApiError
 from ..mpvm.common import as_dict
@@ -49,7 +49,7 @@ from .stale_scan_assets import cleanup_stale_scan_assets
 if TYPE_CHECKING:
     from ..mpvm.client import MpVmClient
 
-ports: Provider[ServicesScanPostprocessPorts] = unbound
+ports: Provider[ServicesScanPostprocessPorts] = provider(ServicesScanPostprocessPorts)
 
 
 _DEFAULT_DOCKER_GROUP_ITERATIONS = min(10, get_settings().docker_dynamic_group_iterations)

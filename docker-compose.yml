@@ -16,6 +16,7 @@ services:
       file: compose.workers.yml
       service: projection-worker
   remote-worker: &execution
+    scale: ${MPVM_REMOTE_REPLICAS:-2}
     build: .
     command: ["python", "-m", "app.execution_worker", "remote"]
     env_file:
@@ -23,6 +24,9 @@ services:
         required: false
     environment:
       MPVM_EXTERNAL_EXECUTION: "1"
+      MPVM_DATABASE_CONNECTION_BUDGET: "${MPVM_DATABASE_CONNECTION_BUDGET:-80}"
+      MPVM_DATABASE_POOL_MAX_SIZE: "${MPVM_EXECUTION_POOL_SIZE:-12}"
+      MPVM_DATABASE_POOL_MIN_SIZE: "1"
       MPVM_SESSION_KEY_FILE: /run/mpvm-keys/session.key
       MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
     volumes:
@@ -42,6 +46,7 @@ services:
     stop_grace_period: 45s
   automation-worker:
     <<: *execution
+    scale: 1
     command: ["python", "-m", "app.execution_worker", "automation"]
     volumes:
       - ./exports:/app/exports
@@ -55,6 +60,8 @@ services:
         required: false
     environment:
       MPVM_EXTERNAL_WORKERS: "1"
+      MPVM_DATABASE_CONNECTION_BUDGET: "${MPVM_DATABASE_CONNECTION_BUDGET:-80}"
+      MPVM_DATABASE_POOL_MAX_SIZE: "${MPVM_DATABASE_POOL_MAX_SIZE:-20}"
       MPVM_EXTERNAL_EXECUTION: "1"
       MPVM_SESSION_KEY_FILE: /run/mpvm-keys/session.key
       MPVM_GLOBAL_REQUEST_LIMIT: "${MPVM_GLOBAL_REQUEST_LIMIT:-20}"
@@ -95,6 +102,8 @@ services:
       - path: .env
         required: false
     environment:
+      MPVM_DATABASE_CONNECTION_BUDGET: "${MPVM_DATABASE_CONNECTION_BUDGET:-80}"
+      MPVM_DATABASE_POOL_MAX_SIZE: "${MPVM_CIRCL_POOL_SIZE:-4}"
       MPVM_DATABASE_URL: "${MPVM_DATABASE_URL:-postgresql://mpvm:mpvm@postgres:5432/mpvm}"
     depends_on:
       mpvm-client:

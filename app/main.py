@@ -107,7 +107,6 @@ from .services.asset_card_builder import (
     build_asset_card,
     build_asset_vulnerability_snapshot,
 )
-from .services.asset_card_builder import configure as asset_card_builder_configure
 from .api.middleware import (
     application_auth_middleware,
     auth_error,

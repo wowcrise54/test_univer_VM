@@ -33,12 +33,45 @@ docker compose -p mpvm-ui-tests -f compose.test.yml run --rm tests python -m pyt
 
 В `tests/test_architecture_contracts.py` сравниваются сигнатуры 211 исходных операций и 68 моделей. В отдельном интерпретаторе внутри Docker проверяется загрузка API, процессов исполнения и модулей интеграции без предварительных импортов. `tests/integration/test_progress_stream_db.py` запускает Uvicorn на loopback и проверяет получение события браузерной сессией через HTTP.
 
+Сервис `demo-ui-smoke` сохраняет новые снимки в `output/playwright/demo-ui`. Отслеживаемые снимки из `output/demo-ui` остаются без изменений.
+
+## Восстановление и нагрузка
+
+В CI отдельное задание `recovery-and-load` использует временную PostgreSQL. Следующие команды из корня проекта повторяют проверку. Выберите свободное имя тестового проекта. После проверки его база в tmpfs исчезает.
+
+```powershell
+docker compose -p mpvm-runtime-ci -f compose.test.yml build tests
+docker compose -p mpvm-runtime-ci -f compose.test.yml run --rm -T tests python scripts/seed_demo.py
+docker compose -p mpvm-runtime-ci -f compose.test.yml --profile recovery run --rm -T restore-check
+docker compose -p mpvm-runtime-ci -f compose.test.yml run --rm -T -e MPVM_ENFORCE_PERFORMANCE=1 tests python -m pytest -p no:cacheprovider -q -s tests/integration/test_runtime_load_db.py tests/integration/test_risk_projection_cost_db.py
+docker compose -p mpvm-runtime-ci -f compose.test.yml run --rm -T tests python -m pytest -p no:cacheprovider -q tests/integration/test_executor_resilience_db.py tests/integration/test_runtime_telemetry_db.py tests/integration/test_consistency_db.py
+docker compose -p mpvm-runtime-ci -f compose.test.yml --profile recovery down
+```
+
+`restore-check` получает дамп исключительно с `test-postgres`. На время проверки на источнике не должно быть других писателей. Скрипт разворачивает свежий кластер в отдельном контейнере с локальным Unix-сокетом, сравнивает счётчики и контрольные суммы записей 17 таблиц, проверяет индексы и ссылки событий и выполняет пробную запись Outbox с откатом. Дамп и восстановленная база находятся во временной файловой системе. Доступный объём tmpfs должен вмещать оба объекта.
+
+Для самостоятельной проверки доверенной резервной копии в формате `pg_dump -Fc` можно запустить тот же скрипт без сети. Пример для PowerShell и архива PostgreSQL 16, подготовленного после применения `0082`. Подставьте путь к файлу. Отдельная проверка не сравнивает содержимое с источником.
+
+```powershell
+$archive = (Resolve-Path -LiteralPath 'D:\backup\archive.dump').Path
+docker run --rm --network none --read-only --user postgres --tmpfs /tmp:mode=1777 --tmpfs /var/lib/postgresql/data:mode=1777 -v "${archive}:/backup/archive.dump:ro" -v "${PWD}/scripts:/checks:ro" postgres:16-alpine sh /checks/verify_restore.sh /backup/archive.dump
+```
+
+Старый дамп может не проходить создание вычисляемых полей паспорта при пустом `search_path`. Миграция `0082` исправляет определения функций для новых дампов. Существующий архив остаётся без изменений. Проверка не восстанавливает ключи сессий, внешние файлы и настройки MP VM.
+
+### Что измеряет нагрузочный прогон
+
+- `test_runtime_load_db.py` публикует 1 200 изменений для 600 операций, проверяет отсутствие дубликатов, затем запускает четыре обработчика и четыре читателя. Проверяется 80 пар запросов списка и сводки. Тестовые обработчики не обращаются к MP VM.
+- `test_risk_projection_cost_db.py` сравнивает результаты и медианы запроса по исходным данным и по проекции на 40 000 синтетических кейсов. Дополнительно замеряет полную сборку и пересчёт одного ключа.
+- При `MPVM_ENFORCE_PERFORMANCE=1` сборка 1 200 событий ограничена 15 секундами, p95 пары чтений должен быть ниже 750 мс, пропускная способность очереди — не менее 20 заданий в секунду. Медиана чтения сводки должна быть ниже 70% медианы прямого расчёта. Частичный пересчёт должен быть быстрее полного или занимать менее 50 мс. Это пороги CI на синтетических данных. Для рабочей системы нужны замеры на её объёмах.
+- Тесты отказоустойчивости останавливают только собственные процессы, проверяют переход роли к резерву, отмену до коммита, потерю аренды, потерю сигнала, несовместимую версию команды и сохранение W3C-контекста. Два мигратора параллельно обновляют отдельную тестовую базу с `0079`, затем проверяют откат и повторное обновление.
+
 ## Python quality gate и пороги покрытия
 
 После получения обоих отчётов:
 
 ```powershell
-docker compose -p mpvm-ui-tests -f compose.test.yml run --rm --no-deps tests sh -c 'ruff check app/core app/api app/automations app/domain app/mpvm app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/wiring.py app/mpvm_client.py mcp_server tests/test_architecture.py tests/architecture_rules.py tests/test_architecture_contracts.py tests/test_automations.py tests/mcp_server && mypy app/core app/api app/automations app/domain app/mpvm app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/wiring.py app/mpvm_client.py mcp_server && python scripts/check_coverage_thresholds.py --report output/coverage-python.json && python scripts/check_coverage_ratchet.py --python output/coverage-python.json --frontend output/coverage-js/coverage-summary.json'
+docker compose -p mpvm-ui-tests -f compose.test.yml run --rm --no-deps tests sh -c 'ruff check app/core app/api app/automations app/domain app/mpvm app/modules app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/tracing.py app/execution_fence.py app/persistence/connection.py app/background.py app/wiring.py app/mpvm_client.py mcp_server tests/test_architecture.py tests/test_module_isolation.py tests/test_card_assembly.py tests/integration/test_executor_resilience_db.py tests/integration/test_runtime_telemetry_db.py tests/integration/test_consistency_db.py tests/integration/test_runtime_load_db.py tests/architecture_rules.py tests/test_architecture_contracts.py tests/test_automations.py tests/mcp_server && mypy app/core app/api app/automations app/domain app/mpvm app/modules app/repositories app/services app/factory.py app/bootstrap.py app/execution_worker.py app/contracts.py app/http_compat.py app/telemetry.py app/tracing.py app/execution_fence.py app/persistence/connection.py app/background.py app/wiring.py app/mpvm_client.py mcp_server && python scripts/check_coverage_thresholds.py --report output/coverage-python.json && python scripts/check_coverage_ratchet.py --python output/coverage-python.json --frontend output/coverage-js/coverage-summary.json'
 ```
 
 `.coverage-ratchet.json` защищает общее покрытие строк отдельно для Python и frontend. `.coverage-thresholds.json` задаёт пороги ветвей для критической и остальных групп backend, а `module_floors` — отдельные требования строк/ветвей для выбранных модулей. Отсутствующий в отчёте модуль тоже приводит к отказу gate.
@@ -65,4 +98,10 @@ Vitest учитывает все `src/**/*.js`, `src/**/*.jsx`, `src/**/*.ts` и
 
 Полный проект пока не имеет 100% покрытия. Основные оставшиеся пробелы — большие переходные фасады `app/main.py`, `app/db.py`, `src/panels.jsx` и отдельные workflow/UI ветви. Интеграционные тесты PostgreSQL проверяют версии runbook, восстановление и отмену запусков, повторы webhook, SLA, истечение исключений, сверку уязвимостей, freshness/truncation и классификацию инвентаря; они также закрепляют найденное сохранение общего числа при пустой странице пагинации.
 
-Последний полный backend-прогон: 1219 тестов и 24 подтеста; покрытие строк 81,24% (9747/11998), ветвей 70,56% (2605/3692). Расширение compliance, attention/search и каталога паспортов добавило 47 тестов: 10 проверок границ worker/domain и 37 PostgreSQL-сценариев; затем исправление поиска ПО добавило 16 PostgreSQL-тестов и один UI-тест. Шесть модулей compliance, attention/search и каталога паспортов достигли 100% строк и ветвей. Репозиторий автоматизаций и VM workflow сохраняют 100% строк и ветвей, сервис автоматизаций — 99,70%/99,22%, репозиторий remediation — 98,91%/96,51%. Минимальные пороги повышены до 81,1% строк Python, 90,3% ветвей критической группы и 65,1% остальных ветвей; для новых полностью покрытых модулей установлен отдельный порог 100%. Последний полный frontend-прогон: 279 тестов, 68,61% строк и 57,86% ветвей; ESLint, проверка форматирования и сборка также прошли. E2E сохраняет результат предыдущего прогона — 13 сценариев; после изменения поиска ПО повторно не запускался. Поиск проверяется на тестовых карточках и отдельной PostgreSQL, реальные операции MP VM не запускаются.
+## Контрольный прогон 24 декабря 2026 года
+
+На синтетических данных в Docker прошли 2 307 backend-тестов и 26 подтестов с PostgreSQL 16, 407 тестов frontend и 44 сценария Chromium. Расширенный набор для PostgreSQL 18 включал 291 тест. Покрытие строк Python составило 92,47%, frontend — 77,24%. Покрытие ветвей критической группы составило 92,2%, остальных модулей — 76,3%. Отдельные пороги выполнены. Два предупреждения backend связаны с устаревшими именами в ldap3 и pyasn1.
+
+В локальном нагрузочном прогоне на PostgreSQL 18 публикация 1 200 изменений заняла 0,562 с. Четыре исполнителя завершили 600 синтетических заданий со скоростью 208,5 задания в секунду. При четырёх читателях медиана пары «список и сводка» составила 29,08 мс, p95 — 36,90 мс. По 40 000 кейсов медианы прямого расчёта и чтения проекции составили 71,66 и 1,83 мс. Полная сборка заняла 91,05 мс, частичная — 9,79 мс.
+
+На отдельном демостеке с двумя планировщиками и двумя локальными обработчиками проверены показ новой операции в открытой вкладке, приём диагностики, связь HTTP-запроса и задания в Tempo, данные 16 панелей Grafana и восстановление из дампа. Во время браузерных тестов с подменённым API прокси Vite сообщал об отсутствии сервера диагностики. В проверке с FastAPI тот же адрес вернул HTTP 202. Рабочий архив и реальный MP VM в измерениях не участвовали.
