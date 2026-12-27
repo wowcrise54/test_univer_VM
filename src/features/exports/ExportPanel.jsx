@@ -36,6 +36,10 @@ export function ExportPanel({
   const [reportAssetOptions, setReportAssetOptions] = useState([]);
   const [selectedReportAssetId, setSelectedReportAssetId] = useState("");
   const [reportAssetLookupBusy, setReportAssetLookupBusy] = useState(false);
+  const [allAssets, setAllAssets] = useState(false);
+  const [lookupError, setLookupError] = useState("");
+  const csvIds = [...new Set(splitTokens(form.report_asset_ids))];
+  const canDownloadCsv = allAssets || csvIds.length > 0;
 
   useEffect(() => {
     if (!defaults) return;
@@ -48,21 +52,31 @@ export function ExportPanel({
 
   useEffect(() => {
     const query = reportAssetSearch.trim();
-    if (!query) {
+    setLookupError("");
+    if (!query || selectedReportAssetId) {
       setReportAssetOptions([]);
       setReportAssetLookupBusy(false);
       return undefined;
     }
     let alive = true;
+    setReportAssetLookupBusy(true);
     const timer = window.setTimeout(async () => {
-      setReportAssetLookupBusy(true);
       try {
         const response = await api(
           `/api/asset-cards/local?q=${encodeURIComponent(query)}&limit=20&sort_by=display_name&sort_dir=asc`,
         );
-        if (alive) setReportAssetOptions(response.rows || []);
+        if (alive) {
+          setReportAssetOptions(response.rows || []);
+          if (!response.rows?.length)
+            setLookupError("Совпадений нет. Измените запрос.");
+        }
       } catch {
-        if (alive) setReportAssetOptions([]);
+        if (alive) {
+          setReportAssetOptions([]);
+          setLookupError(
+            "Не удалось загрузить список активов. Повторите поиск.",
+          );
+        }
       } finally {
         if (alive) setReportAssetLookupBusy(false);
       }
@@ -71,7 +85,7 @@ export function ExportPanel({
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [reportAssetSearch]);
+  }, [reportAssetSearch, selectedReportAssetId]);
 
   const update = (key, value) =>
     setForm((current) => ({ ...current, [key]: value }));
@@ -120,12 +134,13 @@ export function ExportPanel({
 
   const downloadVulnerabilityReport = (reportType) =>
     runBusy(`report-${reportType}`, async () => {
+      if (!canDownloadCsv) return;
       const report = await downloadApiFile(
         `/api/reports/vulnerabilities/${reportType}/csv`,
         {
           method: "POST",
           body: JSON.stringify({
-            asset_ids: [...new Set(splitTokens(form.report_asset_ids))],
+            asset_ids: allAssets ? [] : csvIds,
           }),
         },
       );
@@ -147,21 +162,27 @@ export function ExportPanel({
   return (
     <>
       <Panel id="export-reports" title="Отчёты по уязвимостям">
-        <div className="form-grid form-grid--two">
-          <Field label="Актив для XLSX">
-            <input
-              aria-label="Поиск актива для XLSX-отчёта"
-              value={reportAssetSearch}
-              onChange={(event) => {
-                setReportAssetSearch(event.target.value);
-                setSelectedReportAssetId("");
-              }}
-              placeholder="IP, имя хоста или ID"
-            />
-            {reportAssetLookupBusy ? (
-              <small className="muted-text">Поиск…</small>
-            ) : null}
-            {reportAssetOptions.length ? (
+        <div className="report-scopes">
+          <section aria-labelledby="xlsx-scope">
+            <h3 id="xlsx-scope">XLSX для одного актива</h3>
+            <Field label="Актив для XLSX">
+              <input
+                aria-label="Поиск актива для XLSX-отчёта"
+                value={reportAssetSearch}
+                onChange={(event) => {
+                  setReportAssetSearch(event.target.value);
+                  setSelectedReportAssetId("");
+                  setReportAssetOptions([]);
+                }}
+                placeholder="IP, имя хоста или ID"
+              />
+            </Field>
+            {(reportAssetLookupBusy || lookupError) && (
+              <small role="status">
+                {reportAssetLookupBusy ? "Поиск…" : lookupError}
+              </small>
+            )}
+            {reportAssetOptions.length > 0 && (
               <div
                 className="report-asset-options"
                 role="listbox"
@@ -170,15 +191,12 @@ export function ExportPanel({
                 {reportAssetOptions.map((asset) => {
                   const label =
                     asset.display_name || asset.hostname || asset.asset_id;
-                  const details = [asset.ip_address, asset.hostname]
-                    .filter(Boolean)
-                    .join(" · ");
                   return (
                     <button
                       type="button"
                       role="option"
-                      aria-selected={selectedReportAssetId === asset.asset_id}
-                      className={`report-asset-option${selectedReportAssetId === asset.asset_id ? " is-selected" : ""}`}
+                      aria-selected={false}
+                      className="report-asset-option"
                       key={asset.asset_id}
                       title={asset.asset_id}
                       onClick={() => {
@@ -188,75 +206,101 @@ export function ExportPanel({
                       }}
                     >
                       <strong>{label}</strong>
-                      <span>{details}</span>
+                      <span>
+                        {[asset.ip_address, asset.asset_id]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
                     </button>
                   );
                 })}
               </div>
-            ) : null}
-          </Field>
-          <Field label="ID активов для CSV">
-            <textarea
-              aria-label="Asset ID для отчёта"
-              rows={2}
-              value={form.report_asset_ids}
-              onChange={(event) =>
-                update("report_asset_ids", event.target.value)
-              }
-              placeholder="ID через запятую"
+            )}
+            {selectedReportAssetId && (
+              <small>ID · {selectedReportAssetId}</small>
+            )}
+            <div className="action-row report-downloads">
+              <Button
+                variant="secondary"
+                busy={busy["report-xlsx"]}
+                disabled={!selectedReportAssetId}
+                onClick={downloadVulnerabilityXlsx}
+              >
+                Скачать XLSX
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={
+                  !selectedReportAssetId ||
+                  (!allAssets && csvIds.includes(selectedReportAssetId))
+                }
+                onClick={() => {
+                  setAllAssets(false);
+                  update(
+                    "report_asset_ids",
+                    [...new Set([...csvIds, selectedReportAssetId])].join(", "),
+                  );
+                }}
+              >
+                Добавить актив в CSV
+              </Button>
+            </div>
+          </section>
+          <section aria-labelledby="csv-scope">
+            <h3 id="csv-scope">CSV по источнику</h3>
+            <Field label="ID активов для CSV">
+              <textarea
+                aria-label="Asset ID для отчёта"
+                rows={2}
+                value={allAssets ? "" : form.report_asset_ids}
+                disabled={allAssets}
+                onChange={(event) =>
+                  update("report_asset_ids", event.target.value)
+                }
+                placeholder={
+                  allAssets
+                    ? "Отбор по ID отключён"
+                    : "ID через запятую или с новой строки"
+                }
+              />
+            </Field>
+            <Toggle
+              label="Все сохранённые активы"
+              checked={allAssets}
+              onChange={setAllAssets}
             />
-          </Field>
-        </div>
-        <div className="action-row report-downloads">
-          <span className="selection-count">Скачать:</span>
-          <Button
-            variant="secondary"
-            busy={busy["report-xlsx"]}
-            disabled={!selectedReportAssetId}
-            onClick={downloadVulnerabilityXlsx}
-          >
-            XLSX
-          </Button>
-          <Button
-            variant="secondary"
-            aria-label="Скачать уязвимости ОС"
-            busy={busy["report-os"]}
-            onClick={() => downloadVulnerabilityReport("os")}
-          >
-            ОС
-          </Button>
-          <Button
-            variant="secondary"
-            aria-label="Скачать уязвимости ПО"
-            busy={busy["report-software"]}
-            onClick={() => downloadVulnerabilityReport("software")}
-          >
-            ПО
-          </Button>
-          <Button
-            variant="secondary"
-            aria-label="Скачать уязвимости Docker"
-            busy={busy["report-docker"]}
-            onClick={() => downloadVulnerabilityReport("docker")}
-          >
-            Docker
-          </Button>
-          <Button
-            variant="secondary"
-            aria-label="Скачать уязвимости Wazuh"
-            busy={busy["report-wazuh"]}
-            onClick={() => downloadVulnerabilityReport("wazuh")}
-          >
-            Wazuh CTI
-          </Button>
-          <Button
-            variant="secondary"
-            aria-label="Скачать уязвимости CIRCL"
-            busy={busy["report-circl"]}
-            onClick={() => downloadVulnerabilityReport("circl")}
-          >
-            CIRCL
-          </Button>
+            <p className="selection-count" role="status">
+              {allAssets
+                ? "В отчёт войдут все сохранённые активы"
+                : csvIds.length
+                  ? `Выбрано активов · ${csvIds.length}`
+                  : "Укажите ID или выберите все активы."}
+            </p>
+            <div
+              className="action-row report-downloads"
+              role="group"
+              aria-label="Скачать CSV по источнику"
+            >
+              {[
+                ["os", "ОС"],
+                ["software", "ПО"],
+                ["docker", "Docker"],
+                ["wazuh", "Wazuh CTI"],
+                ["circl", "CIRCL"],
+              ].map(([type, title]) => (
+                <Button
+                  key={type}
+                  variant="secondary"
+                  aria-label={`Скачать уязвимости ${type === "wazuh" ? "Wazuh" : title}`}
+                  busy={busy[`report-${type}`]}
+                  disabled={!canDownloadCsv}
+                  onClick={() => downloadVulnerabilityReport(type)}
+                >
+                  {title}
+                </Button>
+              ))}
+            </div>
+          </section>
         </div>
       </Panel>
       {canManageExports ? (

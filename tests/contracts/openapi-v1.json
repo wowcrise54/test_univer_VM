@@ -81,6 +81,7 @@
   "GET /api/session": "6a75711fb940411bcc7352b3",
   "GET /api/system/jobs": "d4b31cb8f6adf7b6557b1d00",
   "GET /api/system/jobs/alerts": "429a2ca3085667c97b91b23f",
+  "GET /api/system/jobs/alerts/{category}": "43ec9e9a2969254669508ca4",
   "GET /api/system/status": "429a2ca3085667c97b91b23f",
   "GET /api/task-presets": "48c94044fbc161335f6eca84",
   "GET /api/task-presets/asset-groups": "99ede2b6c4615d4b3bb0f47e",

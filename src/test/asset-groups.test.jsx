@@ -127,12 +127,12 @@ describe("local asset groups management", () => {
       expect.stringContaining("/api/asset-groups/group-1/scan"),
       expect.objectContaining({ method: "POST" }),
     ));
-    await waitFor(() => expect(showAlert).toHaveBeenCalledWith("Сканирование запущено: 2 активов.", "success"));
+    await waitFor(() => expect(showAlert).toHaveBeenCalledWith("Сканирование запущено: 2 актива.", "success"));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/api/asset-groups/group-1/verify"),
       expect.objectContaining({ method: "POST" }),
     ));
-    expect(showAlert).toHaveBeenCalledWith("Проверка запущена: 2 активов.", "success");
+    expect(showAlert).toHaveBeenCalledWith("Проверка запущена: 2 актива.", "success");
   });
 
   it.each([

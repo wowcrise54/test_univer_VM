@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, createIdempotencyKey } from "../../api/client.js";
 import { TaskBuilderPanel } from "./TaskBuilderPanel.jsx";
 import { ActionMenu } from "../../shared/ui.jsx";
+import { formatQuantity } from "../../shared/format.js";
 import {
   StatusBadge,
   connectionChecks,
@@ -40,7 +41,9 @@ export function TaskWorkspace(props) {
   const canExecute = permissions.has("tasks.execute");
   const canManagePresets = permissions.has("task_presets.manage");
   const [view, setView] = useState("list");
-  const [folderId, setFolderId] = useState(ALL_TASKS);
+  const [initialTaskId] = useState(props.linkedTaskId);
+  const [chosenFolder, setFolderId] = useState(null);
+  const linkedRow = useRef(null);
   const [query, setQuery] = useState("");
   const [folders, setFolders] = useState([]);
   const [folderError, setFolderError] = useState("");
@@ -68,6 +71,12 @@ export function TaskWorkspace(props) {
     }
     return result;
   }, [folders]);
+  const folderId = chosenFolder ?? memberships.get(initialTaskId) ?? ALL_TASKS;
+  useEffect(() => {
+    if (initialTaskId && selectedTaskId === initialTaskId && !loading) {
+      linkedRow.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [initialTaskId, selectedTaskId, loading, folderId, selectedTask]);
   const ungroupedCount = tasks.filter(
     (task) => !memberships.has(task.mp_task_id),
   ).length;
@@ -667,7 +676,9 @@ export function TaskWorkspace(props) {
                 aria-label="Поиск по задачам"
               />
             </label>
-            <span>{visibleTasks.length} задач</span>
+            <span>
+              {formatQuantity(visibleTasks.length, "задача", "задачи", "задач")}
+            </span>
           </div>
           {canManage && checkedTaskIds.length ? (
             <div className="task-bulk-actions">
@@ -756,6 +767,7 @@ export function TaskWorkspace(props) {
                   visibleTasks.map((task) => (
                     <tr
                       key={task.mp_task_id}
+                      ref={task.mp_task_id === initialTaskId ? linkedRow : null}
                       tabIndex={0}
                       aria-selected={task.mp_task_id === selectedTaskId}
                       className={
@@ -764,6 +776,7 @@ export function TaskWorkspace(props) {
                       onClick={() => setSelectedTaskId(task.mp_task_id)}
                       onDoubleClick={() => openDetails(task)}
                       onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget) return;
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
                           setSelectedTaskId(task.mp_task_id);
@@ -777,6 +790,7 @@ export function TaskWorkspace(props) {
                             aria-label={`Выбрать ${task.name || task.mp_task_id} для перемещения`}
                             checked={checkedTaskIds.includes(task.mp_task_id)}
                             onClick={(event) => event.stopPropagation()}
+                            onDoubleClick={(event) => event.stopPropagation()}
                             onChange={() => toggleCheckedTask(task.mp_task_id)}
                           />
                         </td>
@@ -962,9 +976,20 @@ ID: ${task.mp_task_id}`}
               ) : null}
             </>
           ) : (
-            <div className="task-inspector-empty">
+            <div className="task-inspector-empty" role="status">
               <span aria-hidden="true">↖</span>
-              <h2>Выберите задачу</h2>
+              <h2>
+                {loading
+                  ? "Загрузка задач…"
+                  : error
+                    ? "Не удалось загрузить задачи"
+                    : selectedTaskId
+                      ? "Задача не найдена"
+                      : "Выберите задачу"}
+              </h2>
+              {selectedTaskId && !loading && !error ? (
+                <p>Проверьте ссылку или выберите другую задачу из списка.</p>
+              ) : null}
             </div>
           )}
         </aside>
@@ -1128,4 +1153,3 @@ function scheduleLabel(trigger = {}) {
     "Активно"
   );
 }
-

@@ -143,6 +143,47 @@ it("shows only permitted sources and keeps execution monitoring read-only", asyn
   );
 });
 
+it("keeps a restricted alert out of the list and avoids loading it", () => {
+  api.mockClear();
+  render(
+    <JobsPage
+      currentUser={{ permissions: ["security.jobs.read"] }}
+      search="?alert=automations"
+    />,
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("Источник недоступен");
+  expect(api).not.toHaveBeenCalled();
+});
+
+it("opens the exact alert scope and keeps it through pagination", async () => {
+  api.mockResolvedValue({
+    ...data,
+    more: true,
+    rows: [{ id: "failed-1", status: "failed", kind: "import", progress: 5 }],
+  });
+  const navigate = vi.fn();
+  render(
+    <JobsPage
+      currentUser={{ permissions: ["security.jobs.read", "operations.read"] }}
+      search="?alert=operations"
+      onNavigate={navigate}
+    />,
+  );
+  expect(await screen.findByText("failed-1")).toBeTruthy();
+  expect(api).toHaveBeenLastCalledWith("/api/system/jobs/alerts/operations", {
+    signal: expect.any(AbortSignal),
+  });
+  expect(screen.getByText(/Проблемные операции за сутки/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+  await screen.findByText("Назад");
+  expect(api).toHaveBeenLastCalledWith(
+    "/api/system/jobs/alerts/operations?offset=50",
+    { signal: expect.any(AbortSignal) },
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Снять фильтр" }));
+  expect(navigate).toHaveBeenCalledWith("/jobs?source=operations");
+});
+
 it("pages operations independently from local jobs", async () => {
   api.mockResolvedValue(data);
   render(<JobsPage currentUser={{ permissions: ["operations.read"] }} />);

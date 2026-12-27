@@ -49,6 +49,90 @@ describe("AssetCardsPanel batch builds", () => {
     });
   });
 
+  it("requires confirmation for the selected asset before requesting a rescan", async () => {
+    api.mockImplementation(async (path) => {
+      if (path.startsWith("/api/asset-cards/local?"))
+        return {
+          rows: [
+            {
+              asset_id: "one",
+              display_name: "demo-host",
+              ip_address: "192.0.2.1",
+            },
+          ],
+          total: 1,
+        };
+      if (path.endsWith("/one/refresh-scan"))
+        return {
+          status: "started",
+          postprocess_run_id: "run",
+          postprocess: { status: "completed" },
+        };
+      return { job: null, rows: [] };
+    });
+    renderPanel();
+    const open = await screen.findByRole("button", {
+      name: "Пересканировать актив…",
+    });
+    fireEvent.click(open);
+    expect(screen.getByRole("dialog")).toHaveTextContent("demo-host");
+    expect(screen.getByRole("dialog")).toHaveTextContent("192.0.2.1");
+    fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+    const writes = () =>
+      api.mock.calls.filter(([, opts]) => opts?.method === "POST");
+    expect(writes()).toHaveLength(0);
+    fireEvent.click(open);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Начать пересканирование" }),
+    );
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]).toEqual([
+      "/api/asset-cards/one/refresh-scan",
+      expect.objectContaining({
+        headers: { "X-Idempotency-Key": "batch-test-key" },
+      }),
+    ]);
+  });
+
+  it("distinguishes loading, failed, empty and filtered asset lists and retries", async () => {
+    let reject;
+    const pending = new Promise((_, fail) => {
+      reject = fail;
+    });
+    let reads = 0;
+    api.mockImplementation(async (path) => {
+      if (!path.startsWith("/api/asset-cards/local?"))
+        return { rows: [], job: null };
+      reads++;
+      if (reads === 1) return pending;
+      if (reads === 2 || path.includes("q=missing"))
+        return { rows: [], total: 0 };
+      return {
+        rows: [{ asset_id: "one", display_name: "вернувшийся актив" }],
+        total: 1,
+      };
+    });
+    renderPanel();
+    expect(await screen.findByText("Загружаем карточки…")).toBeVisible();
+    reject(new Error("Недоступен список"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Недоступен список",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+    expect(
+      await screen.findByText("Сохранённых карточек пока нет."),
+    ).toBeVisible();
+    const filter = screen.getByLabelText("Поиск по карточкам");
+    fireEvent.change(filter, { target: { value: "missing" } });
+    fireEvent.keyDown(filter, { key: "Enter" });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Сбросить поиск" }),
+    );
+    expect(await screen.findByText("вернувшийся актив")).toBeVisible();
+    expect(filter).toHaveValue("");
+    expect(api.mock.calls.at(-1)[0]).not.toContain("q=missing");
+  });
+
   it("aborts pending deep-link lookups when the panel is closed", async () => {
     const before = window.location.href;
     try {

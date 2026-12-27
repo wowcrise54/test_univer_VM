@@ -6,6 +6,8 @@ import { assetCardStats } from "./AssetCard.jsx";
 
 export function AssetCardTable({
   cards,
+  loading,
+  hasFeedback,
   cardSort,
   changeCardSort,
   busy,
@@ -15,11 +17,11 @@ export function AssetCardTable({
   canManageAssetCards,
   assetCardJobActive,
   assetRefreshActive,
-  updateLocalCard,
+  onRequestRescan,
   setPendingCardDelete,
 }) {
   return (
-    <table className="asset-card-list-table">
+    <table className="asset-card-list-table action-table">
       <thead>
         <tr>
           <SortableHeader
@@ -68,11 +70,11 @@ export function AssetCardTable({
                     <CopyableId value={row.asset_id} label="ID актива" />
                   </span>
                 </td>
-                <td>
+                <td data-label="IP / FQDN">
                   {[row.ip_address, row.fqdn].filter(Boolean).join(" / ") ||
                     "—"}
                 </td>
-                <td>
+                <td data-label="Платформа">
                   {[row.os_name, row.os_version].filter(Boolean).join(" ") ||
                     "—"}
                   <small className="table-cell-meta">
@@ -107,9 +109,9 @@ export function AssetCardTable({
                             variant="tiny"
                             disabled={assetCardJobActive || assetRefreshActive}
                             busy={busy[`assetCardUpdate:${row.asset_id}`]}
-                            onClick={() => updateLocalCard(row)}
+                            onClick={() => onRequestRescan(row)}
                           >
-                            Обновить
+                            Пересканировать актив…
                           </Button>
                         ) : null}
                         {canManageAssetCards ? (
@@ -128,15 +130,17 @@ export function AssetCardTable({
               </tr>
             );
           })
-        ) : (
+        ) : loading || !hasFeedback ? (
           <tr>
             <td colSpan={5} className="empty-cell">
-              {canBuildAssetCards
-                ? "Соберите карточку или загрузите сохранённые из БД."
-                : "Загрузите сохранённые карточки из БД."}
+              <span role="status">
+                {loading
+                  ? "Загружаем карточки…"
+                  : "Сохранённых карточек пока нет."}
+              </span>
             </td>
           </tr>
-        )}
+        ) : null}
       </tbody>
     </table>
   );

@@ -36,6 +36,7 @@ PASSWORD = "S3cure-Passw0rd!"
 ROUTES: list[tuple[str, str, str, dict | None]] = [
     ("GET", "/api/system/jobs", "/api/system/jobs", None),
     ("GET", "/api/system/jobs/alerts", "/api/system/jobs/alerts", None),
+    ("GET", "/api/system/jobs/alerts/failed", "/api/system/jobs/alerts/failed", None),
     ("GET", "/api/system/status", "/api/system/status", None),
     ("GET", "/api/defaults", "/api/defaults", None),
     ("GET", "/api/operations", "/api/operations", None),
@@ -356,7 +357,24 @@ def test_job_activity(rbac_matrix, monkeypatch):
     assert result["unavailable"]["remote-worker"] == "down"
     assert "automation-worker" not in result["unavailable"]
     assert "private" not in str(result)
+    operations.register_operation("op-ok", kind="import", source_id="public-ok", status="completed")
+    operations.register_operation("op-old", kind="import", source_id="public-old", status="failed")
+    with db.connect() as conn:
+        conn.execute("UPDATE operations SET updated_at=%s WHERE operation_id=%s", ("2020-01-01T00:00:00+00:00", "op-old"))
+    for source in ("operations", "automations"):
+        response = admin.get(f"{alerts}/{source}")
+        assert response.status_code == 200 and "private" not in response.text
+        matching = response.json()
+        assert sum(matching["counts"].values()) == result["counts"][source]
+        assert matching["rows"] and all(row["status"] == "failed" for row in matching["rows"])
+        if source == "operations":
+            assert {row["id"] for row in matching["rows"]} == {"op-monitor"}
+        else:
+            assert matching["rows"][0]["kind"] == "Monitor"
+        assert admin.get(f"{alerts}/{source}?offset=50").json()["rows"] == []
+    assert admin.get(f"{alerts}/other").status_code == 422
     monkeypatch.setattr("app.api.system.effective_permissions", lambda user: {"security.jobs.read"})
     assert set(admin.get(alerts).json()["counts"]) == {"failed", "stalled", "recovering"}
     for source in ("operations", "automations"):
         assert admin.get(path + source).status_code == 403
+        assert admin.get(f"{alerts}/{source}").status_code == 403

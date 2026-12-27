@@ -1,3 +1,14 @@
+.sortable-header__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.asset-card-list-table .sortable-header {
+  white-space: nowrap;
+  gap: 4px;
+}
+
 .sortable-header.is-active {
   color: var(--blue);
 }

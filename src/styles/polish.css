@@ -1,3 +1,49 @@
+.list-feedback,
+.applied-filters {
+  min-width: 0;
+}
+
+.list-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.list-feedback[role="alert"] {
+  color: var(--red);
+}
+.passport-controls,
+.asset-local-header {
+  align-items: end;
+}
+.passport-controls .field,
+.asset-local-header .field {
+  min-width: 0;
+}
+main td.empty-cell {
+  display: table-cell;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.passport-recovery {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: clamp(14px, 3vw, 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.passport-recovery .action-row {
+  margin: 16px 0;
+  align-items: center;
+  gap: 16px;
+}
+.passport-recovery a {
+  color: var(--blue);
+}
+
 /* Final pass: theme-aware tables, panels and navigation. Loaded last. */
 
 /* Tables take the surface of the active theme instead of the browser default. */

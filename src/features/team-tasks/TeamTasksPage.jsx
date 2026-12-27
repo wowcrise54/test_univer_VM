@@ -349,7 +349,7 @@ export function TeamTasksPage({ currentUser, showAlert }) {
           </p>
         ) : null}
         <div className="table-shell team-table-scroll">
-          <table>
+          <table className="action-table">
             <thead>
               <tr>
                 <th scope="col">Задача</th>
@@ -492,13 +492,14 @@ function TeamTaskRow({
             </small>
           ) : null}
         </td>
-        <td>
+        <td data-label="Пресет">
           {task.preset_name}
           {task.preset_is_active === false ? (
             <small className="preset-muted">пресет в архиве</small>
           ) : null}
         </td>
         <td
+          data-label="Цели"
           title={[
             ...groups.map((group) => group.path || group.name),
             ...targets,
@@ -506,8 +507,8 @@ function TeamTaskRow({
         >
           {scope.join(", ") || "—"}
         </td>
-        <td>{task.created_by || "—"}</td>
-        <td>
+        <td data-label="Автор">{task.created_by || "—"}</td>
+        <td data-label="Сканирование">
           <span className={`task-status ${scanActive || (!run && running) ? "is-running" : ""}`}>
             <i aria-hidden="true" />
             {run
@@ -527,7 +528,7 @@ function TeamTaskRow({
                 : "Нет данных MP VM"}
           </small>
         </td>
-        <td>
+        <td data-label="Обработка результатов">
           {postprocess ? (
             <>
               <span>

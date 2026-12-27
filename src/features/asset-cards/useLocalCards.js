@@ -31,7 +31,7 @@ export function useLocalCards(user, search, limit, sort) {
     staleTime: 500,
     refetchOnWindowFocus: false,
   });
-  const { data } = useQuery(
+  const { data, isFetching, error } = useQuery(
     {
       ...options(path),
       placeholderData: (previous, query) =>
@@ -42,8 +42,8 @@ export function useLocalCards(user, search, limit, sort) {
     client,
   );
 
-  function refreshLocalCards(sorting = sort) {
-    const next = listPath(search, limit, sorting);
+  function refreshLocalCards(sorting = sort, query = search) {
+    const next = listPath(query, limit, sorting);
     setPath(next);
     return client.fetchQuery({ ...options(next), staleTime: 0 });
   }
@@ -57,5 +57,12 @@ export function useLocalCards(user, search, limit, sort) {
     }));
   }
 
-  return { cards: data?.rows || [], refreshLocalCards, setCards };
+  return {
+    cards: data?.rows || [],
+    isFetching,
+    error,
+    appliedSearch: new URLSearchParams(path.split("?")[1]).get("q") || "",
+    refreshLocalCards,
+    setCards,
+  };
 }

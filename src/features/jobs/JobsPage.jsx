@@ -7,6 +7,7 @@ import {
   operationStatusLabel,
 } from "../../shared/labels.js";
 import { RemovalChecks } from "./RemovalChecks.jsx";
+import { alertScopes, canReadSource } from "./alertScopes.js";
 import "./jobs.css";
 
 const states = {
@@ -52,7 +53,7 @@ function Activity({ source, rows }) {
   const runs = source === "automations";
   return (
     <div className="jobs-scroll">
-      <table>
+      <table className="action-table">
         <thead>
           <tr>
             <th>{runs ? "Сценарий" : "Операция"}</th>
@@ -67,17 +68,31 @@ function Activity({ source, rows }) {
               <td>
                 {runs ? row.kind : operationKindLabel(row.kind)}
                 {row.dry_run && " · Пробный запуск"}
-                <small>{row.id}</small>
+                <small>
+                  {runs ? (
+                    row.id
+                  ) : (
+                    <a
+                      href={
+                        "/operations?operation=" + encodeURIComponent(row.id)
+                      }
+                    >
+                      {row.id}
+                    </a>
+                  )}
+                </small>
               </td>
-              <td>{activityStatus(row.status)}</td>
-              <td>
+              <td data-label="Состояние">{activityStatus(row.status)}</td>
+              <td data-label={runs ? "Текущий шаг" : "Прогресс"}>
                 {runs
                   ? row.status === "queued"
                     ? "—"
                     : row.current_step + 1
                   : row.progress + "%"}
               </td>
-              <td>{new Date(row.updated_at).toLocaleString("ru-RU")}</td>
+              <td data-label="Обновлено">
+                {new Date(row.updated_at).toLocaleString("ru-RU")}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -86,8 +101,15 @@ function Activity({ source, rows }) {
   );
 }
 
-export function JobsPage({ currentUser }) {
-  const [source, setSource] = useState("local");
+export function JobsPage({ currentUser, search = "", onNavigate }) {
+  const location = new URLSearchParams(search);
+  const category = location.get("alert");
+  const scope = Object.hasOwn(alertScopes, category)
+    ? alertScopes[category]
+    : null;
+  const initialSource = scope?.source || location.get("source") || "local";
+  const [source, setSource] = useState(initialSource);
+  const allowed = canReadSource(currentUser, source);
   const local = source === "local";
   const [state, setState] = useState("");
   const [pages, setPages] = useState([]);
@@ -102,16 +124,19 @@ export function JobsPage({ currentUser }) {
   const refresh = () => setRevision((n) => n + 1);
 
   const params = new URLSearchParams();
-  if (!local) params.set("source", source);
+  if (!local && !scope) params.set("source", source);
   if (state) params.set(local ? "state" : "status", state);
   if (before) params.set(local ? "before" : "offset", before);
-  const url = path + (params.size ? "?" + params : "");
+  const url =
+    path +
+    (scope ? "/alerts/" + category : "") +
+    (params.size ? "?" + params : "");
   const onFailure = (failure) => {
     setData(null);
     setError(failure.message);
   };
   usePolling(
-    `${url}:${revision}`,
+    allowed ? `${url}:${revision}` : null,
     10000,
     async (signal) => {
       try {
@@ -161,27 +186,46 @@ export function JobsPage({ currentUser }) {
   }
 
   const retry = pending?.state === "failed";
+  const showSource = (key) => {
+    if (onNavigate && (scope || key !== source)) {
+      onNavigate(key === "local" ? "/jobs" : "/jobs?source=" + key);
+      return;
+    }
+    setSource(key);
+    navigate("", []);
+  };
+  if (!allowed)
+    return (
+      <section className="panel" role="alert">
+        <p>Источник недоступен. Выберите локальную очередь.</p>
+        <Button onClick={() => showSource("local")}>Локальная очередь</Button>
+      </section>
+    );
   return (
     <section className="panel jobs-panel" aria-label="Фоновые задания">
       <div className="jobs-bar">
-        <h2>Фоновые задания</h2>
+        <h2>{scope?.label || "Очередь и исполнители"}</h2>
         <Button variant="secondary" onClick={refresh}>
           Обновить
         </Button>
       </div>
+      {scope && (
+        <div className="jobs-bar" role="status">
+          <span>{scope.detail}</span>
+          <Button variant="secondary" onClick={() => showSource(source)}>
+            Снять фильтр
+          </Button>
+        </div>
+      )}
       <div className="jobs-bar" role="group" aria-label="Источник">
         {Object.entries(sources).map(
           ([key, title]) =>
-            (key === "local" ||
-              currentUser?.permissions?.includes(key + ".read")) && (
+            canReadSource(currentUser, key) && (
               <Button
                 key={key}
                 aria-pressed={source === key}
                 variant={source === key ? "primary" : "secondary"}
-                onClick={() => {
-                  setSource(key);
-                  navigate("", []);
-                }}
+                onClick={() => showSource(key)}
               >
                 {title}
               </Button>
@@ -234,39 +278,51 @@ export function JobsPage({ currentUser }) {
           {local && currentUser?.permissions?.includes("assets.read") && (
             <RemovalChecks rows={data.removals} />
           )}
-          <div className="jobs-bar" role="group" aria-label="Состояние задания">
-            {Object.entries(
-              local
-                ? { "": "Все", ...states }
-                : {
-                    "": "Все",
-                    ...Object.fromEntries(
-                      [...new Set([...Object.keys(data.counts), state])]
-                        .filter(Boolean)
-                        .map((key) => [key, activityStatus(key)]),
-                    ),
-                  },
-            ).map(([key, label]) => (
-              <Button
-                key={key}
-                variant={state === key ? "primary" : "secondary"}
-                aria-pressed={state === key}
-                onClick={() => navigate(key, [])}
-              >
-                {label}{" "}
-                {key
-                  ? (data.counts[key] ?? 0)
-                  : Object.values(data.counts).reduce((a, b) => a + b, 0)}
-              </Button>
-            ))}
-          </div>
+          {!scope && (
+            <div
+              className="jobs-bar"
+              role="group"
+              aria-label="Состояние задания"
+            >
+              {Object.entries(
+                local
+                  ? { "": "Все", ...states }
+                  : {
+                      "": "Все",
+                      ...Object.fromEntries(
+                        [...new Set([...Object.keys(data.counts), state])]
+                          .filter(Boolean)
+                          .map((key) => [key, activityStatus(key)]),
+                      ),
+                    },
+              ).map(([key, label]) => (
+                <Button
+                  key={key}
+                  variant={state === key ? "primary" : "secondary"}
+                  aria-pressed={state === key}
+                  onClick={() => navigate(key, [])}
+                >
+                  {label}{" "}
+                  {key
+                    ? (data.counts[key] ?? 0)
+                    : Object.values(data.counts).reduce((a, b) => a + b, 0)}
+                </Button>
+              ))}
+            </div>
+          )}
           {data.rows.length === 0 ? (
-            <p>{local ? "Заданий нет" : "Записей нет"}</p>
+            <p>
+              {scope
+                ? "Сейчас нет записей по этому условию."
+                : local
+                  ? "Заданий нет"
+                  : "Записей нет"}
+            </p>
           ) : !local ? (
             <Activity source={source} rows={data.rows} />
           ) : (
             <div className="jobs-scroll">
-              <table>
+              <table className="action-table">
                 <thead>
                   <tr>
                     <th>Задание</th>
@@ -291,14 +347,14 @@ export function JobsPage({ currentUser }) {
                             <small>Зависит от №{row.depends_on}</small>
                           )}
                         </td>
-                        <td>
+                        <td data-label="Состояние">
                           {row.phase === "waiting_for_batches"
                             ? "Ожидает завершения пакетов"
                             : states[row.state]}
                           {row.expired && <small>Ожидает восстановления</small>}
                           {row.last_error && <small>{row.last_error}</small>}
                         </td>
-                        <td>
+                        <td data-label="Прогресс">
                           <progress
                             aria-label={"Прогресс №" + row.id}
                             max="100"
@@ -306,8 +362,8 @@ export function JobsPage({ currentUser }) {
                           />{" "}
                           {row.progress}%
                         </td>
-                        <td>{row.attempts}</td>
-                        <td>
+                        <td data-label="Попытки">{row.attempts}</td>
+                        <td data-label="Время">
                           {date ? (
                             <>
                               {row.finished_at ? "Окончание" : "Запуск от"}

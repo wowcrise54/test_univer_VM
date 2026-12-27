@@ -107,6 +107,7 @@ describe("task workspace", () => {
   it("selects a row without loading task results or opening its editor", async () => {
     renderTasks();
     await screen.findByRole("button", { name: /Все задачи/ });
+    expect(screen.getByText("2 задачи")).toBeVisible();
     const row = screen.getByText("Night audit").closest("tr");
     fireEvent.click(row);
     expect(row).toHaveAttribute("aria-selected", "true");
@@ -117,6 +118,17 @@ describe("task workspace", () => {
     expect(api.mock.calls.map(([path]) => path)).toEqual([
       "/api/scanner-task-folders",
     ]);
+  });
+
+  it("keeps keyboard selection in the row separate from its move checkbox", async () => {
+    renderTasks();
+    const check = await screen.findByRole("checkbox", { name: /Night audit/ });
+    const row = check.closest("tr");
+    expect(fireEvent.keyDown(check, { key: " " })).toBe(true);
+    expect(row).toHaveAttribute("aria-selected", "false");
+    fireEvent.keyDown(row, { key: "Enter" });
+    expect(row).toHaveAttribute("aria-selected", "true");
+    expect(check).not.toBeChecked();
   });
 
   it("opens run history on double click and fetches jobs for the selected run", async () => {

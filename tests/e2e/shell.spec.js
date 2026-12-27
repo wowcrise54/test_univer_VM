@@ -605,12 +605,20 @@ test("running passport progress and asset vulnerability rows use dark surfaces",
       route.fulfill({ json: { rows: [card], total: 1 } }),
     "/api/asset-cards/dark-asset/summary": (route) =>
       route.fulfill({ json: card }),
+    "/api/vulnerability-passports/nested": (route) =>
+      route.fulfill({
+        json: {
+          passport: { internal_id: "nested", name: "Паспорт ядра" },
+          raw: { name: "Паспорт ядра" },
+        },
+      }),
     "/api/asset-cards/dark-asset/vulnerabilities/findings": (route) =>
       route.fulfill({
         json: {
           rows: [
             {
               vulnerability_instance_id: "finding-dark",
+              passport_ids: ["nested"],
               name: "Уязвимость CVE-2025-10263",
               cve_name: "CVE-2025-10263",
               cvss_score: 7.5,
@@ -687,6 +695,36 @@ test("running passport progress and asset vulnerability rows use dark surfaces",
     path: "output/playwright/asset-vulnerabilities-dark.png",
     fullPage: true,
   });
+  const cve = page.getByRole("button", { name: "CVE-2025-10263", exact: true });
+  await page.setViewportSize({ width: 360, height: 800 });
+  const findings = page.locator(".asset-vulnerability-table-shell").first();
+  await expect
+    .poll(() => findings.evaluate((el) => el.scrollWidth - el.clientWidth), {
+      timeout: 2500,
+    })
+    .toBeLessThanOrEqual(1);
+  const cvBox = await cve.boundingBox();
+  expect(cvBox.x + cvBox.width).toBeLessThanOrEqual(360);
+  await cve.click();
+  await expect(
+    page.getByRole("button", { name: "Назад к активу" }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(cve).toBeFocused();
+  await expect(
+    page.getByRole("dialog", { name: "Карточка актива" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Открыть", exact: true }),
+  ).toBeFocused();
+  const input = page.getByPlaceholder("IP, FQDN, имя хоста или ОС");
+  await input.fill("dark-asset");
+  await expect(input).toHaveValue("dark-asset");
+  expect(await page.evaluate(() => document.body.style.overflow)).not.toBe(
+    "hidden",
+  );
 });
 
 function defaultApiResponse(path) {
@@ -991,6 +1029,19 @@ test("VM Management launches and tracks a controlled scan workflow", async ({
   await expect(
     dialog.getByRole("button", { name: "Остановить" }),
   ).toBeVisible();
+  const close = dialog.getByRole("button", { name: "Закрыть" });
+  await expect(close).toBeFocused({ timeout: 3000 });
+  await page.keyboard.press("Shift+Tab");
+  await expect(
+    dialog.getByRole("button", { name: "Остановить" }),
+  ).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(close).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(await page.evaluate(() => document.querySelector("#root").inert)).toBe(
+    false,
+  );
 });
 
 test("remediation lifecycle reaches scan-confirmed resolution", async ({
@@ -1074,7 +1125,7 @@ test.describe("mobile shell", () => {
     // The active secondary page lives in the "Ещё" dropdown, which stays shut
     // until opened and must then fit inside the phone viewport.
     const more = page.locator(".nav-more > summary");
-    await more.scrollIntoViewIfNeeded();
+    await expect(more).toBeInViewport({ ratio: 1 });
     await more.click();
     const activeItem = page.locator('.nav-more__panel a[aria-current="page"]');
     await expect(activeItem).toBeVisible();
@@ -1213,6 +1264,56 @@ test.describe("risk history states", () => {
   });
 });
 
+test("task search selects the linked row and browser history restores it", async ({
+  page,
+}) => {
+  const task = (id) => ({ mp_task_id: id, name: "Task " + id, status: "idle" });
+  await installApiMock(page, {
+    "/api/scanner-tasks": (route) =>
+      route.fulfill({ json: [task("alpha"), task("beta")] }),
+    "/api/scanner-task-folders": (route) =>
+      route.fulfill({
+        json: {
+          rows: [{ folder_id: "folder-1", name: "Linux", task_ids: ["alpha"] }],
+        },
+      }),
+    "/api/search": (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            {
+              type: "task",
+              id: "alpha",
+              title: "Task alpha",
+              href: "/tasks?task=alpha",
+            },
+          ],
+        },
+      }),
+  });
+  await page.goto("/tasks");
+  await page.getByText("Task beta", { exact: true }).click();
+  const info = page.locator(".task-inspector");
+  await expect(info).toContainText("Task beta");
+  await page.getByLabel("Глобальный поиск").fill("alpha");
+  await page.locator(".global-search__item").click();
+  await expect(page).toHaveURL(/tasks\?task=alpha$/);
+  await expect(info).toContainText("Task alpha", { timeout: 3000 });
+  await expect(page.locator("tr[aria-selected=true]")).toContainText(
+    "Task alpha",
+  );
+  await expect(page.locator(".task-workspace-table")).not.toContainText(
+    "Task beta",
+  );
+  await page.goBack();
+  await expect(info).toContainText("Task beta");
+  await page.goForward();
+  await expect(info).toContainText("Task alpha");
+  await page.goto("/tasks?task=gone");
+  await expect(info).toContainText("Задача не найдена");
+  await expect(info.getByRole("button", { name: "Запустить" })).toHaveCount(0);
+});
+
 test("task selection, results, and a new task are separate actions", async ({
   page,
 }) => {
@@ -1275,6 +1376,15 @@ test("task selection, results, and a new task are separate actions", async ({
   });
   await page.goto("/tasks");
   await page.getByText("Audit alpha", { exact: true }).first().click();
+  const move = page.getByRole("checkbox", {
+    name: /Выбрать Audit alpha для перемещения/,
+  });
+  await move.focus();
+  await page.keyboard.press("Space");
+  await expect(move).toBeChecked({ timeout: 3000 });
+  await expect(page.getByText("Выбрано: 1")).toBeVisible();
+  await page.keyboard.press("Space");
+  await expect(move).not.toBeChecked();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(
     page.getByRole("heading", { name: "Audit alpha", exact: true }),
@@ -1362,6 +1472,54 @@ test("operation diagnostics shows a download failure and permits a retry", async
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe("operation-diagnostics.zip");
   expect(await download.failure()).toBeNull();
+});
+
+test("applied filters, results and host drilldown are readable on phones", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const item = {
+    selector: "id:v-1",
+    name: "Тестовая запись",
+    severity: "high",
+    affected_hosts: 1,
+    findings: 1,
+    passports: [{ internal_id: "p" }],
+  };
+  await installApiMock(page, {
+    "/api/vulnerabilities": (r) =>
+      r.fulfill({ json: { rows: [item], total: 1 } }),
+    "/api/vulnerabilities/hosts": (r) =>
+      r.fulfill({
+        json: {
+          rows: [
+            { asset_id: "host-1", display_name: "Test host", finding_count: 1 },
+          ],
+          total: 1,
+        },
+      }),
+  });
+  await page.goto("/vulnerabilities?severity=high&applied=1");
+  const row = page.getByRole("button", {
+    name: /Показать хосты с уязвимостью Тестовая запись/,
+  });
+  await row.waitFor();
+  await page.locator(".vulnerability-row-details summary").click();
+  await row.click();
+  await expect(page.getByText("Test host", { exact: true })).toBeVisible();
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    for (const table of await page
+      .locator(".vulnerability-table-shell")
+      .all()) {
+      expect(
+        await table.evaluate((el) => el.scrollWidth - el.clientWidth),
+      ).toBeLessThanOrEqual(1);
+    }
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(width + 1);
+  }
 });
 
 test("vulnerability results wait for applied asset selection", async ({

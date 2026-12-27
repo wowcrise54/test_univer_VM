@@ -2,7 +2,7 @@ import React, { useMemo } from "react";
 import { createPortal } from "react-dom";
 import { formatCount } from "../../shared/format.js";
 import { severityLabel } from "../../shared/labels.js";
-import { Button, useDialogAccessibility } from "../../shared/ui.jsx";
+import { Button, CopyableId, useDialogAccessibility } from "../../shared/ui.jsx";
 import { firstFilled } from "../../shared/values.js";
 
 const EMPTY_PASSPORT_DETAIL = {};
@@ -43,9 +43,48 @@ export function PassportModal({
     : createPortal(modal, document.body);
 }
 
-export function PassportCard({ row, detail, loading }) {
+export function PassportCard({ row, detail, loading, error, onRetry, currentUser }) {
   const raw = detail || row?.raw_detail || row?.raw_record || EMPTY_PASSPORT_DETAIL;
   const model = useMemo(() => buildPassportModel(row, raw), [row, raw]);
+  const permissions = currentUser?.permissions || [];
+  const canConnect =
+    permissions.includes("connection.read") && permissions.includes("connection.manage");
+
+  if (error) {
+    return (
+      <div className="passport-recovery">
+        <div className="passport-load-error" role="alert">
+          <strong>Детали не загружены</strong>
+          <p>{error.operatorMessage || error.message}</p>
+        </div>
+        <div className="action-row">
+          <Button onClick={onRetry} busy={loading}>Повторить загрузку</Button>
+          {error.context?.requires_connection && canConnect && (
+            <a href="/connection" target="_blank" rel="noopener noreferrer">
+              Настроить подключение
+            </a>
+          )}
+          {error.traceId && (
+            <CopyableId label="код диагностики" value={error.traceId} />
+          )}
+        </div>
+        <PassportSection title="Известные данные">
+          <KeyValue label="Название" value={model.title} />
+          <KeyValue label="ID паспорта" value={row?.internal_id} />
+          <KeyValue label="Внешний ID" value={row?.external_id} />
+          {model.cves.length > 0 && (
+            <KeyValue
+              label="CVE"
+              value={model.cves.map((item) => item.display_name).filter(Boolean).join(", ")}
+            />
+          )}
+        </PassportSection>
+      </div>
+    );
+  }
+  if (loading && !detail && !row?.raw_detail) {
+    return <p className="passport-placeholder" role="status">Загружаем детали паспорта…</p>;
+  }
 
   if (!row && !detail) {
     return (

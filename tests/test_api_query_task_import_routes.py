@@ -262,7 +262,7 @@ def test_pdql_export_maps_remote_failures(client, mpvm, tmp_path):
 def test_csv_imports(client, tmp_path):
     with patch("app.repositories.imports.csv_import.import_csv_text", return_value={"run_id": 1}) as imported:
         assert client.post("/api/import/csv-text", json={"csv_text": "a;b"}).json() == {"run_id": 1}
-        upload = client.post("/api/import/csv-file", files={"file": ("hosts.csv", io.BytesIO("a;b\n".encode()), "text/csv")})
+        upload = client.post("/api/import/csv-file", files={"file": ("hosts.csv", io.BytesIO(b"a;b\n"), "text/csv")})
     assert upload.json() == {"run_id": 1}
     assert imported.call_args.kwargs["source"] == "uploaded_csv" and imported.call_args.kwargs["csv_filename"] == "hosts.csv"
 
@@ -390,3 +390,22 @@ def test_error_component_and_operator_messages(path, component):
     assert operator_error_message(422, component, "m").startswith("Проверьте")
     assert operator_error_message(500, component, "boom") == "boom"
     assert component in operator_error_message(500, component, "")
+
+
+def test_reconnection_is_not_reported_as_a_running_operation_conflict():
+    import json
+
+    from starlette.requests import Request
+
+    from app.api.middleware import structured_http_error
+    from app.services.personal_sessions import ReconnectRequired
+
+    request = Request({"type": "http", "path": "/api/vulnerability-passports/demo", "headers": []})
+    request.state.trace_id = "demo-trace"
+    response = structured_http_error(request, ReconnectRequired())
+    detail = json.loads(bytes(response.body))["detail"]
+    assert response.status_code == 409
+    assert detail["code"] == "HTTP_409"
+    assert "подключение к MP VM" in detail["operator_message"]
+    assert detail["context"]["requires_connection"] is True
+    assert detail["trace_id"] == "demo-trace"

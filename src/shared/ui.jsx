@@ -7,6 +7,7 @@ const FOCUSABLE_SELECTOR = [
   "input:not([disabled])",
   "select:not([disabled])",
   "textarea:not([disabled])",
+  "details > summary",
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
@@ -16,6 +17,49 @@ function topLevelElement(element) {
     current = current.parentElement;
   }
   return current;
+}
+
+// Each modal is portalled to the body. Keep one snapshot of the page, even
+// when navigating away unmounts multiple dialogs in parent-first order.
+const dialogs = [];
+const background = new Map();
+let originalOverflow = "";
+
+function syncDialogBackground() {
+  const top = dialogs.at(-1);
+  const modalRoot = top && topLevelElement(top);
+  for (const [element, state] of background) {
+    if (top && element !== modalRoot && element.isConnected) continue;
+    element.inert = state.inert;
+    if (state.ariaHidden === null) element.removeAttribute("aria-hidden");
+    else element.setAttribute("aria-hidden", state.ariaHidden);
+    background.delete(element);
+  }
+  document.body.style.overflow = top ? "hidden" : originalOverflow;
+  if (!top) return;
+  for (const element of document.body.children) {
+    if (element === modalRoot || background.has(element)) continue;
+    background.set(element, {
+      inert: Boolean(element.inert),
+      ariaHidden: element.getAttribute("aria-hidden"),
+    });
+    element.inert = true;
+    element.setAttribute("aria-hidden", "true");
+  }
+}
+
+function dialogControls(dialog) {
+  return Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (node) =>
+      node.tabIndex >= 0 &&
+      !node.matches(":disabled") &&
+      !node.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      !node.matches(
+        "details:not([open]) > :not(summary), details:not([open]) > :not(summary) *",
+      ) &&
+      window.getComputedStyle(node).visibility !== "hidden" &&
+      window.getComputedStyle(node).display !== "none",
+  );
 }
 
 export function useDialogAccessibility(open, onClose, restoreFocusTo = null) {
@@ -36,39 +80,30 @@ export function useDialogAccessibility(open, onClose, restoreFocusTo = null) {
       typeof restoreFocusTo === "function"
         ? restoreFocusTo()
         : restoreFocusTo?.current || restoreFocusTo;
-    const previousOverflow = document.body.style.overflow;
-    const modalRoot = topLevelElement(dialog);
-    const background = Array.from(document.body.children)
-      .filter((element) => element !== modalRoot)
-      .map((element) => ({
-        element,
-        inert: Boolean(element.inert),
-        ariaHidden: element.getAttribute("aria-hidden"),
-      }));
-
-    document.body.style.overflow = "hidden";
-    background.forEach(({ element }) => {
-      element.inert = true;
-      element.setAttribute("aria-hidden", "true");
-    });
+    if (!dialogs.length) originalOverflow = document.body.style.overflow;
+    dialogs.push(dialog);
+    syncDialogBackground();
 
     const focusFirst = () => {
+      if (dialogs.at(-1) !== dialog || dialog.contains(document.activeElement))
+        return;
       const target =
         dialog.querySelector("[autofocus]") ||
-        dialog.querySelector(FOCUSABLE_SELECTOR) ||
+        dialogControls(dialog)[0] ||
         dialog;
       target.focus({ preventScroll: true });
     };
     const frame = window.requestAnimationFrame(focusFirst);
 
     const onKeyDown = (event) => {
+      if (dialogs.at(-1) !== dialog || event.defaultPrevented) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        closeRef.current?.();
+        if (!event.repeat) closeRef.current?.();
         return;
       }
       if (event.key !== "Tab") return;
-      const focusable = Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR));
+      const focusable = dialogControls(dialog);
       if (!focusable.length) {
         event.preventDefault();
         dialog.focus();
@@ -76,7 +111,10 @@ export function useDialogAccessibility(open, onClose, restoreFocusTo = null) {
       }
       const first = focusable[0];
       const last = focusable.at(-1);
-      if (event.shiftKey && document.activeElement === first) {
+      if (!focusable.includes(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && document.activeElement === last) {
@@ -89,17 +127,21 @@ export function useDialogAccessibility(open, onClose, restoreFocusTo = null) {
     return () => {
       window.cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown);
-      document.body.style.overflow = previousOverflow;
-      background.forEach(({ element, inert, ariaHidden }) => {
-        element.inert = inert;
-        if (ariaHidden === null) element.removeAttribute("aria-hidden");
-        else element.setAttribute("aria-hidden", ariaHidden);
-      });
+      const wasTop = dialogs.at(-1) === dialog;
+      dialogs.splice(dialogs.indexOf(dialog), 1);
+      syncDialogBackground();
+      if (!wasTop) return;
       const focusTarget =
         requestedRestore instanceof HTMLElement && requestedRestore.isConnected
           ? requestedRestore
           : previousFocus;
-      if (focusTarget instanceof HTMLElement && focusTarget.isConnected) {
+      const parent = dialogs.at(-1);
+      if (parent && !parent.contains(focusTarget)) {
+        (dialogControls(parent)[0] || parent).focus({ preventScroll: true });
+      } else if (
+        focusTarget instanceof HTMLElement &&
+        focusTarget.isConnected
+      ) {
         focusTarget.focus({ preventScroll: true });
       }
     };
@@ -260,21 +302,51 @@ export function ActionMenu({
 }) {
   const [open, setOpen] = useState(false);
   const summaryRef = useRef(null);
+  const menuRef = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const dismissOutside = (event) => {
+      if (!menuRef.current?.contains(event.target)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+    };
+  }, [open]);
+  function dismiss() {
+    setOpen(false);
+    summaryRef.current?.focus({ preventScroll: true });
+  }
 
   return (
     <details
+      ref={menuRef}
       className={`action-menu action-menu--${align} ${className}`.trim()}
       open={open}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onKeyDown={(event) => {
+        if (open && event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          dismiss();
+        }
+      }}
     >
-      <summary ref={summaryRef}>{label}</summary>
+      <summary
+        ref={summaryRef}
+        onClick={(event) => {
+          event.preventDefault();
+          setOpen((value) => !value);
+        }}
+      >
+        {label}
+      </summary>
       <div
         className="action-menu__content"
         onClick={(event) => {
           if (!event.target.closest("button, a")) return;
-          event.currentTarget.closest("details")?.removeAttribute("open");
-          setOpen(false);
-          summaryRef.current?.focus({ preventScroll: true });
+          dismiss();
         }}
       >
         {children}
@@ -289,6 +361,7 @@ export function ConfirmDialog({
   description,
   impact = [],
   confirmLabel = "Подтвердить",
+  confirmDisabled = false,
   requireText = "",
   requireHint = "для подтверждения",
   busy,
@@ -349,7 +422,7 @@ export function ConfirmDialog({
           </Button>
           <Button
             variant="danger"
-            disabled={!allowed}
+            disabled={!allowed || confirmDisabled}
             busy={busy}
             onClick={onConfirm}
           >
