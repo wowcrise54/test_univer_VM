@@ -12,7 +12,7 @@ alembic==1.16.5
 SQLAlchemy==2.0.41
 croniter==6.0.0
 openpyxl==3.1.5
-reportlab==4.4.4
+typst==0.15.2
 ldap3==2.9.1
 opentelemetry-sdk==1.46.1
 opentelemetry-exporter-otlp-proto-http==1.46.1

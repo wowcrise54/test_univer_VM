@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from io import BytesIO
 
@@ -59,3 +60,58 @@ def test_pdf_report_is_readable_and_contains_sections():
     assert "Отчет по критическим уязвимостям" in text
     assert "Не соответствует требованиям по свежести" in text
     assert "Критическая уязвимость" in text
+    assert "внешний (10.255.0.0/16)" in text
+    assert "2026-08-25" in text
+    assert "Активов с критическими уязвимостями" in text
+    assert "asset-2" in text
+    assert all(page.mediabox.width > page.mediabox.height for page in reader.pages)
+
+
+def test_pdf_repeats_headers_and_preserves_literal_values_across_pages():
+    dataset = _dataset()
+    name = "Проверка #pagebreak() [текст] <данные> & ответ"
+    findings = tuple(
+        {**dataset.findings[0], "cve": None, "vulnerability_id": f"VULN-{i:03}", "vulnerability_name": name}
+        for i in range(100)
+    )
+    stale = tuple(
+        {**dataset.stale_assets[0], "asset_id": f"STALE-{i:03}", "scan_at": None, "age_days": None}
+        for i in range(100)
+    )
+    report = replace(dataset, findings=findings, stale_assets=stale)
+    reader = PdfReader(BytesIO(render_compliance_pdf(report)))
+    pages = [page.extract_text() or "" for page in reader.pages]
+    split = next(i for i, page in enumerate(pages) if "Не соответствует требованиям по свежести" in page)
+    assert split > 1
+    assert len(pages) - split > 1
+    assert all("CVE/ID" in page and "CVSS" in page for page in pages[:split])
+    assert all("Категория" in page and "Причина" in page for page in pages[split:])
+    text = "\n".join(pages)
+    assert text.count(name) == len(findings)
+    assert "None" not in text
+    for i in range(100):
+        assert text.count(f"VULN-{i:03}") == 1
+        assert text.count(f"STALE-{i:03}") == 1
+
+
+def test_pdf_wraps_long_unbroken_names_without_losing_characters():
+    dataset = _dataset()
+    name = "W" * 128
+    finding = {**dataset.findings[0], "vulnerability_name": name}
+    report = replace(dataset, findings=(finding,))
+    text = PdfReader(BytesIO(render_compliance_pdf(report))).pages[0].extract_text()
+    lines = [line.count("W") for line in text.splitlines() if "W" in line]
+    assert sum(lines) == len(name)
+    assert len(lines) >= 4
+    assert name in "".join(text.split())
+    assert "9.8" in text
+
+
+def test_empty_pdf_keeps_both_tables_and_organization_scope():
+    report = replace(_dataset(), scope="organization", findings=(), stale_assets=())
+    reader = PdfReader(BytesIO(render_compliance_pdf(report)))
+    assert len(reader.pages) == 2
+    first, second = (page.extract_text() or "" for page in reader.pages)
+    assert "пользовательские устройства и серверы организации" in first
+    assert "Критические уязвимости" in first and "CVE/ID" in first
+    assert "Не соответствует требованиям по свежести" in second and "Причина" in second
