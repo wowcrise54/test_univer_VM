@@ -18,59 +18,77 @@ from . import remediation_batches
 Row = dict[str, Any]
 MAX_ATTEMPTS = 5
 
+# The counters and their drill-downs must use the same predicates, before
+# pagination. Only fixed SQL fragments are selected here.
+_JOB_ALERTS = {
+    "failed": "state='failed' AND finished_at>=now()-interval '24 hours'",
+    "stalled": "state='running' AND lease_until<=now()",
+    "recovering": """state IN ('queued','running')
+        AND ((state='queued' AND attempts>0) OR (lease_until>now() AND attempts>1))
+        AND errors->-1->>'error'='lease_expired'""",
+}
+_ACTIVITY_ALERTS = {
+    "operations": ["failed", "interrupted", "completed_with_errors", "needs_attention"],
+    "automations": ["failed", "warning", "completed_with_warnings"],
+}
+
 
 def alert_counts(*, operations: bool, automations: bool, since: str) -> Row:
     with connect() as conn:
-        counts = conn.execute("""
-            SELECT count(*) FILTER (WHERE state='failed') AS failed,
-                   count(*) FILTER (WHERE state='running' AND lease_until<=now()) AS stalled,
-                   count(*) FILTER (WHERE state IN ('queued','running')
-                       AND ((state='queued' AND attempts>0) OR (lease_until>now() AND attempts>1))
-                       AND errors->-1->>'error'='lease_expired') AS recovering
+        counts = conn.execute(f"""
+            SELECT count(*) FILTER (WHERE {_JOB_ALERTS["failed"]}) AS failed,
+                   count(*) FILTER (WHERE {_JOB_ALERTS["stalled"]}) AS stalled,
+                   count(*) FILTER (WHERE {_JOB_ALERTS["recovering"]}) AS recovering
             FROM runtime_jobs
-            WHERE state IN ('queued','running') OR (state='failed' AND finished_at>=now()-interval '24 hours')
+            WHERE state IN ('queued','running') OR ({_JOB_ALERTS["failed"]})
         """).fetchone()
         assert counts is not None
         if operations:
             row = conn.execute("""
                 SELECT count(*) AS total FROM operations WHERE cleared_at IS NULL AND updated_at >= %s
-                AND status IN ('failed','interrupted','completed_with_errors','needs_attention')
-            """, (since,)).fetchone()
+                AND status = ANY(%s::text[])
+            """, (since, _ACTIVITY_ALERTS["operations"])).fetchone()
             assert row is not None
             counts["operations"] = row["total"]
         if automations:
             row = conn.execute("""
                 SELECT count(*) AS total FROM automation_runs WHERE updated_at >= %s
-                AND status IN ('failed','warning','completed_with_warnings')
-            """, (since,)).fetchone()
+                AND status = ANY(%s::text[])
+            """, (since, _ACTIVITY_ALERTS["automations"])).fetchone()
             assert row is not None
             counts["automations"] = row["total"]
         return counts
 
 
-def activity(source: str, status: str | None, offset: int) -> Row:
+def activity(source: str, status: str | None, offset: int, *, alert_since: str | None = None) -> Row:
+    alert_filter = "AND updated_at >= %s AND status = ANY(%s::text[])" if alert_since else ""
+    params = (alert_since, _ACTIVITY_ALERTS[source]) if alert_since else ()
     with connect() as conn:
         if source == "operations":
-            counts = conn.execute("""
-                SELECT status, count(*) AS total FROM operations WHERE cleared_at IS NULL GROUP BY status
-            """).fetchall()
-            rows = conn.execute("""
+            counts = conn.execute(f"""
+                SELECT status, count(*) AS total FROM operations WHERE cleared_at IS NULL {alert_filter} GROUP BY status
+            """, params).fetchall()
+            rows = conn.execute(f"""
                 SELECT operation_id AS id, kind, status, progress_percent AS progress, updated_at
-                FROM operations WHERE cleared_at IS NULL AND (%s::text IS NULL OR status=%s)
+                FROM operations WHERE cleared_at IS NULL {alert_filter} AND (%s::text IS NULL OR status=%s)
                 ORDER BY created_at DESC, operation_id DESC LIMIT 51 OFFSET %s
-            """, (status, status, offset)).fetchall()
+            """, (*params, status, status, offset)).fetchall()
         else:
-            counts = conn.execute("SELECT status, count(*) AS total FROM automation_runs GROUP BY status").fetchall()
-            rows = conn.execute("""
+            counts = conn.execute(f"""
+                SELECT status, count(*) AS total FROM automation_runs WHERE TRUE {alert_filter} GROUP BY status
+            """, params).fetchall()
+            rows = conn.execute(f"""
                 SELECT a.run_id AS id, r.name AS kind, a.status, a.current_step, a.dry_run, a.updated_at
-                FROM automation_runs a JOIN automation_runbooks r USING (runbook_id)
-                WHERE %s::text IS NULL OR a.status=%s
+                FROM (SELECT * FROM automation_runs WHERE TRUE {alert_filter}) a
+                JOIN automation_runbooks r USING (runbook_id)
+                WHERE (%s::text IS NULL OR a.status=%s)
                 ORDER BY a.created_at DESC, a.run_id DESC LIMIT 51 OFFSET %s
-            """, (status, status, offset)).fetchall()
+            """, (*params, status, status, offset)).fetchall()
     return {"counts": {r["status"]: r["total"] for r in counts}, "rows": rows[:50], "more": len(rows) > 50}
 
 
-def dashboard(state: str | None, before: int | None) -> Row:
+def dashboard(state: str | None, before: int | None, *, alert: str | None = None) -> Row:
+    condition = _JOB_ALERTS[alert] if alert else "TRUE"
     with connect() as conn:
         lag = conn.execute("""
             SELECT count(*) AS pending, coalesce(extract(epoch FROM now()-min(created_at)),0)::bigint AS oldest_seconds,
@@ -80,8 +98,8 @@ def dashboard(state: str | None, before: int | None) -> Row:
                     AND lease_until<=now()) AS expired_scans
             FROM runtime_outbox WHERE dispatched_at IS NULL
         """).fetchone()
-        counts = conn.execute("SELECT state,count(*) AS total FROM runtime_jobs GROUP BY state").fetchall()
-        rows = conn.execute("""
+        counts = conn.execute(f"SELECT state,count(*) AS total FROM runtime_jobs WHERE {condition} GROUP BY state").fetchall()
+        rows = conn.execute(f"""
             SELECT id,kind,state,attempts,progress,finished_at,depends_on,
                    CASE WHEN kind='remediation_batch' THEN (payload->>'parent')::bigint END AS parent_id,
                    CASE WHEN kind='remediation' AND state='queued' AND payload ? 'planned'
@@ -96,7 +114,7 @@ def dashboard(state: str | None, before: int | None) -> Row:
                        WHEN 'batch_failed' THEN 'Часть пакетов не обработана'
                        ELSE CASE WHEN jsonb_array_length(errors)>0 THEN 'Ошибка обработки' END
                    END END AS last_error
-            FROM runtime_jobs WHERE (%s::text IS NULL OR state=%s) AND (%s::bigint IS NULL OR id<%s)
+            FROM runtime_jobs WHERE {condition} AND (%s::text IS NULL OR state=%s) AND (%s::bigint IS NULL OR id<%s)
             ORDER BY id DESC LIMIT 51
         """, (state, state, before, before)).fetchall()
     return {"outbox": lag, "counts": {r["state"]: r["total"] for r in counts}, "rows": rows[:50], "more": len(rows) > 50}

@@ -86,6 +86,7 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], str] = {
     ("GET", "/api/system/status"): "system.read",
     ("GET", "/api/system/jobs"): "security.jobs.read",
     ("GET", "/api/system/jobs/alerts"): "security.jobs.read",
+    ("GET", "/api/system/jobs/alerts/{category}"): "security.jobs.read",
     ("POST", "/api/system/jobs/{job_id}/{action}"): "security.jobs.manage",
     ("GET", "/api/vm/overview"): "operations.read",
     ("GET", "/api/vm/workflows"): "operations.read",

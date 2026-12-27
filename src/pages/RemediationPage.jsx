@@ -212,7 +212,7 @@ export function RemediationPage({ showAlert }) {
       {overviewError ? <div className="inline-error">{overviewError}</div> : null}
       {error ? <div className="inline-error">{error}</div> : null}
       <div className="table-shell">
-        <table>
+        <table className="action-table remediation-cases">
           <thead>
             <tr>
               <th></th>
@@ -260,7 +260,7 @@ export function RemediationPage({ showAlert }) {
                     </button>
                     <small>{item.title}</small>
                   </td>
-                  <td>
+                  <td data-label="Актив">
                     {item.display_name || item.asset_id}
                     <small>{item.ip_address || item.fqdn}</small>
                   </td>
@@ -269,9 +269,9 @@ export function RemediationPage({ showAlert }) {
                       {severityLabel(item.severity)}
                     </span>
                   </td>
-                  <td>{REMEDIATION_STATUS_LABELS[item.status]}</td>
-                  <td>{item.assignee || "—"}</td>
-                  <td>
+                  <td data-label="Статус">{REMEDIATION_STATUS_LABELS[item.status]}</td>
+                  <td data-label="Ответственный">{item.assignee || "—"}</td>
+                  <td data-label="Срок">
                     {formatDate(item.due_at)}
                     {item.overdue ? (
                       <small className="danger-text">Просрочено</small>

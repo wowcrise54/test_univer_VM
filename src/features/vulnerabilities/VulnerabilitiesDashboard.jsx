@@ -10,7 +10,10 @@ import { Button, Disclosure, Panel } from "../../shared/ui.jsx";
 import { useVulnerabilityDashboard } from "./useVulnerabilityDashboard.js";
 import { ComplianceDashboard } from "./ComplianceDashboard.jsx";
 import { ResolutionStats } from "./ResolutionStats.jsx";
-import { VulnerabilityFilters } from "./VulnerabilityFilters.jsx";
+import {
+  AppliedFilters,
+  VulnerabilityFilters,
+} from "./VulnerabilityFilters.jsx";
 import {
   DashboardContext,
   KpiGrid,
@@ -50,7 +53,10 @@ const DEFAULT_HOST_SORT = { key: "severity", direction: "asc" };
 export function VulnerabilitiesDashboard({
   currentUser,
   mode = "vulnerabilities",
-  onNavigate = (path) => window.location.assign(path),
+  onNavigate = (path, options) =>
+    options?.preservePage
+      ? window.history.pushState({}, "", path)
+      : window.location.assign(path),
   showAlert = () => {},
 }) {
   const queryClient = useQueryClient();
@@ -78,7 +84,10 @@ export function VulnerabilitiesDashboard({
       : new URLSearchParams(window.location.search).get("finding"),
   );
   const [applied, setApplied] = useState(
-    Boolean(target && draftFilters.asset_id),
+    () =>
+      Boolean(target && draftFilters.asset_id) ||
+      (!isDashboards &&
+        new URLSearchParams(window.location.search).get("applied") === "1"),
   );
   const [selectionRevision, setSelectionRevision] = useState(0);
   const [filters, setFilters] = useState(
@@ -97,6 +106,7 @@ export function VulnerabilitiesDashboard({
   const [passportDetail, setPassportDetail] = useState(null);
   const [passportLoading, setPassportLoading] = useState(false);
   const [passportError, setPassportError] = useState(null);
+  const passportRequest = useRef(0);
   const [hostFinding, setHostFinding] = useState(null);
   const [targetError, setTargetError] = useState("");
   useEffect(() => {
@@ -188,7 +198,7 @@ export function VulnerabilitiesDashboard({
       severity: nextFilters.severity || "",
       source: nextFilters.source || "",
       has_fix: nextFilters.has_fix || "",
-      fix_q: String(nextFilters.fix_q || "").trim(),
+      fix_q: nextFilters.has_fix ? String(nextFilters.fix_q || "").trim() : "",
     };
     setTargetError("");
     setDraftFilters(normalized);
@@ -196,6 +206,11 @@ export function VulnerabilitiesDashboard({
     setApplied(true);
     setSelectionRevision((current) => current + 1);
     resetResultState();
+    const params = new URLSearchParams({ applied: "1" });
+    for (const [key, value] of Object.entries(normalized)) {
+      if (value) params.set(key, value);
+    }
+    onNavigate("/vulnerabilities?" + params, { preservePage: true });
   };
 
   const submitFilters = (event) => {
@@ -259,6 +274,7 @@ export function VulnerabilitiesDashboard({
     if (!mappedPassport?.internal_id) {
       return;
     }
+    const request = ++passportRequest.current;
     setPassport(mappedPassport);
     setPassportDetail(mappedPassport.raw_detail || null);
     setPassportError(null);
@@ -267,16 +283,18 @@ export function VulnerabilitiesDashboard({
       const result = await api(
         `/api/vulnerability-passports/${encodeURIComponent(mappedPassport.internal_id)}`,
       );
+      if (request !== passportRequest.current) return;
       setPassport(result.passport || mappedPassport);
       setPassportDetail(result.raw || result.passport?.raw_detail || {});
     } catch (error) {
-      setPassportError(error);
+      if (request === passportRequest.current) setPassportError(error);
     } finally {
-      setPassportLoading(false);
+      if (request === passportRequest.current) setPassportLoading(false);
     }
   };
 
   const closePassport = () => {
+    passportRequest.current++;
     setPassport(null);
     setPassportDetail(null);
     setPassportError(null);
@@ -414,6 +432,9 @@ export function VulnerabilitiesDashboard({
               busy={refreshing}
             />
           ) : null}
+          {!isDashboards && applied && (
+            <AppliedFilters filters={filters} draft={draftFilters} />
+          )}
           {isDashboards || applied ? (
             <>
               {summaryQuery.isPending && primarySummary ? (
@@ -602,15 +623,12 @@ export function VulnerabilitiesDashboard({
               closeLabel="Назад"
               onClose={closePassport}
             >
-              {passportError ? (
-                <div className="passport-load-error" role="alert">
-                  <strong>Не удалось открыть паспорт.</strong>
-                  <span>{passportError.message}</span>
-                </div>
-              ) : null}
               <PassportCard
                 row={passport}
                 detail={passportDetail}
+                currentUser={currentUser}
+                error={passportError}
+                onRetry={() => openPassport(passport)}
                 loading={passportLoading}
               />
             </PassportModal>

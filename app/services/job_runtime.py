@@ -156,11 +156,21 @@ HANDLERS: dict[str, Callable[[jobs.Row, JobControl], None]] = {
 }
 
 
+def _alert_since() -> str:
+    return (datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds")
+
+
+def alert_jobs(category: str, *, before: int | None = None, offset: int = 0) -> jobs.Row:
+    if category in ("operations", "automations"):
+        return jobs.activity(category, None, offset, alert_since=_alert_since())
+    return jobs.dashboard(None, before, alert=category)
+
+
 def job_alerts(permissions: set[str]) -> jobs.Row:
     counts = jobs.alert_counts(
         operations="operations.read" in permissions,
         automations="automations.read" in permissions,
-        since=(datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds"),
+        since=_alert_since(),
     )
     nodes = runtime_nodes.status()
     dedicated = external()

@@ -85,6 +85,14 @@ describe("VmManagementPage critical states", () => {
     expect(screen.getAllByRole("button", { name: "Обновить" })).toHaveLength(1);
   });
 
+  it("prioritizes the queue and analytics without a disabled launcher for readers",async()=>{
+    renderPage({username:"reader",permissions:["operations.read","assets.read","tasks.read","remediation.read"]});
+    expect(await screen.findByText("Нет задач, требующих действия.")).toBeVisible();
+    expect(screen.queryByText("Запуск сканирования")).toBeNull();
+    expect(screen.getByRole("link",{name:"Перейти к дашбордам"})).toHaveAttribute("href","/dashboards");
+    expect(api).not.toHaveBeenCalledWith("/api/scanner-tasks");
+  });
+
   it("prompts to configure the connection when MP VM is not connected", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const onNavigate = vi.fn();

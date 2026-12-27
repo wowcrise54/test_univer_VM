@@ -1,21 +1,14 @@
 from __future__ import annotations
 
-from html import escape
+import json
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import typst
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
-from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import mm
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from ..repositories.compliance import ComplianceDataset
 
@@ -74,54 +67,33 @@ def render_compliance_xlsx(dataset: ComplianceDataset) -> bytes:
     return output.getvalue()
 
 
-def _pdf_font() -> str:
-    font_name = "ComplianceNotoSans"
-    if font_name not in pdfmetrics.getRegisteredFontNames():
-        path = Path(__file__).parent / "fonts" / "NotoSans-Regular.ttf"
-        pdfmetrics.registerFont(TTFont(font_name, str(path)))
-    return font_name
-
-
-def _paragraph(value: Any, style: ParagraphStyle) -> Paragraph:
-    return Paragraph(escape("" if value is None else str(value)), style)
-
-
 def render_compliance_pdf(dataset: ComplianceDataset) -> bytes:
-    output = BytesIO()
-    font = _pdf_font()
-    styles = getSampleStyleSheet()
-    title = ParagraphStyle("ReportTitle", parent=styles["Title"], fontName=font, fontSize=16, leading=20, alignment=TA_CENTER, spaceAfter=8 * mm)
-    body = ParagraphStyle("ReportBody", parent=styles["BodyText"], fontName=font, fontSize=7.5, leading=9)
-    heading = ParagraphStyle("ReportHeading", parent=styles["Heading2"], fontName=font, fontSize=12, leading=15, spaceBefore=4 * mm, spaceAfter=3 * mm)
-    document = SimpleDocTemplate(output, pagesize=landscape(A4), leftMargin=12 * mm, rightMargin=12 * mm, topMargin=12 * mm, bottomMargin=12 * mm)
-    story = [
-        Paragraph("Отчет по критическим уязвимостям", title),
-        Paragraph(f"Контур: {'внешний (10.255.0.0/16)' if dataset.scope == 'internet' else 'пользовательские устройства и серверы организации'}", body),
-        Paragraph(f"Дата оценки: {dataset.assessment_date.isoformat()}. Допустимый возраст результатов: 30 календарных дней.", body),
-        Spacer(1, 4 * mm),
-    ]
-    summary_data = [[_paragraph("Показатель", body), _paragraph("Значение", body)]] + [
-        [_paragraph(label, body), _paragraph(dataset.summary[key], body)]
-        for label, key in (
-            ("Активов всего", "assets_total"), ("Со свежим сканированием", "fresh_assets"),
-            ("Не соответствует свежести", "stale_assets"), ("Активов с критическими уязвимостями", "affected_assets"),
-            ("Критических находок", "critical_findings"),
-        )
-    ]
-    summary = Table(summary_data, colWidths=[95 * mm, 35 * mm], repeatRows=1)
-    common = TableStyle([("FONTNAME", (0, 0), (-1, -1), font), ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F4E78")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("GRID", (0, 0), (-1, -1), .3, colors.HexColor("#AAB7C4")), ("VALIGN", (0, 0), (-1, -1), "TOP"), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F3F6F8")])])
-    summary.setStyle(common)
-    story.extend([summary, Paragraph("Критические уязвимости", heading)])
-    finding_headers = ["Актив", "IP", "Тип", "Дата сканирования", "CVE/ID", "Уязвимость", "CVSS"]
-    finding_rows = [[row.get("asset_id"), row.get("ip_address"), row.get("asset_type"), row.get("scan_at"), row.get("cve") or row.get("vulnerability_id"), row.get("vulnerability_name"), row.get("cvss_score")] for row in dataset.findings]
-    table = Table([[ _paragraph(value, body) for value in finding_headers]] + [[_paragraph(value, body) for value in row] for row in finding_rows], colWidths=[34*mm, 26*mm, 28*mm, 42*mm, 32*mm, 80*mm, 15*mm], repeatRows=1)
-    table.setStyle(common)
-    story.append(table)
-    story.extend([PageBreak(), Paragraph("Не соответствует требованиям по свежести", heading)])
-    stale_headers = ["Актив", "IP", "Тип", "Категория", "Дата сканирования", "Возраст, дней", "Причина"]
-    stale_rows = [[row.get("asset_id"), row.get("ip_address"), row.get("asset_type"), row.get("asset_category"), row.get("scan_at"), row.get("age_days"), row.get("freshness_reason")] for row in dataset.stale_assets]
-    stale_table = Table([[_paragraph(value, body) for value in stale_headers]] + [[_paragraph(value, body) for value in row] for row in stale_rows], colWidths=[38*mm, 28*mm, 35*mm, 34*mm, 45*mm, 25*mm, 50*mm], repeatRows=1)
-    stale_table.setStyle(common)
-    story.append(stale_table)
-    document.build(story)
-    return output.getvalue()
+    reports = Path(__file__).resolve().parent
+    report = {
+        "scope": dataset.scope,
+        "date": dataset.assessment_date.isoformat(),
+        "summary": dataset.summary,
+        "findings": [
+            [
+                row.get("asset_id"), row.get("ip_address"), row.get("asset_type"), row.get("scan_at"),
+                row.get("cve") or row.get("vulnerability_id"), row.get("vulnerability_name"), row.get("cvss_score"),
+            ]
+            for row in dataset.findings
+        ],
+        "stale": [
+            [
+                row.get("asset_id"), row.get("ip_address"), row.get("asset_type"), row.get("asset_category"),
+                row.get("scan_at"), row.get("age_days"), row.get("freshness_reason"),
+            ]
+            for row in dataset.stale_assets
+        ],
+    }
+    # Keep report values separate from the template, including any markup in imported names.
+    return typst.compile(
+        reports / "compliance.typ",
+        root=reports,
+        font_paths=[reports / "fonts"],
+        ignore_system_fonts=True,
+        sys_inputs={"report": json.dumps(report, ensure_ascii=False, default=str)},
+        format="pdf",
+    )

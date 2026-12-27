@@ -126,7 +126,7 @@ worker.run("remote")
     def until(check, process, timeout=30):
         deadline = time.monotonic() + timeout
         while not check() and time.monotonic() < deadline:
-            assert process.poll() is None, "standby exited before promotion"
+            assert process.poll() is None, "worker exited before reaching the expected state"
             time.sleep(0.1)
         assert check()
 
@@ -136,6 +136,9 @@ worker.run("remote")
         until(lambda: (tmp_path / "active-1").exists(), first)
         processes.append(second := start(2))
         until(lambda: (tmp_path / "beat-2").exists(), second)
+        # The consumer can run before the socket is ready. Only the first
+        # heartbeat confirms that the active worker has registered in PostgreSQL.
+        until(lambda: (tmp_path / "beat-1").exists(), first)
         assert not (tmp_path / "active-2").exists()
         assert "remote-worker" in runtime_nodes.execution_status()
         first.kill()

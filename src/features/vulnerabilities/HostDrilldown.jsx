@@ -109,7 +109,7 @@ export function HostDrilldown({
         />
       ) : null}
       <div className="table-shell vulnerability-table-shell">
-        <table className="vulnerability-table vulnerability-host-table">
+        <table className="vulnerability-table vulnerability-host-table action-table">
           <caption className="vulnerability-sr-only">
             Хосты, затронутые выбранной уязвимостью
           </caption>
@@ -173,27 +173,29 @@ export function HostDrilldown({
                     </button>
                     {row.asset_id ? <code>{row.asset_id}</code> : null}
                   </td>
-                  <td>
+                  <td data-label="IP / FQDN">
                     <span>{row.ip_address || "—"}</span>
                     <small>{row.fqdn || ""}</small>
                   </td>
-                  <td>
+                  <td data-label="ОС">
                     <span>{row.os_name || "—"}</span>
                     <small>{row.os_version || ""}</small>
                   </td>
                   <td>
                     <SeverityBadge value={row.severity} />
                   </td>
-                  <td>{formatScore(row.max_cvss ?? row.cvss_score)}</td>
-                  <td>{formatCount(row.finding_count)}</td>
-                  <td>{formatList(row.objects)}</td>
-                  <td>
+                  <td data-label="Макс. CVSS">
+                    {formatScore(row.max_cvss ?? row.cvss_score)}
+                  </td>
+                  <td data-label="Находки">{formatCount(row.finding_count)}</td>
+                  <td data-label="Объекты">{formatList(row.objects)}</td>
+                  <td data-label="Тип">
                     <VulnerabilitySourceBadge sources={row.sources} />
                   </td>
-                  <td>
+                  <td data-label="Контейнер / компонент">
                     <VulnerabilityComponent row={row} />
                   </td>
-                  <td>{formatDate(row.last_seen)}</td>
+                  <td data-label="Обновлено">{formatDate(row.last_seen)}</td>
                   <td>
                     <HostRemediationActions
                       row={row}

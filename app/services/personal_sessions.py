@@ -25,7 +25,12 @@ _refresh_locks = [Lock() for _ in range(64)]
 
 class ReconnectRequired(Conflict):
     def __init__(self) -> None:
-        super().__init__("Требуется повторное подключение к MP VM.")
+        message = "Требуется повторное подключение к MP VM."
+        super().__init__({
+            "message": message,
+            "operator_message": message,
+            "context": {"requires_connection": True},
+        })
 
 
 def _key(*, create: bool = False) -> bytes:

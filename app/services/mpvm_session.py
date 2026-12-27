@@ -128,5 +128,9 @@ def require_mpvm() -> tuple[MpVmClient, str]:
         return deps.MpVmClient(auth), auth.access_token
     deps.mpvm_session_connected()
     if not deps.SESSION.client or not deps.SESSION.access_token:
-        raise Conflict("MP VM connection is not configured. Connect first.")
+        raise Conflict({
+            "message": "MP VM connection is not configured. Connect first.",
+            "operator_message": "Сначала настройте подключение к MP VM.",
+            "context": {"requires_connection": True},
+        })
     return deps.SESSION.client, deps.SESSION.access_token

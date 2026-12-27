@@ -98,7 +98,7 @@ function AuthenticatedApp({ auth }) {
   const [openedAtRoot] = useState(
     () => typeof window !== "undefined" && window.location.pathname === "/",
   );
-  const { navigate, path, search, route } = useRouter();
+  const { navigate, path, search, pageId, route } = useRouter();
   const routeAllowed = !route || canAccessRoute(route, auth.user);
   const landingPath = landingPathForUser(auth.user);
   useEffect(() => {
@@ -118,6 +118,7 @@ function AuthenticatedApp({ auth }) {
         navigate={navigate}
         path={path}
         search={search}
+        pageId={pageId}
         route={route}
         auth={auth}
       />
@@ -125,7 +126,7 @@ function AuthenticatedApp({ auth }) {
   );
 }
 
-function AppShell({ navigate, path, search, route, auth }) {
+function AppShell({ navigate, path, search, pageId, route, auth }) {
   const appData = useAppDataContext();
   const { theme, toggleTheme } = useTheme();
   const routeAllowed = !route || canAccessRoute(route, auth.user);
@@ -171,13 +172,18 @@ function AppShell({ navigate, path, search, route, auth }) {
           currentUser={auth.user}
         />
         {auth.user?.permissions?.includes("security.jobs.read") && (
-          <JobAlerts key={auth.user.id} onNavigate={navigate} />
+          <JobAlerts
+            key={auth.user.id}
+            currentUser={auth.user}
+            onNavigate={navigate}
+          />
         )}
         <AlertStack alerts={appData.alerts} onDismiss={appData.dismissAlert} />
-        <RouteBoundary key={`${activeRouteId}:${search}`}>
+        <RouteBoundary key={`${activeRouteId}:${pageId}`}>
           <Suspense fallback={<p role="status">Загрузка раздела…</p>}>
             <ActivePage
               routeId={activeRouteId}
+              search={search}
               onNavigate={navigate}
               currentUser={auth.user}
               {...appData}
@@ -240,7 +246,13 @@ function ActivePage({ routeId, ...props }) {
     return <TaskPresetsPage showAlert={props.showAlert} />;
   }
   if (routeId === "jobs") {
-    return <JobsPage currentUser={props.currentUser} />;
+    return (
+      <JobsPage
+        currentUser={props.currentUser}
+        search={props.search}
+        onNavigate={props.onNavigate}
+      />
+    );
   }
   if (routeId === "users") {
     return (
@@ -270,6 +282,7 @@ function ActivePage({ routeId, ...props }) {
   if (routeId === "tasks") {
     return (
       <TasksPage
+        search={props.search}
         currentUser={props.currentUser}
         defaults={props.defaults}
         lookups={props.lookups}

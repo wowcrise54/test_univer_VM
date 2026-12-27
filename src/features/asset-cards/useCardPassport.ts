@@ -7,7 +7,7 @@ type Passport = {
   raw_detail?: Details | null;
   has_detail?: boolean;
 };
-type Selection = { row: Passport; details?: Details; error?: string };
+type Selection = { row: Passport; details?: Details; error?: Error };
 type Run = (key: string, action: () => Promise<void>) => unknown;
 
 export function useCardPassport(runBusy: Run) {
@@ -49,9 +49,9 @@ export function useCardPassport(runBusy: Run) {
         if (controller.signal.aborted) return;
         setSelected({
           row,
-          error: reason instanceof Error ? reason.message : String(reason),
+          error: reason instanceof Error ? reason : new Error(String(reason)),
         });
-        throw reason;
+        // The modal owns the error and retry. A global alert would cover it.
       }
     });
   }

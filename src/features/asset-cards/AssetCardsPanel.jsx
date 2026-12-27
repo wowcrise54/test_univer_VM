@@ -16,7 +16,7 @@ import { bulkCommand, refreshCommand } from "./assetCommands.ts";
 import { CardBuildForm } from "./CardBuildForm.jsx";
 import { CardOperations } from "./CardOperations.jsx";
 import { AssetCandidates } from "./AssetCandidates.jsx";
-import { CardDialogs } from "./CardDialogs.jsx";
+import { CardDialogs, RescanDialog } from "./CardDialogs.jsx";
 import { useCardCollection } from "./useCardCollection.js";
 import { useCardLink } from "./useCardLink.ts";
 
@@ -54,6 +54,7 @@ export function AssetCardsPanel({
   const [assetRefreshTemplatesError, setAssetRefreshTemplatesError] =
     useState("");
   const [pendingCardDelete, setPendingCardDelete] = useState(null);
+  const [rescan, setRescan] = useState(null);
   const [cardSort, toggleCardSort] = useTableSort("last_seen", "desc");
   const permissions = useMemo(
     () => new Set(currentUser?.permissions || []),
@@ -62,12 +63,14 @@ export function AssetCardsPanel({
   const canBuildAssetCards = permissions.has("asset_cards.build");
   const canManageAssetCards = permissions.has("asset_cards.manage");
 
-  const { cards, setCards, refreshLocalCards } = useLocalCards(
-    currentUser,
-    cardSearch,
-    form.asset_limit,
-    cardSort,
-  );
+  const {
+    cards,
+    setCards,
+    refreshLocalCards,
+    appliedSearch,
+    isFetching,
+    error,
+  } = useLocalCards(currentUser, cardSearch, form.asset_limit, cardSort);
   const progress = useAssetCardProgress({
     refreshLocalCards,
     showAlert,
@@ -102,15 +105,6 @@ export function AssetCardsPanel({
       utc_offset: value.utc_offset || defaults.utc_offset || "+05:00",
     }));
   }, [defaults]);
-
-  useEffect(() => {
-    if (!assetWindowOpen) return;
-    const closeOnEscape = (event) => {
-      if (event.key === "Escape") setAssetWindowOpen(false);
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [assetWindowOpen]);
 
   useEffect(() => {
     let alive = true;
@@ -166,13 +160,14 @@ export function AssetCardsPanel({
           : initialDirection,
     };
     toggleCardSort(key, initialDirection);
-    runBusy("assetCardsLocal", () => refreshLocalCards(next));
+    loadLocalCards(cardSearch, next);
   };
 
-  const loadLocalCards = () =>
-    runBusy("assetCardsLocal", async () => {
-      await refreshLocalCards();
-    });
+  const loadLocalCards = (query = cardSearch, sorting = cardSort) =>
+    runBusy("assetCardsLocal", () =>
+      // React Query exposes the failure next to the list, including on first load.
+      refreshLocalCards(sorting, query).catch(() => undefined),
+    );
 
   const openLocalCard = useCardLink(
     setSelectedCard,
@@ -287,6 +282,14 @@ export function AssetCardsPanel({
   const assetBulkRefreshActive = ACTIVE_BULK_REFRESH_STATUSES.has(
     assetBulkRefreshOperation?.status,
   );
+  const rescanBlocked =
+    assetCardJobActive ||
+    assetCardBatchActive ||
+    assetRefreshActive ||
+    assetBulkRefreshActive;
+  const template = assetRefreshTemplates.find(
+    (task) => task.mp_task_id === selectedRefreshTemplateId,
+  );
 
   return (
     <Panel
@@ -296,17 +299,11 @@ export function AssetCardsPanel({
           {canBuildAssetCards ? (
             <ActionMenu label="Ещё">
               <Button
-                aria-label="Обновить все карточки активов"
                 busy={busy.assetCardsBulkRefresh}
-                disabled={
-                  !selectedRefreshTemplateId ||
-                  assetCardJobActive ||
-                  assetRefreshActive ||
-                  assetBulkRefreshActive
-                }
-                onClick={updateAllLocalCards}
+                disabled={!template || rescanBlocked}
+                onClick={() => setRescan({ all: true })}
               >
-                Обновить все из MP VM
+                Пересканировать все сохранённые активы…
               </Button>
             </ActionMenu>
           ) : null}
@@ -314,23 +311,59 @@ export function AssetCardsPanel({
       }
     >
       <div className="asset-local-header">
-        <input
-          value={cardSearch}
-          onChange={(event) => setCardSearch(event.target.value)}
-          onKeyDown={(event) => event.key === "Enter" && loadLocalCards()}
-          placeholder="IP, FQDN, имя хоста или ОС"
-        />
+        <label className="field">
+          <span>Поиск по карточкам</span>
+          <input
+            value={cardSearch}
+            onChange={(event) => setCardSearch(event.target.value)}
+            onKeyDown={(event) => event.key === "Enter" && loadLocalCards()}
+            placeholder="IP, FQDN, имя хоста или ОС"
+          />
+        </label>
         <Button
           variant="secondary"
-          busy={busy.assetCardsLocal}
-          onClick={loadLocalCards}
+          busy={busy.assetCardsLocal || isFetching}
+          onClick={() => loadLocalCards()}
         >
           Показать сохранённые
         </Button>
       </div>
-      <div className="table-shell">
+      {error && !isFetching && (
+        <div className="list-feedback" role="alert">
+          <span>
+            Не удалось загрузить карточки.{" "}
+            {error.operatorMessage || error.message}
+          </span>
+          <Button
+            variant="secondary"
+            onClick={() => loadLocalCards(appliedSearch)}
+          >
+            Повторить
+          </Button>
+        </div>
+      )}
+      {appliedSearch && !error && !isFetching && (
+        <div className="list-feedback" role="status">
+          <span>
+            {cards.length ? "Результаты поиска" : "Ничего не найдено"} по
+            запросу «{appliedSearch}»
+          </span>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              setCardSearch("");
+              return loadLocalCards("");
+            }}
+          >
+            Сбросить поиск
+          </Button>
+        </div>
+      )}
+      <div className="table-shell" aria-busy={isFetching}>
         <AssetCardTable
-          cards={cards}
+          cards={error ? [] : cards}
+          loading={isFetching}
+          hasFeedback={Boolean(error || appliedSearch)}
           cardSort={cardSort}
           changeCardSort={changeCardSort}
           busy={busy}
@@ -339,8 +372,8 @@ export function AssetCardsPanel({
           canBuildAssetCards={canBuildAssetCards}
           canManageAssetCards={canManageAssetCards}
           assetCardJobActive={assetCardJobActive}
-          assetRefreshActive={assetRefreshActive}
-          updateLocalCard={updateLocalCard}
+          assetRefreshActive={rescanBlocked}
+          onRequestRescan={(row) => setRescan({ row })}
           setPendingCardDelete={setPendingCardDelete}
         />
       </div>
@@ -375,7 +408,27 @@ export function AssetCardsPanel({
         canBuildAssetCards={canBuildAssetCards}
         collection={collection}
       />
+      {canBuildAssetCards && rescan && (
+        <RescanDialog
+          row={rescan.row}
+          template={template}
+          blocked={rescanBlocked || (rescan.all && !template)}
+          busy={
+            rescan.all
+              ? busy.assetCardsBulkRefresh
+              : busy[`assetCardUpdate:${rescan.row.asset_id}`]
+          }
+          onClose={() => setRescan(null)}
+          onConfirm={async () => {
+            if (rescanBlocked || (rescan.all && !template)) return;
+            if (rescan.all) await updateAllLocalCards();
+            else await updateLocalCard(rescan.row);
+            setRescan(null);
+          }}
+        />
+      )}
       <CardDialogs
+        currentUser={currentUser}
         selectedCard={selectedCard}
         assetWindowOpen={assetWindowOpen}
         setAssetWindowOpen={setAssetWindowOpen}

@@ -58,7 +58,7 @@ export function AssetQueryResults({
         <strong>Найдено активов: {result.total || 0}</strong>
       </div>
       <div className="table-shell">
-        <table className="asset-query-table">
+        <table className="asset-query-table action-table">
           <thead>
             <tr>
               {columns.includes("display_name") ? (
@@ -146,16 +146,18 @@ export function AssetQueryResults({
                     </td>
                   ) : null}
                   {columns.includes("ip_address") ? (
-                    <td>{row.ip_address || "—"}</td>
+                    <td data-label="IP-адрес">{row.ip_address || "—"}</td>
                   ) : null}
-                  {columns.includes("fqdn") ? <td>{row.fqdn || "—"}</td> : null}
+                  {columns.includes("fqdn") ? (
+                    <td data-label="FQDN">{row.fqdn || "—"}</td>
+                  ) : null}
                   {columns.includes("os_name") ? (
-                    <td>{row.os_name || "—"}</td>
+                    <td data-label="ОС">{row.os_name || "—"}</td>
                   ) : null}
                   {columns.includes("last_seen") ? (
-                    <td>{formatDate(row.last_seen)}</td>
+                    <td data-label="Обновлено">{formatDate(row.last_seen)}</td>
                   ) : null}
-                  <td>
+                  <td data-label="Совпадение">
                     <QueryEvidence matches={row.matches || []} />
                   </td>
                 </tr>

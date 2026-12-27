@@ -59,15 +59,34 @@ def test_concurrent_claim_and_recovery(test_db):
     with connect() as conn:
         conn.execute("UPDATE runtime_jobs SET lease_until=now()-interval '1 minute'")
     assert job_runtime.job_alerts(set())["counts"] == {"failed": 0, "stalled": 1, "recovering": 0}
+    assert [row["id"] for row in job_runtime.alert_jobs("stalled")["rows"]] == [key]
+    assert not job_runtime.alert_jobs("recovering")["rows"]
     assert not jobs.renew(first)
     jobs.maintain()
     assert job_runtime.job_alerts(set())["counts"] == {"failed": 0, "stalled": 0, "recovering": 1}
+    assert [row["id"] for row in job_runtime.alert_jobs("recovering")["rows"]] == [key]
+    assert not job_runtime.alert_jobs("stalled")["rows"]
     second = jobs.claim(["test"])
     assert second["attempts"] == 2
     assert not jobs.settle(first)
     assert jobs.cancel(key)
     assert not any(job_runtime.job_alerts(set())["counts"].values())
     assert not jobs.settle(second)
+
+
+def test_failed_alert_filters_before_pagination(test_db):
+    with connect() as conn:
+        recent = jobs.enqueue(conn, "test", "recent", {})
+        old = jobs.enqueue(conn, "test", "old", {})
+        conn.execute("UPDATE runtime_jobs SET state='failed',finished_at=now() WHERE id=%s", (recent,))
+        conn.execute("UPDATE runtime_jobs SET state='failed',finished_at=now()-interval '25 hours' WHERE id=%s", (old,))
+        for i in range(55):
+            jobs.enqueue(conn, "test", f"other-{i}", {})
+    response = job_runtime.alert_jobs("failed")
+    assert response["counts"] == {"failed": 1}
+    assert [row["id"] for row in response["rows"]] == [recent]
+    assert not job_runtime.alert_jobs("failed", before=recent)["rows"]
+    assert not response["more"]
 
 
 def test_dependency_priority_and_retry(test_db):

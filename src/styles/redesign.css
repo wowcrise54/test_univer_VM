@@ -238,19 +238,33 @@ html[data-theme="dark"] textarea:focus-visible {
   }
 
   .topbar__actions {
-    flex-wrap: nowrap;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
     gap: 8px;
   }
 
   .topbar__actions .global-search {
-    flex: 1 1 auto;
-    width: auto;
+    grid-column: 1 / -1;
+    width: 100%;
     min-width: 0;
   }
 
+  .topbar__actions .global-search input {
+    min-height: 40px;
+    font-size: 16px;
+  }
+  .topbar__actions .account-menu {
+    grid-column: 3;
+    justify-self: end;
+  }
+  .global-search__item {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
   /* On phones the chip keeps a short caption next to its dot. */
   .status-chip {
+    justify-self: start;
     order: 0;
     gap: 6px;
     padding: 6px 8px;
@@ -330,6 +344,48 @@ html[data-theme="dark"] textarea:focus-visible {
 .toggle--danger span {
   color: var(--red);
   font-weight: 600;
+}
+
+.report-scopes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  gap: 18px;
+}
+.report-scopes section {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  overflow-wrap: anywhere;
+}
+.report-scopes :is(h3, p, .action-row) {
+  margin: 0;
+}
+.report-asset-options {
+  display: grid;
+  gap: 4px;
+  max-height: 240px;
+  overflow: auto;
+}
+.report-asset-option {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  border-radius: 6px;
+  background: var(--panel-muted);
+  border: 1px solid var(--line);
+  padding: 10px;
+  color: var(--text);
+}
+.report-asset-option:hover {
+  border-color: var(--blue);
+}
+.report-asset-option span {
+  font-size: 13px;
+  color: var(--muted);
 }
 
 .report-downloads,

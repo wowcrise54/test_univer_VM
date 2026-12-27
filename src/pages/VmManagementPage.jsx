@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   campaignStatusLabel,
   remediationStatusLabel,
@@ -6,7 +7,12 @@ import {
 } from "../shared/labels.js";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, createIdempotencyKey } from "../api/client.js";
-import { Button, Panel, SnapshotStamp } from "../shared/ui.jsx";
+import {
+  Button,
+  Panel,
+  SnapshotStamp,
+  useDialogAccessibility,
+} from "../shared/ui.jsx";
 
 const ACTIVE = new Set(["queued", "running", "cancelling"]);
 const workflowStatus = {
@@ -72,7 +78,7 @@ export function VmManagementPage({
   const tasks = useQuery({
     queryKey: ["scanner-tasks"],
     queryFn: () => api("/api/scanner-tasks"),
-    enabled: session.connected && permissions.has("tasks.read"),
+    enabled: canExecute && session.connected && permissions.has("tasks.read"),
   });
   const campaigns = useQuery({
     queryKey: ["remediation-campaigns"],
@@ -94,7 +100,7 @@ export function VmManagementPage({
       api(
         `/api/remediation/campaigns/${encodeURIComponent(selectedCampaignId)}`,
       ),
-    enabled: Boolean(selectedCampaignId),
+    enabled: Boolean(selectedCampaignId) && permissions.has("remediation.read"),
   });
   const attention = useQuery({
     queryKey: ["attention"],
@@ -141,10 +147,14 @@ export function VmManagementPage({
   const refresh = async () => {
     await Promise.all([
       overview.refetch(),
-      campaigns.refetch(),
+      permissions.has("remediation.read")
+        ? campaigns.refetch()
+        : Promise.resolve(),
       attention.refetch(),
       selectedWorkflowId ? workflow.refetch() : Promise.resolve(),
-      selectedCampaignId ? campaign.refetch() : Promise.resolve(),
+      selectedCampaignId && permissions.has("remediation.read")
+        ? campaign.refetch()
+        : Promise.resolve(),
     ]);
   };
   const updateTask = (value) => {
@@ -264,142 +274,148 @@ export function VmManagementPage({
         </div>
       </Panel>
 
-      <div className="vm-grid">
-        <section className="panel vm-launcher">
-          <div className="panel__header">
-            <div>
-              <h2>Запуск сканирования</h2>
+      <div className={canExecute ? "vm-grid" : "vm-grid vm-grid--reader"}>
+        {canExecute && (
+          <section className="panel vm-launcher">
+            <div className="panel__header">
+              <div>
+                <h2>Запуск сканирования</h2>
+              </div>
             </div>
-          </div>
-          {!session.connected ? (
-            <p className="vm-launch-note">
-              Нет подключения к MP VM.
-              {permissions.has("connection.manage") ? (
-                <>
-                  {" "}
-                  <a
-                    href="/connection"
-                    onClick={(event) => {
-                      if (!event.metaKey && !event.ctrlKey) {
-                        event.preventDefault();
-                        onNavigate("/connection");
-                      }
-                    }}
-                  >
-                    Подключить
-                  </a>
-                </>
-              ) : null}
-            </p>
-          ) : null}
-          {session.connected && !canExecute ? (
-            <p className="vm-launch-note">Нет прав на запуск.</p>
-          ) : null}
-          <label>
-            <span>Задача MP VM</span>
-            <select
-              value={taskId}
-              onChange={(event) => updateTask(event.target.value)}
-              disabled={!session.connected || !canExecute}
-            >
-              <option value="">Выберите задачу</option>
-              {(tasks.data || []).map((task) => (
-                <option value={task.mp_task_id} key={task.mp_task_id}>
-                  {task.payload?.name || task.name || task.mp_task_id}
-                </option>
-              ))}
-            </select>
-          </label>
-          {taskId ? (
-            <TaskSummary
-              task={(tasks.data || []).find(
-                (item) => item.mp_task_id === taskId,
-              )}
-              preflight={preflight}
-            />
-          ) : null}
-          <details className="vm-launch-options">
-            <summary>Дополнительные настройки</summary>
+            {!session.connected ? (
+              <p className="vm-launch-note">
+                Нет подключения к MP VM.
+                {permissions.has("connection.manage") ? (
+                  <>
+                    {" "}
+                    <a
+                      href="/connection"
+                      onClick={(event) => {
+                        if (!event.metaKey && !event.ctrlKey) {
+                          event.preventDefault();
+                          onNavigate("/connection");
+                        }
+                      }}
+                    >
+                      Подключить
+                    </a>
+                  </>
+                ) : null}
+              </p>
+            ) : null}
+            {session.connected && !tasks.isLoading && !tasks.data?.length ? (
+              <p className="vm-launch-note">
+                {tasks.isError
+                  ? "Не удалось загрузить список задач."
+                  : "Нет доступных задач для запуска."}
+              </p>
+            ) : null}
             <label>
-              <input
-                type="checkbox"
-                checked={options.precheck_enabled}
-                onChange={(event) =>
-                  updateOptions({
-                    ...options,
-                    precheck_enabled: event.target.checked,
-                  })
-                }
-              />{" "}
-              Проверить доступность целей
+              <span>Задача MP VM</span>
+              <select
+                value={taskId}
+                onChange={(event) => updateTask(event.target.value)}
+                disabled={!session.connected || !canExecute}
+              >
+                <option value="">Выберите задачу</option>
+                {(tasks.data || []).map((task) => (
+                  <option value={task.mp_task_id} key={task.mp_task_id}>
+                    {task.payload?.name || task.name || task.mp_task_id}
+                  </option>
+                ))}
+              </select>
             </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={options.require_clean_jobs}
-                onChange={(event) =>
-                  updateOptions({
-                    ...options,
-                    require_clean_jobs: event.target.checked,
-                  })
-                }
-              />{" "}
-              Строгий режим: не запускать при активных процессах и считать
-              ошибки заданий сбоем
-            </label>
-            <label>
-              <span>Таймаут, минут</span>
-              <input
-                type="number"
-                min="1"
-                max="1440"
-                value={options.task_timeout_minutes}
-                onChange={(event) =>
-                  updateOptions({
-                    ...options,
-                    task_timeout_minutes: Number(event.target.value),
-                  })
-                }
+            {taskId ? (
+              <TaskSummary
+                task={(tasks.data || []).find(
+                  (item) => item.mp_task_id === taskId,
+                )}
+                preflight={preflight}
               />
-            </label>
-          </details>
-          {!preflight ? (
-            <Button
-              busy={checking}
-              disabled={!taskId || !session.connected || !canExecute}
-              onClick={runPreflight}
-            >
-              Проверить перед запуском
-            </Button>
-          ) : (
-            <PreflightResult
-              result={preflight}
-              accepted={warningsAccepted}
-              onAccept={setWarningsAccepted}
-            />
-          )}
-          {preflight ? (
-            <div className="vm-launch-actions">
+            ) : null}
+            <details className="vm-launch-options">
+              <summary>Дополнительные настройки</summary>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={options.precheck_enabled}
+                  onChange={(event) =>
+                    updateOptions({
+                      ...options,
+                      precheck_enabled: event.target.checked,
+                    })
+                  }
+                />{" "}
+                Проверить доступность целей
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={options.require_clean_jobs}
+                  onChange={(event) =>
+                    updateOptions({
+                      ...options,
+                      require_clean_jobs: event.target.checked,
+                    })
+                  }
+                />{" "}
+                Строгий режим: не запускать при активных процессах и считать
+                ошибки заданий сбоем
+              </label>
+              <label>
+                <span>Таймаут, минут</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="1440"
+                  value={options.task_timeout_minutes}
+                  onChange={(event) =>
+                    updateOptions({
+                      ...options,
+                      task_timeout_minutes: Number(event.target.value),
+                    })
+                  }
+                />
+              </label>
+            </details>
+            {!preflight ? (
               <Button
-                variant="secondary"
-                onClick={runPreflight}
                 busy={checking}
+                disabled={!taskId || !session.connected || !canExecute}
+                onClick={runPreflight}
               >
-                Проверить снова
+                Проверить перед запуском
               </Button>
-              <Button
-                busy={starting}
-                disabled={
-                  !preflight.ready ||
-                  Boolean(preflight.warnings?.length && !warningsAccepted)
-                }
-                onClick={startScan}
-              >
-                Запустить сканирование
-              </Button>
-            </div>
-          ) : null}
-        </section>
+            ) : (
+              <PreflightResult
+                result={preflight}
+                accepted={warningsAccepted}
+                onAccept={setWarningsAccepted}
+              />
+            )}
+            {preflight ? (
+              <div className="vm-launch-actions">
+                <Button
+                  variant="secondary"
+                  onClick={runPreflight}
+                  busy={checking}
+                >
+                  Проверить снова
+                </Button>
+                <Button
+                  busy={starting}
+                  disabled={
+                    !preflight.ready ||
+                    Boolean(preflight.warnings?.length && !warningsAccepted)
+                  }
+                  onClick={startScan}
+                >
+                  Запустить сканирование
+                </Button>
+              </div>
+            ) : null}
+          </section>
+        )}
 
         <AttentionQueue
           query={attention}
@@ -441,51 +457,55 @@ export function VmManagementPage({
         </div>
       </section>
 
-      <section className="panel" id="vm-campaigns">
-        <div className="panel__header">
-          <div>
-            <h2>Кампании устранения</h2>
-          </div>
-          <Button
-            variant="secondary"
-            onClick={() => onNavigate("/remediation")}
-          >
-            Устранение
-          </Button>
-        </div>
-        {!campaigns.isLoading && !(campaigns.data?.rows || []).length ? (
-          <p className="empty-cell">Кампаний нет.</p>
-        ) : null}
-        <div className="vm-campaign-grid">
-          {(campaigns.data?.rows || []).map((item) => (
-            <button
-              type="button"
-              onClick={() => openCampaign(item.campaign_id)}
-              key={item.campaign_id}
+      {permissions.has("remediation.read") && (
+        <section className="panel" id="vm-campaigns">
+          <div className="panel__header">
+            <div>
+              <h2>Кампании устранения</h2>
+            </div>
+            <Button
+              variant="secondary"
+              onClick={() => onNavigate("/remediation")}
             >
-              <span className={`campaign-state campaign-state--${item.status}`}>
-                {campaignStatusLabel(item.status)}
-              </span>
-              <strong>{item.name}</strong>
-              <small>
-                {item.assignee || "Ответственный не назначен"} ·{" "}
-                {date(item.due_at)}
-              </small>
-              <Progress
-                value={
-                  item.total
-                    ? Math.round((item.resolved * 100) / item.total)
-                    : 0
-                }
-              />
-              <span>
-                {item.resolved}/{item.total} подтверждено · {item.overdue}{" "}
-                просрочено
-              </span>
-            </button>
-          ))}
-        </div>
-      </section>
+              Устранение
+            </Button>
+          </div>
+          {!campaigns.isLoading && !(campaigns.data?.rows || []).length ? (
+            <p className="empty-cell">Кампаний нет.</p>
+          ) : null}
+          <div className="vm-campaign-grid">
+            {(campaigns.data?.rows || []).map((item) => (
+              <button
+                type="button"
+                onClick={() => openCampaign(item.campaign_id)}
+                key={item.campaign_id}
+              >
+                <span
+                  className={`campaign-state campaign-state--${item.status}`}
+                >
+                  {campaignStatusLabel(item.status)}
+                </span>
+                <strong>{item.name}</strong>
+                <small>
+                  {item.assignee || "Ответственный не назначен"} ·{" "}
+                  {date(item.due_at)}
+                </small>
+                <Progress
+                  value={
+                    item.total
+                      ? Math.round((item.resolved * 100) / item.total)
+                      : 0
+                  }
+                />
+                <span>
+                  {item.resolved}/{item.total} подтверждено · {item.overdue}{" "}
+                  просрочено
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {selectedWorkflowId ? (
         <WorkflowDrawer
@@ -500,7 +520,7 @@ export function VmManagementPage({
           onRetry={() => workflowAction("retry")}
         />
       ) : null}
-      {selectedCampaignId ? (
+      {selectedCampaignId && permissions.has("remediation.read") ? (
         <CampaignDrawer
           key={selectedCampaignId}
           item={campaign.data}
@@ -550,6 +570,26 @@ function AttentionQueue({ query, currentUser, onNavigate }) {
         <div>
           <h2 id="attention-title">Требуют действия</h2>
         </div>
+        {!permissions.has("tasks.execute") &&
+          permissions.has("assets.read") && (
+            <a
+              className="button secondary"
+              href="/dashboards"
+              onClick={(event) => {
+                if (
+                  !event.metaKey &&
+                  !event.ctrlKey &&
+                  !event.shiftKey &&
+                  !event.altKey
+                ) {
+                  event.preventDefault();
+                  onNavigate("/dashboards");
+                }
+              }}
+            >
+              Перейти к дашбордам
+            </a>
+          )}
       </div>
       <div className="attention-summary" aria-label="Счётчики очереди">
         <span>
@@ -646,6 +686,7 @@ function AttentionQueue({ query, currentUser, onNavigate }) {
                 </a>
                 <small>
                   {item.reason || item.subtitle || item.type} ·{" "}
+                  {item.due_at ? "Срок " : ""}
                   {date(item.due_at || item.updated_at)}
                 </small>
               </div>
@@ -792,6 +833,29 @@ function Progress({ value = 0 }) {
   );
 }
 
+function VmDrawer({ titleId, className = "", onClose, children }) {
+  const ref = useDialogAccessibility(true, onClose);
+  return createPortal(
+    <div
+      className="vm-drawer-overlay"
+      role="presentation"
+      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+    >
+      <aside
+        ref={ref}
+        tabIndex={-1}
+        className={`vm-drawer ${className}`.trim()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+      >
+        {children}
+      </aside>
+    </div>,
+    document.body,
+  );
+}
+
 function WorkflowDrawer({
   item,
   loading,
@@ -801,105 +865,87 @@ function WorkflowDrawer({
   onNavigate,
 }) {
   return (
-    <div
-      className="vm-drawer-overlay"
-      role="presentation"
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-    >
-      <aside
-        className="vm-drawer"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="vm-workflow-title"
-      >
-        <header>
-          <div>
-            <span>Процесс</span>
-            <h2 id="vm-workflow-title">{workflowTitle(item)}</h2>
+    <VmDrawer titleId="vm-workflow-title" onClose={onClose}>
+      <header>
+        <div>
+          <span>Процесс</span>
+          <h2 id="vm-workflow-title">{workflowTitle(item)}</h2>
+        </div>
+        <button onClick={onClose} aria-label="Закрыть">
+          ×
+        </button>
+      </header>
+      {loading || !item ? (
+        <p>Загрузка процесса…</p>
+      ) : (
+        <>
+          <div className="vm-drawer-summary">
+            <Status value={item.status} />
+            <strong>{item.progress_percent}%</strong>
+            <span>{item.workflow_id}</span>
           </div>
-          <button onClick={onClose} aria-label="Закрыть">
-            ×
-          </button>
-        </header>
-        {loading || !item ? (
-          <p>Загрузка процесса…</p>
-        ) : (
-          <>
-            <div className="vm-drawer-summary">
-              <Status value={item.status} />
-              <strong>{item.progress_percent}%</strong>
-              <span>{item.workflow_id}</span>
+          <Progress value={item.progress_percent} />
+          <p className="vm-workflow-time">
+            Запущен: {date(item.created_at)} · обновлён: {date(item.updated_at)}
+          </p>
+          <ol className="vm-step-list">
+            {item.steps.map((step) => (
+              <li className={`is-${step.status}`} key={step.step_key}>
+                <span>{step.status === "completed" ? "✓" : step.position}</span>
+                <div>
+                  <strong>{stepLabels[step.step_key] || step.step_key}</strong>
+                  <small>
+                    {step.message || workflowStatus[step.status] || step.status}
+                  </small>
+                  {step.error?.message ? <em>{step.error.message}</em> : null}
+                </div>
+                <b>{step.progress_percent}%</b>
+              </li>
+            ))}
+          </ol>
+          {item.error?.message ? (
+            <div className="inline-error" role="alert">
+              {item.error.message}
             </div>
-            <Progress value={item.progress_percent} />
-            <p className="vm-workflow-time">
-              Запущен: {date(item.created_at)} · обновлён:{" "}
-              {date(item.updated_at)}
-            </p>
-            <ol className="vm-step-list">
-              {item.steps.map((step) => (
-                <li className={`is-${step.status}`} key={step.step_key}>
-                  <span>
-                    {step.status === "completed" ? "✓" : step.position}
-                  </span>
-                  <div>
-                    <strong>
-                      {stepLabels[step.step_key] || step.step_key}
-                    </strong>
-                    <small>
-                      {step.message ||
-                        workflowStatus[step.status] ||
-                        step.status}
-                    </small>
-                    {step.error?.message ? <em>{step.error.message}</em> : null}
-                  </div>
-                  <b>{step.progress_percent}%</b>
-                </li>
-              ))}
-            </ol>
-            {item.error?.message ? (
-              <div className="inline-error" role="alert">
-                {item.error.message}
-              </div>
+          ) : null}
+          <div className="action-row">
+            {item.can_cancel ? (
+              <Button variant="danger" onClick={onCancel}>
+                Остановить
+              </Button>
             ) : null}
-            <div className="action-row">
-              {item.can_cancel ? (
-                <Button variant="danger" onClick={onCancel}>
-                  Остановить
-                </Button>
-              ) : null}
-              {item.can_retry ? (
-                <Button onClick={onRetry}>Повторить с места сбоя</Button>
-              ) : null}
-              {item.operation_id ? (
-                <a
-                  className="button secondary"
-                  href={`/operations?operation=${encodeURIComponent(item.operation_id)}`}
-                  onClick={(event) => {
-                    if (!event.metaKey && !event.ctrlKey) {
-                      event.preventDefault();
-                      navigateHref(
-                        `/operations?operation=${encodeURIComponent(item.operation_id)}`,
-                        onNavigate,
-                      );
-                    }
-                  }}
-                >
-                  Открыть операцию
-                </a>
-              ) : null}
-              {!item.can_retry && !item.can_cancel ? (
-                <Button
-                  variant="secondary"
-                  onClick={() => onNavigate?.("/vulnerabilities")}
-                >
-                  Открыть уязвимости
-                </Button>
-              ) : null}
-            </div>
-          </>
-        )}
-      </aside>
-    </div>
+            {item.can_retry ? (
+              <Button onClick={onRetry}>Повторить с места сбоя</Button>
+            ) : null}
+            {item.operation_id ? (
+              <a
+                className="button secondary"
+                href={`/operations?operation=${encodeURIComponent(item.operation_id)}`}
+                onClick={(event) => {
+                  if (!event.metaKey && !event.ctrlKey) {
+                    event.preventDefault();
+                    navigateHref(
+                      `/operations?operation=${encodeURIComponent(item.operation_id)}`,
+                      onNavigate,
+                    );
+                  }
+                }}
+              >
+                Открыть операцию
+              </a>
+            ) : null}
+            {!item.can_retry && !item.can_cancel ? (
+              <Button
+                variant="secondary"
+                onClick={() => onNavigate?.("/vulnerabilities")}
+              >
+                Открыть уязвимости
+              </Button>
+            ) : null}
+          </div>
+        </>
+      )}
+    </VmDrawer>
   );
 }
 
@@ -970,157 +1016,147 @@ function CampaignDrawer({
     }
   };
   return (
-    <div
-      className="vm-drawer-overlay"
-      role="presentation"
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+    <VmDrawer
+      titleId="vm-campaign-title"
+      className="vm-campaign-drawer"
+      onClose={onClose}
     >
-      <aside
-        className="vm-drawer vm-campaign-drawer"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="vm-campaign-title"
-      >
-        <header>
-          <div>
-            <span>Кампания устранения</span>
-            <h2 id="vm-campaign-title">{item?.name || "Загрузка…"}</h2>
-          </div>
-          <button onClick={onClose} aria-label="Закрыть">
-            ×
-          </button>
-        </header>
-        {loading || !item || !draft ? (
-          <p>Загрузка кампании…</p>
-        ) : (
-          <>
-            <div className="form-grid">
-              <label>
-                Название
-                <input
-                  value={draft.name}
-                  onChange={(event) =>
-                    setDraft({ ...draft, name: event.target.value })
-                  }
-                />
-              </label>
-              <label>
-                Ответственный
-                <input
-                  value={draft.assignee}
-                  onChange={(event) =>
-                    setDraft({ ...draft, assignee: event.target.value })
-                  }
-                />
-              </label>
-              <label>
-                Срок
-                <input
-                  type="datetime-local"
-                  value={draft.due_at}
-                  onChange={(event) =>
-                    setDraft({ ...draft, due_at: event.target.value })
-                  }
-                />
-              </label>
-              <label>
-                Статус
-                <select
-                  value={draft.status}
-                  onChange={(event) =>
-                    setDraft({ ...draft, status: event.target.value })
-                  }
-                >
-                  {["draft", "active", "completed", "cancelled"].map(
-                    (value) => (
-                      <option key={value} value={value}>
-                        {campaignStatusLabel(value)}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </label>
-              <label className="span-2">
-                Комментарий
-                <textarea
-                  value={draft.comment}
-                  onChange={(event) =>
-                    setDraft({ ...draft, comment: event.target.value })
-                  }
-                />
-              </label>
-            </div>
-            {conflict ? (
-              <div role="alert" className="inline-error">
-                Кампанию изменил другой пользователь.
-                <Button busy={busy} variant="secondary" onClick={reread}>
-                  Перечитать кампанию
-                </Button>
-              </div>
-            ) : null}
-            <div className="action-row">
-              <Button
-                busy={busy}
-                disabled={conflict || !permissions.has("risk.manage")}
-                onClick={save}
-              >
-                Сохранить
-              </Button>
-              <Button
-                busy={busy}
-                disabled={
-                  !permissions.has("tasks.execute") ||
-                  !permissions.has("risk.manage") ||
-                  !permissions.has("remediation.manage")
+      <header>
+        <div>
+          <span>Кампания устранения</span>
+          <h2 id="vm-campaign-title">{item?.name || "Загрузка…"}</h2>
+        </div>
+        <button onClick={onClose} aria-label="Закрыть">
+          ×
+        </button>
+      </header>
+      {loading || !item || !draft ? (
+        <p>Загрузка кампании…</p>
+      ) : (
+        <>
+          <div className="form-grid">
+            <label>
+              Название
+              <input
+                value={draft.name}
+                onChange={(event) =>
+                  setDraft({ ...draft, name: event.target.value })
                 }
-                onClick={verify}
+              />
+            </label>
+            <label>
+              Ответственный
+              <input
+                value={draft.assignee}
+                onChange={(event) =>
+                  setDraft({ ...draft, assignee: event.target.value })
+                }
+              />
+            </label>
+            <label>
+              Срок
+              <input
+                type="datetime-local"
+                value={draft.due_at}
+                onChange={(event) =>
+                  setDraft({ ...draft, due_at: event.target.value })
+                }
+              />
+            </label>
+            <label>
+              Статус
+              <select
+                value={draft.status}
+                onChange={(event) =>
+                  setDraft({ ...draft, status: event.target.value })
+                }
               >
-                Запустить проверку
+                {["draft", "active", "completed", "cancelled"].map((value) => (
+                  <option key={value} value={value}>
+                    {campaignStatusLabel(value)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="span-2">
+              Комментарий
+              <textarea
+                value={draft.comment}
+                onChange={(event) =>
+                  setDraft({ ...draft, comment: event.target.value })
+                }
+              />
+            </label>
+          </div>
+          {conflict ? (
+            <div role="alert" className="inline-error">
+              Кампанию изменил другой пользователь.
+              <Button busy={busy} variant="secondary" onClick={reread}>
+                Перечитать кампанию
               </Button>
             </div>
-            {item.asset_group_id ? (
-              <p className="vm-workflow-time">
-                Группа активов:{" "}
-                <a
-                  href={`/asset-groups?group=${encodeURIComponent(item.asset_group_id)}`}
-                >
-                  {item.asset_group_name || item.asset_group_id}
-                </a>
-              </p>
-            ) : null}
-            <h3>Кейсы · {item.cases?.length || 0}</h3>
-            <div className="vm-case-list">
-              {(item.cases || []).map((entry) => (
-                <a
-                  href={`/remediation?case=${encodeURIComponent(entry.case_id)}`}
-                  key={entry.case_id}
-                >
-                  <span className={`severity severity--${entry.severity}`}>
-                    {severityLabel(entry.severity)}
-                  </span>
-                  <div>
-                    <strong>{entry.cve || entry.title}</strong>
-                    <small>{entry.asset_id}</small>
-                  </div>
-                  <b>{remediationStatusLabel(entry.status)}</b>
-                </a>
+          ) : null}
+          <div className="action-row">
+            <Button
+              busy={busy}
+              disabled={conflict || !permissions.has("risk.manage")}
+              onClick={save}
+            >
+              Сохранить
+            </Button>
+            <Button
+              busy={busy}
+              disabled={
+                !permissions.has("tasks.execute") ||
+                !permissions.has("risk.manage") ||
+                !permissions.has("remediation.manage")
+              }
+              onClick={verify}
+            >
+              Запустить проверку
+            </Button>
+          </div>
+          {item.asset_group_id ? (
+            <p className="vm-workflow-time">
+              Группа активов:{" "}
+              <a
+                href={`/asset-groups?group=${encodeURIComponent(item.asset_group_id)}`}
+              >
+                {item.asset_group_name || item.asset_group_id}
+              </a>
+            </p>
+          ) : null}
+          <h3>Кейсы · {item.cases?.length || 0}</h3>
+          <div className="vm-case-list">
+            {(item.cases || []).map((entry) => (
+              <a
+                href={`/remediation?case=${encodeURIComponent(entry.case_id)}`}
+                key={entry.case_id}
+              >
+                <span className={`severity severity--${entry.severity}`}>
+                  {severityLabel(entry.severity)}
+                </span>
+                <div>
+                  <strong>{entry.cve || entry.title}</strong>
+                  <small>{entry.asset_id}</small>
+                </div>
+                <b>{remediationStatusLabel(entry.status)}</b>
+              </a>
+            ))}
+          </div>
+          <details>
+            <summary>История кампании ({item.events?.length || 0})</summary>
+            <ul className="audit-list">
+              {(item.events || []).map((event) => (
+                <li key={event.event_id}>
+                  <strong>{event.event_type}</strong> · {date(event.created_at)}
+                </li>
               ))}
-            </div>
-            <details>
-              <summary>История кампании ({item.events?.length || 0})</summary>
-              <ul className="audit-list">
-                {(item.events || []).map((event) => (
-                  <li key={event.event_id}>
-                    <strong>{event.event_type}</strong> ·{" "}
-                    {date(event.created_at)}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          </>
-        )}
-      </aside>
-    </div>
+            </ul>
+          </details>
+        </>
+      )}
+    </VmDrawer>
   );
 }
 

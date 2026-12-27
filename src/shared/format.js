@@ -9,6 +9,13 @@ export function formatCount(value) {
   return new Intl.NumberFormat("ru-RU").format(Number(value || 0));
 }
 
+const russianCount = new Intl.PluralRules("ru-RU");
+
+export function formatQuantity(value, one, few, many) {
+  const form = russianCount.select(Number(value || 0));
+  return `${formatCount(value)} ${form === "one" ? one : form === "few" ? few : many}`;
+}
+
 /** Shows the name; the ID is appended only when another item has the same name. */
 export function optionLabel(item, items = []) {
   if (!item) return "";

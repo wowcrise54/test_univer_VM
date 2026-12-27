@@ -458,7 +458,7 @@ function SchedulesTable({
   const [deleting, setDeleting] = useState(null);
   return (
     <div className="table-shell">
-      <table>
+      <table className="action-table">
         <thead>
           <tr>
             <th>Название</th>
@@ -485,19 +485,21 @@ function SchedulesTable({
               return (
                 <tr key={item.schedule_id}>
                   <td>{item.name}</td>
-                  <td>
+                  <td data-label="Задача">
                     <strong title={taskId || undefined}>
                       {task?.name || taskId || item.runbook_name || "—"}
                     </strong>
                   </td>
-                  <td>
+                  <td data-label="Расписание">
                     <span title={item.cron_expression}>
                       {describeCron(item.cron_expression)}
                     </span>
                     <small>{item.timezone}</small>
                   </td>
-                  <td>{formatDate(item.next_run_at)}</td>
-                  <td>
+                  <td data-label="Следующий запуск">
+                    {formatDate(item.next_run_at)}
+                  </td>
+                  <td data-label="Статус">
                     {item.enabled
                       ? runStatusLabel(item.last_status) || "Включено"
                       : "На паузе"}
@@ -610,7 +612,7 @@ function RunsPanel({
         }
       >
         <div className="table-shell">
-          <table>
+          <table className="action-table">
             <thead>
               <tr>
                 <th>Расписание</th>
@@ -630,16 +632,16 @@ function RunsPanel({
                 runs.map((item) => (
                   <tr key={item.run_id}>
                     <td>{item.runbook_name || item.runbook_id}</td>
-                    <td>{item.trigger_type}</td>
-                    <td>
+                    <td data-label="Триггер">{item.trigger_type}</td>
+                    <td data-label="Статус">
                       <span
                         className={`operation-status operation-status--${item.status}`}
                       >
                         {item.status}
                       </span>
                     </td>
-                    <td>{item.current_step + 1}</td>
-                    <td>{formatDate(item.created_at)}</td>
+                    <td data-label="Этап">{item.current_step + 1}</td>
+                    <td data-label="Создан">{formatDate(item.created_at)}</td>
                     <td>
                       <div className="row-actions">
                         <Button

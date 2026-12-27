@@ -1,3 +1,26 @@
+.applied-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  margin: 0 0 14px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.applied-filters span {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: var(--panel-muted);
+}
+.applied-filters b {
+  flex-basis: 100%;
+  padding: 8px 12px;
+  border-left: 3px solid var(--orange);
+  background: var(--warning-soft, #fff7e6);
+  color: var(--text);
+}
+
 .vulnerability-workspace-tabs {
   display: inline-flex;
   gap: 5px;

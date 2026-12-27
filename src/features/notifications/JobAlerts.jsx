@@ -1,16 +1,9 @@
 import { useState } from "react";
 import { usePolling } from "../../shared/usePolling.ts";
 import { api } from "../../api/client.js";
+import { alertScopes, canReadSource } from "../jobs/alertScopes.js";
 
-const labels = {
-  stalled: "Зависшие задания",
-  recovering: "Восстанавливаются после потери связи",
-  failed: "Сбои заданий за сутки",
-  operations: "Проблемные операции за сутки",
-  automations: "Запуски с ошибками и предупреждениями за сутки",
-};
-
-export function JobAlerts({ onNavigate }) {
+export function JobAlerts({ onNavigate, currentUser }) {
   const [data, setData] = useState(null);
   const [stale, setStale] = useState(false);
 
@@ -40,7 +33,10 @@ export function JobAlerts({ onNavigate }) {
 
   const counts = data?.counts ?? {};
   const nodes = Object.entries(data?.unavailable ?? {});
-  const entries = Object.entries(labels).filter(([key]) => counts[key] > 0);
+  const entries = Object.entries(alertScopes).filter(
+    ([key, scope]) =>
+      counts[key] > 0 && canReadSource(currentUser, scope.source),
+  );
   const down = counts.stalled || nodes.some(([, state]) => state === "down");
   const messages = [
     ...(stale ? ["Не удалось обновить состояние фоновых заданий"] : []),
@@ -48,7 +44,7 @@ export function JobAlerts({ onNavigate }) {
       ([role, state]) =>
         role + " — " + (state === "delayed" ? "задержка сигнала" : "нет связи"),
     ),
-    ...entries.map(([key, label]) => label + " · " + counts[key]),
+    ...entries.map(([key, scope]) => scope.label + " · " + counts[key]),
   ];
   return (
     <div aria-live="polite" aria-atomic="true">
@@ -64,17 +60,18 @@ export function JobAlerts({ onNavigate }) {
             <span>{messages.join(" • ")}</span>
           </div>
           <div className="system-banner__actions">
-            <button type="button" onClick={() => onNavigate("/jobs")}>
-              Открыть задания
-            </button>
-            {counts.operations > 0 && (
-              <button type="button" onClick={() => onNavigate("/operations")}>
-                К операциям
+            {entries.map(([key, scope]) => (
+              <button
+                type="button"
+                key={key}
+                onClick={() => onNavigate("/jobs?alert=" + key)}
+              >
+                {scope.action}
               </button>
-            )}
-            {counts.automations > 0 && (
-              <button type="button" onClick={() => onNavigate("/automations")}>
-                К автоматизациям
+            ))}
+            {(nodes.length > 0 || stale) && (
+              <button type="button" onClick={() => onNavigate("/jobs")}>
+                Открыть задания
               </button>
             )}
           </div>
