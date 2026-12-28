@@ -5,6 +5,7 @@ from pathlib import Path
 
 HEARTBEAT = Path("/tmp/mpvm-execution-ready")
 NODE_FILE = Path("/tmp/mpvm-runtime-node")
+BACKGROUND_HEARTBEAT = Path("/tmp/mpvm-background-ready")
 
 
 def execution_healthy() -> bool:
@@ -14,21 +15,25 @@ def execution_healthy() -> bool:
         return False
 
 
+def publish_background_heartbeat(node: str, warning: int) -> None:
+    # Publish a complete record after commit. Readers see either the previous
+    # confirmation or the new one, never a partially written timestamp.
+    now = time.time_ns()
+    temporary = BACKGROUND_HEARTBEAT.with_suffix(".tmp")
+    temporary.write_text(f"{node} {now} {now + warning * 1_000_000_000}\n", encoding="ascii")
+    temporary.replace(BACKGROUND_HEARTBEAT)
+
+
 def background_healthy() -> bool:
-    from uuid import UUID
+    # Keep both legacy Python entry points on the same probe as Compose.
+    import subprocess
 
     try:
-        node = UUID(NODE_FILE.read_text(encoding="ascii"))
-    except (OSError, ValueError):
-        return False
-
-    import psycopg
-
-    from .repositories import runtime_nodes
-
-    try:
-        return runtime_nodes.healthy(node)
-    except psycopg.Error:
+        return subprocess.run(
+            ["sh", Path(__file__).with_name("background_health.sh"), NODE_FILE, BACKGROUND_HEARTBEAT],
+            check=False,
+        ).returncode == 0
+    except OSError:
         return False
 
 

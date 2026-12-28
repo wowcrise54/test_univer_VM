@@ -204,13 +204,25 @@ def worker_status(ready: bool) -> jobs.Row:
     return {**counts, "state": "ok", "message": "Фоновые исполнители готовы."}
 
 
+def _heartbeat(
+    node: UUID, role: str, kinds: list[str] | None, on_heartbeat: Callable[[], None] | None,
+) -> None:
+    runtime_nodes.heartbeat(node, role, kinds)
+    if on_heartbeat is not None:
+        try:
+            on_heartbeat()
+        except OSError:
+            # Let the old confirmation expire without interrupting job lease renewal.
+            log_exception("runtime", "node.local_heartbeat.failed", role=role)
+
+
 def work_once(
     shutdown: Event, node: UUID | None = None, kinds: list[str] | None = None,
-    *, terminate_worker: Callable[[], None] | None = None,
+    *, terminate_worker: Callable[[], None] | None = None, on_heartbeat: Callable[[], None] | None = None,
 ) -> bool:
     def announce() -> None:
         if node is not None:
-            runtime_nodes.heartbeat(node, "worker", kinds)
+            _heartbeat(node, "worker", kinds, on_heartbeat)
 
     return WorkflowEngine(jobs, HANDLERS).work_once(
         shutdown, kinds, announce=announce, terminate_worker=terminate_worker,
@@ -219,7 +231,7 @@ def work_once(
 
 def run(
     role: str, stop: Event, node: UUID | None = None, kinds: list[str] | None = None,
-    *, terminate_worker: Callable[[], None] | None = None,
+    *, terminate_worker: Callable[[], None] | None = None, on_heartbeat: Callable[[], None] | None = None,
 ) -> None:
     node = node or uuid4()
     # The lease leaves one heartbeat before the recovery deadline. Reserve
@@ -237,9 +249,11 @@ def run(
                         next_recovery = monotonic() + recovery_interval
                     busy = count == 100
                 else:
-                    busy = work_once(stop, node, kinds, terminate_worker=terminate_worker)
+                    busy = work_once(
+                        stop, node, kinds, terminate_worker=terminate_worker, on_heartbeat=on_heartbeat,
+                    )
                 if monotonic() >= next_signal:
-                    runtime_nodes.heartbeat(node, role, kinds)
+                    _heartbeat(node, role, kinds, on_heartbeat)
                     next_signal = monotonic() + TIMING.heartbeat
                 if busy:
                     continue

@@ -1,37 +1,82 @@
-import subprocess
-import sys
+from contextlib import contextmanager
+from threading import Event
 from uuid import uuid4
 
+import psycopg
+import pytest
+
+from app import worker_health
+from app.job_settings import TIMING
 from app.persistence.connection import connect
-from app.repositories import runtime_nodes
+from app.repositories import jobs, runtime_nodes
+from app.services import job_runtime
 
 
-def test_background_probe_checks_only_its_node_without_loading_workers(test_db, tmp_path):
+def test_database_health_checks_only_the_requested_node(test_db):
     node = uuid4()
-    node_file = tmp_path / "node"
-    node_file.write_text(str(node), encoding="ascii")
-    code = """
-import sys
-from pathlib import Path
-from app import diagnostics, worker_health
-
-worker_health.NODE_FILE = Path(sys.argv[1])
-healthy = worker_health.background_healthy()
-assert diagnostics._LISTENER is None
-for module in ("app.repositories.bundle", "app.repositories.jobs", "app.services", "app.bootstrap", "fastapi"):
-    assert module not in sys.modules, module
-print(healthy)
-"""
-
-    def probe():
-        return subprocess.check_output(
-            [sys.executable, "-c", code, str(node_file)], text=True, timeout=15,
-        ).strip()
-
     runtime_nodes.heartbeat(uuid4(), "worker")
-    assert probe() == "False"
+    assert not runtime_nodes.healthy(node)
     runtime_nodes.heartbeat(node, "worker")
-    assert probe() == "True"
+    assert runtime_nodes.healthy(node)
     with connect() as conn:
         conn.execute("UPDATE runtime_nodes SET seen_at=now()-interval '1 hour' WHERE id=%s", (node,))
-    assert probe() == "False"
+    assert not runtime_nodes.healthy(node)
+
+
+def test_failed_transaction_does_not_refresh_local_health(test_db, monkeypatch, tmp_path):
+    node = uuid4()
+    marker = tmp_path / "ready"
+    monkeypatch.setattr(worker_health, "BACKGROUND_HEARTBEAT", marker)
+
+    def publish():
+        worker_health.publish_background_heartbeat(str(node), TIMING.warning)
+
+    @contextmanager
+    def failing_commit():
+        with connect() as conn:
+            yield conn
+            raise psycopg.OperationalError("rollback heartbeat")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_nodes, "connect", failing_commit)
+        with pytest.raises(psycopg.OperationalError):
+            job_runtime._heartbeat(node, "worker", None, publish)
+        assert not marker.exists()
+    assert not runtime_nodes.healthy(node)
+
+    job_runtime._heartbeat(node, "worker", None, publish)
+    assert runtime_nodes.healthy(node)
+    previous = marker.read_bytes()
+    monkeypatch.setattr(runtime_nodes, "connect", failing_commit)
+    with pytest.raises(psycopg.OperationalError):
+        job_runtime._heartbeat(node, "worker", None, publish)
+    assert marker.read_bytes() == previous
+
+
+@pytest.mark.parametrize("role", ["worker", "scheduler"])
+def test_idle_process_publishes_only_after_commit(test_db, role):
+    stop = Event()
+    node = uuid4()
+    observations = []
+
+    def published():
+        stop.set()
+        observations.append(runtime_nodes.healthy(node))
+
+    job_runtime.run(role, stop, node, on_heartbeat=published)
+    assert observations == [True]
+    assert not runtime_nodes.healthy(node)
+
+
+def test_active_job_confirms_node_even_before_poll_loop_resumes(test_db, monkeypatch):
+    node = uuid4()
+    announced = Event()
+    observations = []
+
+    def handler(job, stop):
+        observations.append(announced.wait(10) and runtime_nodes.healthy(node))
+
+    monkeypatch.setitem(job_runtime.HANDLERS, "test", handler)
+    jobs.submit_singleton("test", {})
+    assert job_runtime.work_once(Event(), node, ["test"], on_heartbeat=announced.set)
+    assert observations == [True]
