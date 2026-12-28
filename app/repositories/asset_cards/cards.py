@@ -17,8 +17,9 @@ from ...persistence.sql import validated_sort_sql
 from ..jobs import inventory_updated
 from ..scan_tasks.postprocess import assert_owner
 from ..search_patterns import contains_literal
-from .inventory import replace_asset_card_software_inventory
+from .inventory import build_asset_card_software_inventory_rows, replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
+from .save_state import INVENTORY_VERSION, SECTIONS, SaveState, signature
 from .search_index import build_asset_card_search_rows, replace_asset_card_search_index
 from .vulnerabilities import ASSET_CARD_BASE_COLUMNS, load_asset_card_structure, load_asset_card_vulnerabilities
 
@@ -75,6 +76,7 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
         asset_id=asset_id,
         operation="upsert_asset_card",
         duration_ms=save_duration_ms,
+        stages_ms=(card.get("stats") or {}).get("save_stages_ms", {}),
         node_count=len(card.get("nodes") or []),
         collection_count=len(card.get("collections") or []),
         table_row_count=len(card.get("table_rows") or []),
@@ -100,9 +102,14 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
     # replace an archived card, including a card rebound to a canonical id.
     incomplete = (card.get("stats") or {}).get("complete") is False
 
+    state = SaveState(remote_asset_id)
+    documents = {
+        key: json.dumps(strip_asset_card_raw(card.get(key) or ({} if key == "vulnerabilities" else [])), ensure_ascii=False)
+        for key in SECTIONS
+    }
+    state.mark("prepare_documents")
     with connection.connect() as conn:
         locks._lock_vulnerability_passport_writes(conn, shared=True)
-        current = datetime.now(UTC).isoformat(timespec="microseconds")
         asset_id = canonical_asset_card_id(
             conn,
             remote_asset_id=remote_asset_id,
@@ -110,6 +117,11 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
             hostname=hostname,
             ip_address=ip_address,
         )
+        state.asset_id = asset_id
+        state.load(conn)
+        dirty = state.inputs(card, root, data, documents)
+        current = datetime.now(UTC).isoformat(timespec="microseconds")
+        state.mark("check_inputs")
         row = conn.execute(
             """
             INSERT INTO asset_cards (
@@ -135,13 +147,13 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                     THEN asset_cards.root_json ELSE EXCLUDED.root_json END,
                 metadata_json = CASE WHEN asset_cards.metadata_json = EXCLUDED.metadata_json
                     THEN asset_cards.metadata_json ELSE EXCLUDED.metadata_json END,
-                nodes_json = CASE WHEN asset_cards.nodes_json = EXCLUDED.nodes_json
+                nodes_json = CASE WHEN %s OR asset_cards.nodes_json = EXCLUDED.nodes_json
                     THEN asset_cards.nodes_json ELSE EXCLUDED.nodes_json END,
-                collections_json = CASE WHEN asset_cards.collections_json = EXCLUDED.collections_json
+                collections_json = CASE WHEN %s OR asset_cards.collections_json = EXCLUDED.collections_json
                     THEN asset_cards.collections_json ELSE EXCLUDED.collections_json END,
-                table_rows_json = CASE WHEN asset_cards.table_rows_json = EXCLUDED.table_rows_json
+                table_rows_json = CASE WHEN %s OR asset_cards.table_rows_json = EXCLUDED.table_rows_json
                     THEN asset_cards.table_rows_json ELSE EXCLUDED.table_rows_json END,
-                vulnerabilities_json = CASE WHEN asset_cards.vulnerabilities_json = EXCLUDED.vulnerabilities_json
+                vulnerabilities_json = CASE WHEN %s OR asset_cards.vulnerabilities_json = EXCLUDED.vulnerabilities_json
                     THEN asset_cards.vulnerabilities_json ELSE EXCLUDED.vulnerabilities_json END,
                 software_inventory_updated_at = EXCLUDED.software_inventory_updated_at,
                 stats_json = EXCLUDED.stats_json,
@@ -167,15 +179,16 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 clean_value(card.get("timeline_token")),
                 json.dumps(root, ensure_ascii=False),
                 json.dumps(card.get("metadata") or {}, ensure_ascii=False),
-                json.dumps(strip_asset_card_raw(card.get("nodes") or []), ensure_ascii=False),
-                json.dumps(strip_asset_card_raw(card.get("collections") or []), ensure_ascii=False),
-                json.dumps(strip_asset_card_raw(card.get("table_rows") or []), ensure_ascii=False),
-                json.dumps(strip_asset_card_raw(card.get("vulnerabilities") or {}), ensure_ascii=False),
+                documents["nodes"] if "nodes" in dirty else "[]",
+                documents["collections"] if "collections" in dirty else "[]",
+                documents["table_rows"] if "table_rows" in dirty else "[]",
+                documents["vulnerabilities"] if "vulnerabilities" in dirty else "{}",
                 json.dumps(card.get("stats") or {}, ensure_ascii=False),
                 "{}",
                 current,
                 current,
                 current,
+                *(key not in dirty for key in SECTIONS),
                 incomplete,
             ),
         ).fetchone()
@@ -183,15 +196,40 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
             return None
         from .cache import replace_asset_card_cache
 
-        replace_asset_card_cache(conn, asset_id, card, current)
-        fields = build_asset_card_search_rows(card)
-        replace_asset_card_search_index(conn, asset_id, card, current, fields)
-        replace_asset_card_software_inventory(conn, asset_id, card, current, fields, mark_updated=False)
-        inventory_updated(conn, asset_id)
+        state.mark("parent")
+        replace_asset_card_cache(conn, asset_id, card, current, dirty=dirty, state=state)
+        search_changed = state.changed("search")
+        inventory_changed = state.software_changed(card, root, data)
+        if search_changed or inventory_changed:
+            fields = build_asset_card_search_rows(card)
+            state.mark("build_search")
+            if search_changed:
+                replace_asset_card_search_index(conn, asset_id, card, current, fields, state.mark)
+                state.mark("write_search")
+            if inventory_changed:
+                software = build_asset_card_software_inventory_rows(card, fields)
+                state.current["inventory"] = signature((INVENTORY_VERSION, software))
+                if state.changed("inventory"):
+                    replace_asset_card_software_inventory(
+                        conn, asset_id, card, current, mark_updated=False, prepared=software,
+                    )
+                state.mark("software")
+        if not inventory_changed:
+            state.current["inventory"] = state.previous["inventory"]
+
+        # Both CTI assessment and remediation consume this outbox event.
+        # An unchanged CTI inventory can reuse only a previously current result.
+        if not state.changed("assessment") and (card.get("stats") or {}).get("complete") is True:
+            state.carry_assessment(conn, current)
+        if any(state.changed(key) for key in ("inventory", "assessment", "vulnerabilities", "links")):
+            inventory_updated(conn, asset_id)
+        state.save(conn, current)
+        state.mark("publish")
         save_duration_ms = round((datetime.now(UTC) - write_started).total_seconds() * 1000, 2)
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):
             stats["save_duration_ms"] = save_duration_ms
+            stats["save_stages_ms"] = state.stages
             conn.execute(
                 "UPDATE asset_cards SET stats_json = %s WHERE asset_id = %s",
                 (json.dumps(stats, ensure_ascii=False), asset_id),

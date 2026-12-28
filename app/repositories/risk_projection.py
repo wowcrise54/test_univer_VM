@@ -13,8 +13,8 @@ from .risk_model import MODEL_VERSION, RISK_COUNTS, _risk_sql, queue_source
 _LOCK = 530_951_729_318_349
 _CHANGE_LIMIT = 256
 _REVISION = """
-    SELECT coalesce(sum(coverage + remediation + passports + context),0)::bigint AS source_revision,
-           coalesce(sum(coverage + passports + context),0)::bigint AS dimensions
+    SELECT coalesce(sum(risk_inputs + risk_cases),0)::bigint AS source_revision,
+           coalesce(sum(risk_inputs),0)::bigint AS dimensions
     FROM snapshot_revisions
 """
 _SOURCE = f"""
@@ -48,7 +48,8 @@ def schedule(conn: Connection[jobs.Row]) -> None:
     if row:
         # A time boundary can change the result without a write to any input table.
         boundary = row["valid_until"].isoformat() if row["expired"] else "write"
-        key = f"{MODEL_VERSION}:{row['source_revision']}:{boundary}"
+        # The previous coverage-based revision can have the same number.
+        key = f"{MODEL_VERSION}:inputs-v1:{row['source_revision']}:{boundary}"
         jobs.schedule_projection(conn, "risk_projection", key, 1, row["parent"])
 
 
