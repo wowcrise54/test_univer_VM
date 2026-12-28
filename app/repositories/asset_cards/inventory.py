@@ -150,8 +150,9 @@ def replace_asset_card_software_inventory(
     search_rows: list[tuple[Any, ...]] | None = None,
     *,
     mark_updated: bool = True,
+    prepared: list[tuple[Any, ...]] | None = None,
 ) -> int:
-    rows = build_asset_card_software_inventory_rows(card, search_rows)
+    rows = prepared if prepared is not None else build_asset_card_software_inventory_rows(card, search_rows)
     conn.execute("SELECT id FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,))
     with conn.cursor() as cur:
         _merge_structure(
@@ -174,6 +175,7 @@ def replace_asset_card_software_inventory(
             [(asset_id, *row[1:], updated_at) for row in rows],
         )
     if mark_updated:
+        conn.execute("DELETE FROM asset_card_save_state WHERE asset_id=%s", (asset_id,))
         conn.execute(
             "UPDATE asset_cards SET software_inventory_updated_at = %s WHERE asset_id = %s",
             (updated_at, asset_id),

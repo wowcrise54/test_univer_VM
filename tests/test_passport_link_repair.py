@@ -1,10 +1,18 @@
 from unittest.mock import Mock, call
 
+import pytest
+
 from app.services import passport_link_repair as repair
 
 
+@pytest.fixture(autouse=True)
+def memory_progress(monkeypatch):
+    monkeypatch.setattr(repair.link_progress, "load", lambda: ("repair", 0, 0, 0))
+    monkeypatch.setattr(repair.link_progress, "save", lambda version, *_: version + 1)
+
+
 def test_repair_retries_same_cursor_and_revisits_unmatched_rows(monkeypatch):
-    scheduler = repair.PassportLinkRepairScheduler(Mock())
+    scheduler = repair.PassportLinkRepairScheduler(Mock(), pause=0.1)
     review = Mock()
     monkeypatch.setattr(scheduler, "_review", review)
     batch = Mock(side_effect=[(5, 5, 3), None, RuntimeError("retry"), (5, 0, 0), (5, 2, 0)])
