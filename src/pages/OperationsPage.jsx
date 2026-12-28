@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { operationKindLabel, operationStatusLabel, messageLabel } from "../shared/labels.js";
-import { formatDate } from "../shared/format.js";
+import { formatDate, formatQuantity } from "../shared/format.js";
 import { createPortal } from "react-dom";
 import { api, createIdempotencyKey, downloadApiFile } from "../api/client.js";
 import {
@@ -391,7 +391,7 @@ export function OperationsPage({
           className="table-shell operation-table-shell"
           aria-busy={loading ? "true" : undefined}
         >
-          <table className="operation-table">
+          <table className="operation-table action-table">
             <thead>
               <tr>
                 <SortableHeader column="status" sort={sort} onSort={changeSort}>
@@ -467,7 +467,7 @@ export function OperationsPage({
                         label="ID операции"
                       />
                     </td>
-                    <td>
+                    <td data-label="Объект">
                       <span className="operation-subject">
                         <SubjectLabel subject={operation.subject} />
                       </span>
@@ -489,7 +489,7 @@ export function OperationsPage({
                       </div>
                       <small>{operation.progress_percent || 0}%</small>
                     </td>
-                    <td>{formatDate(operation.updated_at)}</td>
+                    <td data-label="Обновлено">{formatDate(operation.updated_at)}</td>
                     <td>
                       <div className="row-actions">
                         <Button
@@ -733,7 +733,7 @@ function OperationDetail({
         ) : null}
         <Disclosure
           title="Хронология"
-          meta={`${(operation.events || []).length} событий`}
+          meta={formatQuantity(operation.events?.length, "событие", "события", "событий")}
           defaultOpen={ACTIVE_STATUSES.has(operation.status)}
         >
           <section className="operation-timeline">

@@ -16,11 +16,11 @@ from zipfile import BadZipFile, ZipExtFile, ZipFile
 from zlib import error as ZipDecodeError
 
 import requests
-from fastapi import HTTPException
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
 from ..diagnostics import log_event
+from ..domain.errors import ServiceError
 from ..repositories import passport_refresh
 from ..repositories.asset_cards.wazuh_match import inventory_package_names
 from ..repositories.passports.wazuh_cti import (
@@ -74,7 +74,7 @@ def collect_snapshot(
         try:
             payload = json.loads(line)["payload"]
             parsed = summarize_record(cve, payload, require_rules=not targets.get(cve))
-        except (HTTPException, KeyError, TypeError, ValueError):
+        except (ServiceError, KeyError, TypeError, ValueError):
             if known:
                 observed.add(cve)
                 failures[cve] = (passport_id, 502, 1, "Некорректная запись CVE в снимке Wazuh CTI.")

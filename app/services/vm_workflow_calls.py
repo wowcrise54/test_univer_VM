@@ -4,20 +4,23 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import psycopg
-from fastapi import BackgroundTasks
 
-from .. import db
-from ..api.schemas import (
+from ..contracts import (
     AssetCardRefreshScanRequest,
     StartScannerTaskRequest,
 )
+from ..core.ports import Provider, ServicesVmWorkflowCallsPorts, provider
+from ..core.tasks import PendingCalls
+from ..repositories.scan_tasks import tasks as tasks_repo
 from ..services.scanner_task_launch import (
     _start_scanner_task_request,
 )
-from .main_host import host
 
 if TYPE_CHECKING:
-    from ..mpvm_client import MpVmClient
+    from ..mpvm.client import MpVmClient
+
+
+ports: Provider[ServicesVmWorkflowCallsPorts] = provider(ServicesVmWorkflowCallsPorts)
 
 
 def start_vm_scan_child(task_id: str, options: dict[str, Any], workflow_id: str) -> dict[str, Any]:
@@ -32,9 +35,9 @@ def start_vm_verification_children(
     errors: list[dict[str, str]] = []
     payload = AssetCardRefreshScanRequest(**options)
     for asset_id in asset_ids:
-        tasks = BackgroundTasks()
+        tasks = PendingCalls()
         try:
-            result = host.refresh_asset_card_by_scan(
+            result = ports().refresh_asset_card_by_scan(
                 asset_id, payload, tasks, idempotency_key=f"vm-workflow:{workflow_id}:asset:{asset_id}",
             )
             operation_id = result.get("operation_id") or result.get("postprocess_run_id")
@@ -50,29 +53,30 @@ def start_vm_verification_children(
 def start_team_scanner_task(
     task_id: str, options: dict[str, Any], idempotency_key: str | None, actor: str | None,
 ) -> dict[str, Any]:
+    deps = ports()
     start_options = StartScannerTaskRequest(**options)
     result = _start_scanner_task_request(task_id, start_options, idempotency_key)
     operation_id = result.get("operation_id") or result.get("postprocess_run_id")
     if operation_id:
         try:
-            workflow = host.CONTAINER.services.vm_workflows.track_scan(
+            workflow = deps.CONTAINER.services.vm_workflows.track_scan(
                 task_id=task_id, operation_id=str(operation_id), options=start_options.model_dump(),
                 actor=actor, idempotency_key=idempotency_key,
             )
             result["workflow_id"] = workflow["workflow_id"]
             result["workflow"] = workflow
         except psycopg.Error:
-            host.log_exception("vm-workflow", "team_scan.workflow_tracking_failed", operation_id=operation_id)
+            deps.log_exception("vm-workflow", "team_scan.workflow_tracking_failed", operation_id=operation_id)
     return result
 
 
 def stop_team_scanner_task(task_id: str) -> dict[str, Any]:
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     response = client.stop_scanner_task(token, task_id)
-    db.update_scan_task_status(task_id, "stop_requested", response)
+    tasks_repo.update_scan_task_status(task_id, "stop_requested", response)
     return response
 
 
 def _mpvm_call(action: Callable[[MpVmClient, str], Any]) -> Any:
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     return action(client, token)

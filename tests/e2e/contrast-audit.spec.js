@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
+import { routes } from "../../src/app/navigation.js";
 
 const API_ROUTE = /^https?:\/\/[^/]+\/api(?:\/|$)/;
 const PERMISSIONS = [
@@ -7,6 +8,10 @@ const PERMISSIONS = [
   "connection.read",
   "connection.manage",
   "tasks.read",
+  "tasks.team",
+  "task_presets.read",
+  "task_presets.manage",
+  "security.jobs.read",
   "tasks.manage",
   "tasks.execute",
   "operations.read",
@@ -39,21 +44,6 @@ const PERMISSIONS = [
   "security.roles.read",
   "security.audit.read",
   "asset_groups.read",
-];
-const PAGES = [
-  "/dashboards",
-  "/export",
-  "/vulnerabilities",
-  "/remediation",
-  "/operations",
-  "/tasks",
-  "/asset-groups",
-  "/asset-cards",
-  "/automations",
-  "/asset-query",
-  "/passports",
-  "/task-presets",
-  "/users",
 ];
 const WIDTHS = (process.env.AUDIT_WIDTHS || "360,768,1280")
   .split(",")
@@ -164,6 +154,51 @@ function response(path) {
       },
     };
   if (path === "/api/scanner-tasks") return TASKS;
+  if (path === "/api/system/jobs")
+    return {
+      nodes: { message: "Все исполнители готовы", workers: 1, schedulers: 1 },
+      execution_mode: "embedded",
+      counts: { failed: 1 },
+      rows: [
+        {
+          id: 5,
+          kind: "assessment",
+          state: "failed",
+          attempts: 5,
+          progress: 25,
+          version: "5",
+        },
+      ],
+      has_more: false,
+    };
+  if (path === "/api/asset-cards/local")
+    return {
+      rows: [{ ...FINDING, last_seen: new Date().toISOString() }],
+      total: 1,
+    };
+  if (path === "/api/vulnerability-passports/local")
+    return {
+      rows: [
+        {
+          internal_id: "p",
+          name: "Тестовый паспорт",
+          has_detail: true,
+          detail_updated_at: new Date().toISOString(),
+        },
+      ],
+      total: 1,
+    };
+  if (path === "/api/operations")
+    return {
+      rows: ["succeeded", "custom_status"].map((status) => ({
+        operation_id: status,
+        subject_label: "Тестовый актив",
+        status,
+        kind: "asset_card_build",
+        progress_percent: 100,
+      })),
+      total: 2,
+    };
   if (path === "/api/scanner-task-folders") return { rows: FOLDERS };
   if (path === "/api/auth/users") return { rows: USERS };
   if (path === "/api/auth/roles")
@@ -326,6 +361,60 @@ function auditContrast() {
 }
 
 for (const theme of THEMES) {
+  test(`global search stays inside the viewport in ${theme}`, async ({
+    page,
+  }) => {
+    await page.addInitScript(
+      (value) => localStorage.setItem("mpvm-client-theme", value),
+      theme,
+    );
+    await page.route(API_ROUTE, (route) => {
+      const path = new URL(route.request().url()).pathname;
+      const data = response(path);
+      if (path === "/api/auth/me")
+        data.user.display_name =
+          "Администратор демонстрационного рабочего пространства";
+      if (path === "/api/session") data.connected = false;
+      if (path === "/api/search")
+        return route.fulfill({
+          json: {
+            items: Array.from({ length: 10 }, (_, i) => ({
+              id: i,
+              type: "asset",
+              title: "demo-linux-" + i,
+              href: "/asset-cards?asset=" + i,
+            })),
+          },
+        });
+      return route.fulfill({ json: data });
+    });
+    await page.goto("/asset-cards");
+    const search = page.getByLabel("Глобальный поиск");
+    await search.fill("demo-linux");
+    await expect(page.getByText("demo-linux-0", { exact: true })).toBeVisible();
+    for (const width of [320, 360, 390, 720, 721, 760, 768, 1024, 1280, 1440]) {
+      await page.setViewportSize({ width, height: 600 });
+      const list = page.locator(".global-search__results");
+      await expect
+        .poll(
+          async () => {
+            const box = await list.boundingBox();
+            return (
+              !!box &&
+              box.x >= 0 &&
+              box.x + box.width <= width + 1 &&
+              box.y + box.height <= 601
+            );
+          },
+          { timeout: 1600, message: "Result list at " + width },
+        )
+        .toBe(true);
+      expect((await search.boundingBox()).width).toBeGreaterThanOrEqual(200);
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBeLessThanOrEqual(width + 1);
+    }
+  });
   for (const width of WIDTHS) {
     test(`${theme} theme contrast audit at ${width}px`, async ({ page }) => {
       test.setTimeout(240000);
@@ -341,25 +430,44 @@ for (const theme of THEMES) {
         }),
       );
       const report = [];
-      for (const path of PAGES) {
+      for (const { path, title } of routes) {
         await page.goto(path);
         await expect(page.locator("main.workspace h1")).toBeVisible();
+        await expect(page.locator("main.workspace h1")).toHaveText(title);
+        await expect(
+          page.getByText("Загрузка раздела…", { exact: true }),
+        ).toHaveCount(0);
+        if (path === "/task-presets")
+          await expect(
+            page.getByRole("button", { name: /Новый пресет/ }),
+          ).toBeVisible();
+        if (path === "/asset-cards")
+          await expect(page.locator(".freshness--fresh")).toBeVisible();
+        if (path === "/operations")
+          await expect(
+            page.locator(".operation-status--succeeded"),
+          ).toBeVisible();
+        if (path === "/passports") {
+          await page
+            .getByRole("button", { name: "Сохранённые", exact: true })
+            .click();
+          await expect(page.locator(".freshness--fresh")).toBeVisible();
+        }
         const labels =
           path === "/dashboards"
             ? ["Обзор риска", "Контроль и отчёты", "Статистика устранений"]
             : [null];
         for (const label of labels) {
-          if (label)
-            await page
-              .getByRole("button", { name: label })
-              .click()
-              .catch(() => {});
+          if (label) await page.getByRole("button", { name: label }).click();
           await page.waitForTimeout(250);
           for (const summary of await page
             .locator("main .disclosure > summary")
             .all())
             if (!(await summary.evaluate((el) => el.parentElement.open)))
               await summary.click();
+          await expect(
+            page.getByText("Не удалось открыть раздел", { exact: true }),
+          ).toHaveCount(0);
           const result = await page.evaluate(auditContrast);
           const name = `${path}${label ? `#${label}` : ""}`;
           report.push({ path: name, ...result });
@@ -385,8 +493,8 @@ for (const theme of THEMES) {
   }
 }
 
-for (const width of WIDTHS) {
-  test(`"Ещё" is a dropdown that closes on Escape and outside click at ${width}px`, async ({
+for (const width of new Set([...WIDTHS, 320, 390, 1220, 1221])) {
+  test(`secondary navigation and saved assets stay reachable at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 900 });
@@ -398,6 +506,22 @@ for (const width of WIDTHS) {
     await page.goto("/tasks");
     const more = page.locator(".nav-more");
     const panel = page.locator(".nav-more__panel");
+    const active = page.locator('.nav a[aria-current="page"]');
+    if (width > 1220) {
+      await expect(active).toBeVisible({ timeout: 3000 });
+      await expect(
+        page.getByRole("group", { name: "Администрирование" }),
+      ).toBeVisible();
+      await expect(page.locator('.nav a[href="/operations"]')).toBeVisible();
+      await expect(more.locator("summary")).toBeHidden();
+      await page.keyboard.press("Escape");
+      await expect(active).toBeVisible();
+      return;
+    }
+    await expect(more.locator("summary")).toBeInViewport({
+      ratio: 1,
+      timeout: 3000,
+    });
     await expect(panel).toBeHidden();
     await more.locator("summary").click();
     await expect(panel).toBeVisible();
@@ -421,6 +545,94 @@ for (const width of WIDTHS) {
     expect(labels.every(Boolean)).toBe(true);
   });
 }
+
+test("phone lists fit available width across team, reporting and administration screens", async ({
+  page,
+}) => {
+  await page.route(API_ROUTE, (r) =>
+    r.fulfill({ json: response(new URL(r.request().url()).pathname) }),
+  );
+  await page.setViewportSize({ width: 360, height: 800 });
+  const clipped = [];
+  for (const path of [
+    "/scans",
+    "/task-presets",
+    "/jobs",
+    "/users",
+    "/remediation",
+    "/automations",
+    "/asset-query",
+  ]) {
+    await page.goto(path);
+    const table = page.locator("main table").first();
+    await expect(table).toBeVisible();
+    const bounds = await table.boundingBox();
+    if (bounds.x < 0 || bounds.x + bounds.width > 360) clipped.push(path);
+  }
+  expect(clipped).toEqual([]);
+});
+
+test("phone tables show row actions without sideways scrolling", async ({
+  page,
+}) => {
+  await page.route(API_ROUTE, (r) =>
+    r.fulfill({ json: response(new URL(r.request().url()).pathname) }),
+  );
+  for (const [path, table] of [
+    ["/asset-cards", ".asset-card-list-table"],
+    ["/operations", ".operation-table"],
+    ["/passports", ".passport-table"],
+  ]) {
+    await page.goto(path);
+    if (path === "/passports")
+      await page
+        .getByRole("button", { name: "Сохранённые", exact: true })
+        .click();
+    const open = page
+      .locator(table)
+      .getByRole("button", { name: "Открыть", exact: true })
+      .first();
+    await expect(open).toBeVisible({ timeout: 4000 });
+    for (const width of [320, 360, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      const { x, width: w } = await open.boundingBox();
+      expect(x).toBeGreaterThanOrEqual(0);
+      expect(x + w).toBeLessThanOrEqual(width);
+      expect(
+        await open.evaluate((el) => el.closest(".table-shell").scrollLeft),
+      ).toBe(0);
+    }
+    if (path === "/asset-cards") {
+      await page.setViewportSize({ width: 768, height: 900 });
+      const sorted = page.locator(
+        ".asset-card-list-table th[aria-sort=descending]",
+      );
+      await expect(sorted.locator("svg")).toBeVisible({ timeout: 2000 });
+      expect(
+        await sorted
+          .locator("button span")
+          .first()
+          .evaluate(
+            (el) => el.clientHeight / parseFloat(getComputedStyle(el).fontSize),
+          ),
+      ).toBeLessThan(2);
+      await page.setViewportSize({ width: 360, height: 800 });
+      const sort = page.getByRole("button", { name: /Сортировать «Актив»/ });
+      await sort.focus();
+      await page.keyboard.press("Enter");
+      await expect(sort.locator("..")).toHaveAttribute(
+        "aria-sort",
+        "ascending",
+      );
+      await open.click();
+      await expect(
+        page.getByRole("dialog", { name: "Карточка актива" }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(open).toBeFocused();
+    }
+  }
+});
 
 test("tasks page has no horizontal scroll at 1280px", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });

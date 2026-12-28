@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .. import auth as app_auth
-from .. import db
+from ..core.ports import ApiMiddlewarePorts, Provider, provider
 from ..diagnostics import (
     capture_http_traffic,
     debug_mode_enabled,
@@ -22,7 +22,11 @@ from ..diagnostics import (
     parse_http_body,
     redact,
 )
-from ..services.main_host import host
+from ..domain.errors import ServiceError
+from ..mpvm_identity import Principal, current
+from ..persistence import connection
+
+ports: Provider[ApiMiddlewarePorts] = provider(ApiMiddlewarePorts)
 
 
 def auth_error(status_code: int, code: str, message: str) -> JSONResponse:
@@ -33,6 +37,7 @@ def auth_error(status_code: int, code: str, message: str) -> JSONResponse:
 
 
 async def application_auth_middleware(request: Request, call_next):
+    deps = ports()
     path = request.url.path
     # SameSite=strict still sends the cookie from sibling subdomains, so only
     # same-origin (or user-initiated "none") browser mutations are accepted,
@@ -40,14 +45,18 @@ async def application_auth_middleware(request: Request, call_next):
     if (
         request.method not in {"GET", "HEAD", "OPTIONS"}
         and request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}
-        and (request.headers.get("origin") or "").rstrip("/") not in host.SETTINGS.cors_origins
+        and (request.headers.get("origin") or "").rstrip("/") not in deps.SETTINGS.cors_origins
     ):
         return auth_error(403, "CROSS_SITE_REQUEST", "Межсайтовый запрос отклонён.")
-    if not path.startswith("/api/") or path in host.PUBLIC_API_PATHS or request.method == "OPTIONS":
+    if not path.startswith("/api/") or path in deps.PUBLIC_API_PATHS or request.method == "OPTIONS":
         return await call_next(request)
     try:
         # Session lookup is blocking SQL: keep it off the event loop.
-        user = await run_in_threadpool(app_auth.get_session_user, request.cookies.get(app_auth.COOKIE_NAME))
+        token = request.cookies.get(app_auth.COOKIE_NAME)
+        if request.method in {"GET", "HEAD"} and (path == "/api/operations" or path.startswith("/api/operations/")):
+            user = await run_in_threadpool(app_auth.get_session_user, token, touch=False)
+        else:
+            user = await run_in_threadpool(app_auth.get_session_user, token)
     except psycopg.Error:
         return auth_error(503, "AUTH_DATABASE_UNAVAILABLE", "Авторизация временно недоступна.")
     if not user:
@@ -71,8 +80,12 @@ async def application_auth_middleware(request: Request, call_next):
             target_id=path,
         )
         return auth_error(403, "PERMISSION_DENIED", f"Недостаточно прав: {permission}.")
-    response = await call_next(request)
-    if permission in host.AUDITED_PERMISSIONS and response.status_code < 400:
+    context = current.set(Principal(int(user["id"])))
+    try:
+        response = await call_next(request)
+    finally:
+        current.reset(context)
+    if permission in deps.AUDITED_PERMISSIONS and response.status_code < 400:
         await run_in_threadpool(
             app_auth.audit_event,
             request=request,
@@ -177,13 +190,38 @@ def _capture_inbound_response(
                     **base,
                 )
             except Exception:
-                host.log_exception("app", "debug.capture.failed", direction="response")
+                ports().log_exception("app", "debug.capture.failed", direction="response")
 
     response.body_iterator = tap()
 
 
 async def diagnostic_http_middleware(request: Request, call_next):
-    trace_id = normalize_correlation_id(request.headers.get("x-trace-id")) or new_trace_id()
+    from .. import tracing
+    from ..telemetry import observe
+
+    started = time.perf_counter()
+    try:
+        with tracing.span("http.request", parent=request.headers.get("traceparent"), kind=tracing.SpanKind.SERVER) as span:
+            response = await _handle_request(request, call_next)
+            span.set_attribute("http.response.status_code", response.status_code)
+            route = getattr(request.scope.get("route"), "path", None)
+            if route:
+                span.set_attribute("http.route", route)
+            if response.status_code >= 500:
+                tracing.failed()
+            parent = tracing.header()
+            if parent:
+                response.headers["traceparent"] = parent
+            return response
+    finally:
+        observe("http", time.perf_counter() - started)
+
+
+async def _handle_request(request: Request, call_next):
+    from ..tracing import identifier
+
+    deps = ports()
+    trace_id = normalize_correlation_id(request.headers.get("x-trace-id"), fallback=False) or identifier() or new_trace_id()
     request_id = normalize_correlation_id(request.headers.get("x-request-id")) or new_trace_id()
     started = time.perf_counter()
     request.state.trace_id = trace_id
@@ -202,12 +240,12 @@ async def diagnostic_http_middleware(request: Request, call_next):
             try:
                 await _capture_inbound_request(request, trace_id, request_id)
             except Exception:  # Debug capture must never break the request itself.
-                host.log_exception("app", "debug.capture.failed", direction="request")
+                deps.log_exception("app", "debug.capture.failed", direction="request")
         try:
             response = await call_next(request)
         except Exception:
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
-            host.UVICORN_LOGGER.exception(
+            deps.UVICORN_LOGGER.exception(
                 "api.request.failed method=%s path=%s duration_ms=%.2f trace_id=%s request_id=%s",
                 request.method,
                 request.url.path,
@@ -215,7 +253,7 @@ async def diagnostic_http_middleware(request: Request, call_next):
                 trace_id,
                 request_id,
             )
-            host.log_exception(
+            deps.log_exception(
                 "app",
                 "api.request.failed",
                 method=request.method,
@@ -231,7 +269,7 @@ async def diagnostic_http_middleware(request: Request, call_next):
             try:
                 _capture_inbound_response(response, request, trace_id, request_id, started)
             except Exception:
-                host.log_exception("app", "debug.capture.failed", direction="response")
+                deps.log_exception("app", "debug.capture.failed", direction="response")
         size_header = response.headers.get("content-length")
         response_size = int(size_header) if size_header and size_header.isdigit() else None
         log_event(
@@ -248,7 +286,7 @@ async def diagnostic_http_middleware(request: Request, call_next):
             etag=response.headers.get("etag"),
             server_timing=response.headers.get("server-timing"),
         )
-        host.UVICORN_LOGGER.info(
+        deps.UVICORN_LOGGER.info(
             "api.response method=%s path=%s status=%s duration_ms=%.2f trace_id=%s request_id=%s",
             request.method,
             request.url.path,
@@ -290,11 +328,11 @@ def operator_error_message(status_code: int, component: str, message: str) -> st
     return message or f"Ошибка компонента {component}."
 
 
-def structured_http_error(request: Request, exc: HTTPException) -> JSONResponse:
+def structured_http_error(request: Request, exc: HTTPException | ServiceError) -> JSONResponse:
     detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
     message = str(detail.get("message") or detail.get("operator_message") or "Request failed")
     component = str(detail.get("component") or error_component(request.url.path))
-    trace_id = getattr(request.state, "trace_id", None) or host.current_trace_id()
+    trace_id = getattr(request.state, "trace_id", None) or ports().current_trace_id()
     request_id = getattr(request.state, "request_id", None)
     payload = {
         "code": str(detail.get("code") or f"HTTP_{exc.status_code}"),
@@ -310,7 +348,7 @@ def structured_http_error(request: Request, exc: HTTPException) -> JSONResponse:
 
 
 def structured_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
-    trace_id = getattr(request.state, "trace_id", None) or host.current_trace_id()
+    trace_id = getattr(request.state, "trace_id", None) or ports().current_trace_id()
     request_id = getattr(request.state, "request_id", None)
     return JSONResponse(
         status_code=422,
@@ -328,11 +366,12 @@ def structured_validation_error(request: Request, exc: RequestValidationError) -
 
 
 def database_error_handler(request: Request, exc: psycopg.Error) -> JSONResponse:
-    trace_id = getattr(request.state, "trace_id", None) or host.current_trace_id()
+    deps = ports()
+    trace_id = getattr(request.state, "trace_id", None) or deps.current_trace_id()
     request_id = getattr(request.state, "request_id", None)
     programming_error = isinstance(exc, psycopg.ProgrammingError)
     status_code = 500 if programming_error else 503
-    host.UVICORN_LOGGER.error(
+    deps.UVICORN_LOGGER.error(
         "api.database.failed status=%s method=%s path=%s trace_id=%s request_id=%s",
         status_code,
         request.method,
@@ -341,12 +380,12 @@ def database_error_handler(request: Request, exc: psycopg.Error) -> JSONResponse
         request_id,
         exc_info=(type(exc), exc, exc.__traceback__),
     )
-    host.log_exception(
+    deps.log_exception(
         "database",
         "api.database.query_failed" if programming_error else "api.database.failed",
         method=request.method,
         path=request.url.path,
-        database=db.database_label(),
+        database=connection.database_label(),
     )
     if programming_error:
         return JSONResponse(

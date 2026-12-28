@@ -5,6 +5,7 @@
   "items": [
     {
       "id": "demo-vuln-001",
+      "vulnerabilityId": "demo-passport-001",
       "name": "OpenSSL security update available",
       "cve": "CVE-2026-113214",
       "severity": "Critical",
@@ -16,6 +17,7 @@
     },
     {
       "id": "demo-vuln-002",
+      "vulnerabilityId": "demo-passport-002",
       "name": "Kernel package security update available",
       "cve": "CVE-2026-113215",
       "severity": "High",

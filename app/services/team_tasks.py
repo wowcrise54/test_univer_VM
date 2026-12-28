@@ -11,7 +11,8 @@ from typing import Any
 from ..diagnostics import log_event
 from ..domain.errors import DomainError
 from ..domain.scan_targets import is_individual_scan_target, normalize_scan_targets
-from ..mpvm_client import build_scanner_task_payload, utc_now_iso_millis
+from ..mpvm.client_base import utc_now_iso_millis
+from ..mpvm.scanner_payload import build_scanner_task_payload
 from ..repositories.task_presets import TaskPresetRepository
 from .task_presets import user_role_ids
 

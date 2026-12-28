@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client.js";
 import { AssetQueryPage } from "../pages/AssetQueryPage.jsx";
@@ -29,7 +35,12 @@ const FIELDS = [
   },
 ];
 
-function configureApi({ views = [], queryResult, presetSearch = true, extraPreset } = {}) {
+function configureApi({
+  views = [],
+  queryResult,
+  presetSearch = true,
+  extraPreset,
+} = {}) {
   api.mockImplementation((path, options = {}) => {
     if (path === "/api/asset-card-query/fields?limit=500") {
       return Promise.resolve({
@@ -67,18 +78,34 @@ function configureApi({ views = [], queryResult, presetSearch = true, extraPrese
         ],
       });
     }
-    if (extraPreset && path === `/api/asset-card-query/presets/${extraPreset.id}`) {
+    if (
+      extraPreset &&
+      path === `/api/asset-card-query/presets/${extraPreset.id}`
+    ) {
       return Promise.resolve({
-        rows: extraPreset.kind === "os"
-          ? [{ os_name: "Ubuntu", os_version: "22.04", count: 1 }]
-          : [{ vendor: "Microsoft", soft_number: 1 }],
-        total: 1, offset: 0,
+        rows:
+          extraPreset.kind === "os"
+            ? [{ os_name: "Ubuntu", os_version: "22.04", count: 1 }]
+            : [{ vendor: "Microsoft", soft_number: 1 }],
+        total: 1,
+        offset: 0,
       });
     }
-    if (extraPreset && path === `/api/asset-card-query/presets/${extraPreset.id}/assets`) {
+    if (
+      extraPreset &&
+      path === `/api/asset-card-query/presets/${extraPreset.id}/assets`
+    ) {
       return Promise.resolve({
-        rows: [{ asset_id: "os-host", display_name: "ubuntu-host", os_name: "Ubuntu", os_version: "22.04" }],
-        total: 1, offset: 0,
+        rows: [
+          {
+            asset_id: "os-host",
+            display_name: "ubuntu-host",
+            os_name: "Ubuntu",
+            os_version: "22.04",
+          },
+        ],
+        total: 1,
+        offset: 0,
       });
     }
     if (
@@ -250,6 +277,36 @@ describe("asset query UI", () => {
     );
   });
 
+  it("discards a delayed result after switching to another preset", async () => {
+    configureApi({
+      extraPreset: {
+        id: "os-versions",
+        name: "Версии ОС",
+        kind: "os",
+        columns: [{ key: "os_name", label: "ОС" }],
+      },
+    });
+    const regular = api.getMockImplementation();
+    let resolveOld;
+    const old = new Promise((resolve) => {
+      resolveOld = resolve;
+    });
+    api.mockImplementation((path, options) =>
+      path.endsWith("/presets/software-search") ? old : regular(path, options),
+    );
+    renderPage();
+    await screen.findByRole("option", { name: "Версии ОС" });
+    const select = screen.getByLabelText("Готовый пресет");
+    fireEvent.change(select, { target: { value: "software-search" } });
+    fireEvent.change(select, { target: { value: "os-versions" } });
+    await screen.findByText("Ubuntu");
+    await act(async () => {
+      resolveOld({ rows: [{ soft_name: "Old" }], total: 1, offset: 0 });
+      await old;
+    });
+    expect(screen.getByText("Ubuntu")).toBeInTheDocument();
+  });
+
   it("runs a selected preset locally and shows grouped card data", async () => {
     configureApi();
     renderPage();
@@ -301,22 +358,29 @@ describe("asset query UI", () => {
     configureApi();
     const defaultApi = api.getMockImplementation();
     api.mockImplementation((path, options = {}) => {
-      if (path === "/api/asset-card-query/presets/software-search" &&
-          JSON.parse(options.body).software_name === "git") {
+      if (
+        path === "/api/asset-card-query/presets/software-search" &&
+        JSON.parse(options.body).software_name === "git"
+      ) {
         return Promise.resolve({
           rows: [{ soft_name: "GitLab CE", soft_version: "16.1", count: 1 }],
-          total: 1, offset: 0,
+          total: 1,
+          offset: 0,
         });
       }
       return defaultApi(path, options);
     });
     renderPage();
-    await screen.findByRole("option", { name: "Поиск определённого ПО на активах" });
+    await screen.findByRole("option", {
+      name: "Поиск определённого ПО на активах",
+    });
     fireEvent.change(screen.getByLabelText("Готовый пресет"), {
       target: { value: "software-search" },
     });
     await screen.findByText("3.2.1");
-    expect(screen.getByText("Название ПО (часть названия)")).toBeInTheDocument();
+    expect(
+      screen.getByText("Название ПО (часть названия)"),
+    ).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Название ПО в пресете"), {
       target: { value: "git" },
     });
@@ -325,18 +389,29 @@ describe("asset query UI", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Найти" }));
     await screen.findByText("16.1");
-    const search = api.mock.calls.filter(([path]) =>
-      path === "/api/asset-card-query/presets/software-search").at(-1);
+    const search = api.mock.calls
+      .filter(
+        ([path]) => path === "/api/asset-card-query/presets/software-search",
+      )
+      .at(-1);
     expect(JSON.parse(search[1].body)).toMatchObject({
-      software_name: "git", software_version_like: "", offset: 0,
+      software_name: "git",
+      software_version_like: "",
+      offset: 0,
     });
-    fireEvent.click(screen.getAllByRole("button", { name: "Показать активы" })
-      .find((button) => !button.disabled));
+    fireEvent.click(
+      screen
+        .getAllByRole("button", { name: "Показать активы" })
+        .find((button) => !button.disabled),
+    );
     await waitFor(() => {
-      const call = api.mock.calls.find(([path]) =>
-        path === "/api/asset-card-query/presets/software-search/assets");
+      const call = api.mock.calls.find(
+        ([path]) =>
+          path === "/api/asset-card-query/presets/software-search/assets",
+      );
       expect(JSON.parse(call[1].body)).toMatchObject({
-        software_name: "GitLab CE", software_version: "16.1",
+        software_name: "GitLab CE",
+        software_version: "16.1",
       });
     });
   });
@@ -344,7 +419,9 @@ describe("asset query UI", () => {
   it("submits software filters for an ordinary preset", async () => {
     configureApi({ presetSearch: false });
     renderPage();
-    await screen.findByRole("option", { name: "Поиск определённого ПО на активах" });
+    await screen.findByRole("option", {
+      name: "Поиск определённого ПО на активах",
+    });
     fireEvent.change(screen.getByLabelText("Готовый пресет"), {
       target: { value: "software-search" },
     });
@@ -357,8 +434,9 @@ describe("asset query UI", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Найти" }));
     await waitFor(() => {
-      const calls = api.mock.calls.filter(([path]) =>
-        path === "/api/asset-card-query/presets/software-search");
+      const calls = api.mock.calls.filter(
+        ([path]) => path === "/api/asset-card-query/presets/software-search",
+      );
       expect(JSON.parse(calls.at(-1)[1].body)).toMatchObject({
         software_name: "AnyDesk",
         software_version_like: "9.%",
@@ -368,43 +446,86 @@ describe("asset query UI", () => {
   });
 
   it("searches OS versions and opens their hosts", async () => {
-    configureApi({ extraPreset: {
-      id: "os-versions", name: "Версии ОС", kind: "os",
-      columns: [{ key: "os_name", label: "ОС" }, { key: "os_version", label: "Версия" }],
-    } });
+    configureApi({
+      extraPreset: {
+        id: "os-versions",
+        name: "Версии ОС",
+        kind: "os",
+        columns: [
+          { key: "os_name", label: "ОС" },
+          { key: "os_version", label: "Версия" },
+        ],
+      },
+    });
     renderPage();
     await screen.findByRole("option", { name: "Версии ОС" });
-    fireEvent.change(screen.getByLabelText("Готовый пресет"), { target: { value: "os-versions" } });
+    fireEvent.change(screen.getByLabelText("Готовый пресет"), {
+      target: { value: "os-versions" },
+    });
     await screen.findByText("22.04");
-    fireEvent.change(screen.getByLabelText("Название ОС в пресете"), { target: { value: "Ubuntu" } });
-    fireEvent.change(screen.getByLabelText("Маска версии ОС в пресете"), { target: { value: "22.%" } });
+    fireEvent.change(screen.getByLabelText("Название ОС в пресете"), {
+      target: { value: "Ubuntu" },
+    });
+    fireEvent.change(screen.getByLabelText("Маска версии ОС в пресете"), {
+      target: { value: "22.%" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Найти" }));
     await waitFor(() => {
-      const call = api.mock.calls.filter(([p]) => p.endsWith("/presets/os-versions")).at(-1);
-      expect(JSON.parse(call[1].body)).toMatchObject({ os_name: "Ubuntu", os_version_like: "22.%" });
+      const call = api.mock.calls
+        .filter(([p]) => p.endsWith("/presets/os-versions"))
+        .at(-1);
+      expect(JSON.parse(call[1].body)).toMatchObject({
+        os_name: "Ubuntu",
+        os_version_like: "22.%",
+      });
     });
-    fireEvent.click(screen.getAllByRole("button", { name: "Показать активы" }).find((b) => !b.disabled));
+    fireEvent.click(
+      screen
+        .getAllByRole("button", { name: "Показать активы" })
+        .find((b) => !b.disabled),
+    );
     expect(await screen.findByText("ubuntu-host")).toBeInTheDocument();
-    const call = api.mock.calls.find(([p]) => p.endsWith("/os-versions/assets"));
-    expect(JSON.parse(call[1].body)).toMatchObject({ os_name: "Ubuntu", os_version: "22.04" });
-    expect(screen.queryByRole("columnheader", { name: "Версия ПО" })).not.toBeInTheDocument();
+    const call = api.mock.calls.find(([p]) =>
+      p.endsWith("/os-versions/assets"),
+    );
+    expect(JSON.parse(call[1].body)).toMatchObject({
+      os_name: "Ubuntu",
+      os_version: "22.04",
+    });
+    expect(
+      screen.queryByRole("columnheader", { name: "Версия ПО" }),
+    ).not.toBeInTheDocument();
   });
 
   it("uses a vendor field without a software version filter", async () => {
-    configureApi({ extraPreset: {
-      id: "software-vendors", name: "Вендоры ПО", kind: "software",
-      columns: [{ key: "vendor", label: "Вендор" }],
-    } });
+    configureApi({
+      extraPreset: {
+        id: "software-vendors",
+        name: "Вендоры ПО",
+        kind: "software",
+        columns: [{ key: "vendor", label: "Вендор" }],
+      },
+    });
     renderPage();
     await screen.findByRole("option", { name: "Вендоры ПО" });
-    fireEvent.change(screen.getByLabelText("Готовый пресет"), { target: { value: "software-vendors" } });
+    fireEvent.change(screen.getByLabelText("Готовый пресет"), {
+      target: { value: "software-vendors" },
+    });
     await screen.findByText("Microsoft");
-    expect(screen.queryByLabelText("Маска версии в пресете")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Название ПО в пресете")).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Вендор ПО в пресете"), { target: { value: "Micro" } });
+    expect(
+      screen.queryByLabelText("Маска версии в пресете"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Название ПО в пресете"),
+    ).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Вендор ПО в пресете"), {
+      target: { value: "Micro" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Найти" }));
     await waitFor(() => {
-      const call = api.mock.calls.filter(([p]) => p.endsWith("/presets/software-vendors")).at(-1);
+      const call = api.mock.calls
+        .filter(([p]) => p.endsWith("/presets/software-vendors"))
+        .at(-1);
       expect(JSON.parse(call[1].body)).toMatchObject({ vendor: "Micro" });
     });
   });

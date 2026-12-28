@@ -9,9 +9,9 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
 
 from app import auth as app_auth
-from app.mpvm_client import MpVmApiError
 
 from ..domain.errors import DomainError
+from ..mpvm.client_base import MpVmApiError
 from ..services.team_tasks import TeamTaskPersistError
 from . import scanner_task_runs
 from .scanner_task_folders import TaskFolderCreateRequest

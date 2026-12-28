@@ -3,11 +3,34 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
+from contextvars import ContextVar
 from typing import Any
 
+from ...job_settings import TIMING
+from ...mpvm_identity import binding
 from ...persistence import codecs, connection
 from ...persistence.codecs import json_loads, text_parameter
+from ..execution import REMOTE_ROLE_LOCK, leader
 from ..operations import register_operation
+
+owner: ContextVar[tuple[str, str] | None] = ContextVar("scan_owner", default=None)
+
+
+class OwnershipLost(RuntimeError):
+    pass
+
+
+def assert_owner(conn: Any, run_id: str | None = None, *, removing: bool = False) -> None:
+    claim = owner.get()
+    if claim is not None and (run_id is None or claim[0] == run_id):
+        if not conn.execute(
+            """SELECT 1 FROM scan_postprocess_runs WHERE run_id=%s AND worker_id=%s
+               AND lease_until>clock_timestamp() AND (NOT %s OR NOT cancel_requested) FOR UPDATE""",
+            (*claim, removing),
+        ).fetchone():
+            raise OwnershipLost("Scan ownership lost")
+
 
 SCAN_POSTPROCESS_ACTIVE_STATUSES = {"monitoring", "resolving", "processing", "waiting", "cancelling"}
 
@@ -22,6 +45,7 @@ def create_scan_postprocess_run(
     started_from: str,
     options: dict[str, Any],
     idempotency_key: str | None = None,
+    launching: bool = False,
 ) -> dict[str, Any]:
     current = codecs.now_utc()
     refresh_asset_id = options.get("refresh_asset_id")
@@ -31,12 +55,13 @@ def create_scan_postprocess_run(
             """
             INSERT INTO scan_postprocess_runs (
                 run_id, mp_task_id, status, stage, options_json, started_from,
-                created_at, updated_at
+                created_at, updated_at, execution_identity, worker_id
             )
-            VALUES (%s, %s, 'monitoring', 'waiting_for_run', %s, %s, %s, %s)
+            VALUES (%s, %s, 'monitoring', 'waiting_for_run', %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (run_id, mp_task_id, json.dumps(options, ensure_ascii=False), started_from, current, current),
+            (run_id, mp_task_id, json.dumps(options, ensure_ascii=False), started_from, current, current, binding(),
+             "launching" if launching else None),
         ).fetchone()
         assert row is not None
         register_operation(
@@ -88,15 +113,24 @@ def _load_run(key: str, *, latest: bool, include_items: bool) -> dict[str, Any] 
     return result
 
 
-def list_resumable_scan_postprocess_runs() -> list[dict[str, Any]]:
+def release_launch(run_id: str) -> None:
+    with connection.connect() as conn:
+        conn.execute("""
+            UPDATE scan_postprocess_runs SET worker_id=NULL
+            WHERE run_id=%s AND worker_id='launching' AND execution_identity=%s
+        """, (run_id, binding()))
+
+
+def list_resumable_scan_postprocess_runs(*, limit: int | None = None) -> list[dict[str, Any]]:
     with connection.connect() as conn:
         rows = conn.execute(
             """
             SELECT * FROM scan_postprocess_runs
             WHERE status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
-              AND worker_id IS NULL
-            ORDER BY created_at
-            """
+              AND (worker_id IS NULL OR lease_until <= clock_timestamp())
+              AND execution_identity=%s
+            ORDER BY cancel_requested DESC, created_at, run_id LIMIT %s
+            """, (binding(), limit)
         ).fetchall()
     return [decode_scan_postprocess_run(dict(row)) for row in rows]
 
@@ -107,36 +141,69 @@ def claim_scan_postprocess_run(run_id: str, worker_id: str) -> dict[str, Any] | 
         row = conn.execute(
             """
             UPDATE scan_postprocess_runs
-            SET worker_id = %s, started_at = COALESCE(started_at, %s), updated_at = %s
+            SET worker_id = %s, started_at = COALESCE(started_at, %s), updated_at = %s,
+                lease_until=clock_timestamp()+%s*interval '1 second',
+                heartbeat_at=clock_timestamp(), attempt=attempt+1
             WHERE run_id = %s
-              AND worker_id IS NULL
+              AND execution_identity=%s
+              AND (worker_id IS NULL OR lease_until <= clock_timestamp())
               AND status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
             RETURNING *
             """,
-            (worker_id, current, current, run_id),
+            (worker_id, current, current, TIMING.lease, run_id, binding()),
         ).fetchone()
     return decode_scan_postprocess_run(dict(row)) if row else None
 
 
-def release_scan_postprocess_leases() -> None:
-    current = codecs.now_utc()
+def renew_scan(run_id: str, worker_id: str) -> bool:
     with connection.connect() as conn:
-        conn.execute(
+        row = conn.execute("""
+            UPDATE scan_postprocess_runs SET heartbeat_at=clock_timestamp(),
+                lease_until=clock_timestamp()+%s*interval '1 second'
+            WHERE run_id=%s AND worker_id=%s AND lease_until>clock_timestamp()
+            RETURNING cancel_requested
+        """, (TIMING.lease, run_id, worker_id)).fetchone()
+        if not row:
+            raise OwnershipLost("Scan ownership lost")
+        return bool(row["cancel_requested"])
+
+
+def checkpoint(run_id: str, worker_id: str) -> None:
+    with connection.connect() as conn:
+        conn.execute("""
+            UPDATE scan_postprocess_runs SET worker_id=NULL, lease_until=NULL, updated_at=%s
+            WHERE run_id=%s AND worker_id=%s AND lease_until>clock_timestamp()
+        """, (codecs.now_utc(), run_id, worker_id))
+
+
+def release_scan_postprocess_leases(executor: Any = None) -> None:
+    """Recover only under exclusive remote leadership, on the lock's own connection."""
+    current = codecs.now_utc()
+    with (nullcontext(executor) if executor is not None else leader("remote")) as conn, conn.transaction():
+        held = conn.execute(
+            "SELECT pg_try_advisory_xact_lock(%s::int,%s::int)", REMOTE_ROLE_LOCK,
+        ).fetchone()
+        if not held or not held[0]:
+            raise RuntimeError("Remote executor is still active")
+        recovered = conn.execute(
             """
             UPDATE scan_postprocess_runs
-            SET worker_id = NULL, updated_at = %s
+            SET worker_id = NULL, lease_until=NULL, updated_at = %s
             WHERE status IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
+              AND worker_id IS NOT NULL AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+            RETURNING run_id
             """,
             (current,),
-        )
-        conn.execute(
-            """
-            UPDATE scan_postprocess_items
-            SET status = 'queued', stage = 'queued', updated_at = %s
-            WHERE status IN ('building', 'card_saved')
-            """,
-            (current,),
-        )
+        ).fetchall()
+        if recovered:
+            conn.execute(
+                """
+                UPDATE scan_postprocess_items
+                SET status = 'queued', stage = 'queued', updated_at = %s
+                WHERE status = 'building' AND postprocess_run_id = ANY(%s)
+                """,
+                (current, [row[0] for row in recovered]),
+            )
 
 
 def update_scan_postprocess_run(run_id: str, **values: Any) -> dict[str, Any] | None:
@@ -153,7 +220,6 @@ def update_scan_postprocess_run(run_id: str, **values: Any) -> dict[str, Any] | 
         "failed_count",
         "message",
         "error",
-        "worker_id",
     }
     updates = [(key, value) for key, value in values.items() if key in allowed]
     if not updates:
@@ -163,6 +229,7 @@ def update_scan_postprocess_run(run_id: str, **values: Any) -> dict[str, Any] | 
     params = [value for _, value in updates]
     params.extend([current, run_id])
     with connection.connect() as conn:
+        assert_owner(conn, run_id)
         row = conn.execute(
             f"UPDATE scan_postprocess_runs SET {assignments}, updated_at = %s WHERE run_id = %s RETURNING *",
             params,
@@ -180,11 +247,12 @@ def finish_scan_postprocess_run(
 ) -> dict[str, Any] | None:
     current = codecs.now_utc()
     with connection.connect() as conn:
+        assert_owner(conn, run_id)
         row = conn.execute(
             """
             UPDATE scan_postprocess_runs
             SET status = %s, stage = %s, message = %s, error = %s,
-                worker_id = NULL, finished_at = %s, updated_at = %s
+                worker_id = NULL, lease_until=NULL, finished_at = %s, updated_at = %s
             WHERE run_id = %s
             RETURNING *
             """,
@@ -229,7 +297,7 @@ def request_scan_postprocess_cancel(run_id: str) -> dict[str, Any] | None:
         row = conn.execute(
             """
             UPDATE scan_postprocess_runs
-            SET cancel_requested = TRUE,
+            SET cancel_requested = TRUE, cancel_requested_at=coalesce(cancel_requested_at,clock_timestamp()),
                 status = 'cancelling',
                 stage = 'cancelling',
                 message = 'Cancellation requested.',
@@ -264,6 +332,7 @@ def upsert_scan_postprocess_item(
     asset_id = text_parameter(asset_id)
     display_name = text_parameter(display_name)
     with connection.connect() as conn:
+        assert_owner(conn, postprocess_run_id)
         row = conn.execute(
             """
             INSERT INTO scan_postprocess_items (
@@ -315,6 +384,7 @@ def update_scan_postprocess_item(item_id: int, **values: Any) -> dict[str, Any] 
     params = [value for _, value in updates]
     params.extend([current, item_id])
     with connection.connect() as conn:
+        assert_owner(conn)
         row = conn.execute(
             f"UPDATE scan_postprocess_items SET {assignments}, updated_at = %s WHERE id = %s RETURNING *",
             params,
@@ -334,6 +404,7 @@ def list_scan_postprocess_items(run_id: str) -> list[dict[str, Any]]:
 
 def refresh_scan_postprocess_counts(run_id: str) -> dict[str, Any] | None:
     with connection.connect() as conn:
+        assert_owner(conn, run_id)
         row = conn.execute(
             """
             UPDATE scan_postprocess_runs AS run
@@ -403,6 +474,7 @@ def decode_scan_postprocess_item(row: dict[str, Any]) -> dict[str, Any]:
 
 def rebind_scan_postprocess_asset(build_job_id: str, canonical_asset_id: str) -> None:
     with connection.connect() as conn:
+        assert_owner(conn)
         conn.execute(
             "UPDATE scan_postprocess_items SET asset_id = %s, updated_at = %s WHERE build_job_id = %s",
             (canonical_asset_id, codecs.now_utc(), build_job_id),
@@ -424,8 +496,9 @@ def list_pending_asset_refresh_task_cleanups() -> list[dict[str, Any]]:
             JOIN scan_tasks task ON task.mp_task_id = run.mp_task_id
             WHERE run.status NOT IN ('monitoring', 'resolving', 'processing', 'waiting', 'cancelling')
               AND run.options_json::jsonb ->> 'auto_created_refresh_task' = 'true'
+              AND run.execution_identity=%s
             ORDER BY run.mp_task_id, run.updated_at DESC
-            """
+            """, (binding(),)
         ).fetchall()
     return [decode_scan_postprocess_run(dict(row)) for row in rows]
 
@@ -440,7 +513,8 @@ def list_pending_docker_group_cleanups() -> list[dict[str, Any]]:
               AND NULLIF(options_json::jsonb #>> '{docker_dynamic_group,name}', '') IS NOT NULL
               AND NULLIF(options_json::jsonb #>> '{docker_dynamic_group,cleanup_after}', '') IS NOT NULL
               AND NULLIF(options_json::jsonb #>> '{docker_dynamic_group,removed_at}', '') IS NULL
+              AND execution_identity=%s
             ORDER BY options_json::jsonb #>> '{docker_dynamic_group,cleanup_after}', created_at
-            """
+            """, (binding(),)
         ).fetchall()
     return [decode_scan_postprocess_run(dict(row)) for row in rows]

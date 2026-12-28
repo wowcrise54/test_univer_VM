@@ -1,0 +1,171 @@
+"""Local loopback HTTP only. No MP VM credentials or remote calls."""
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock, Thread
+from uuid import uuid4
+
+import pytest
+import requests
+
+from app.core.runtime import OperationRunner
+from app.mpvm.transport import build_session
+from app.mpvm_lanes import WorkloadExecutor, background_call, lane
+from app.persistence.connection import connect
+from app.repositories import mpvm_capacity as store
+from app.services import mpvm_capacity as gate
+
+
+def test_lanes_are_propagated_and_reset():
+    runner = OperationRunner({"automation-run": 1})
+    @background_call
+    def nested():
+        with WorkloadExecutor(1) as pool:
+            return pool.submit(lane.get).result()
+    try:
+        assert nested() == "manual"
+        assert runner.submit("automation-run", nested).result() == "automation"
+        assert runner.submit("scan-postprocess", nested).result() == "manual"
+        assert runner.submit("passport-sync-scheduler", nested).result() == "sync"
+        assert lane.get() == "interactive"
+    finally:
+        runner.shutdown(wait=True)
+
+
+def test_saturated_lanes_share_twenty_turns(test_db):
+    endpoint = "https://saturated.example:443"
+    lanes = ("sync", "automation", "manual", "interactive")
+    pending = {name: uuid4() for name in lanes}
+    counts = dict.fromkeys(lanes, 0)
+    blocker = uuid4()
+    assert store.acquire(endpoint, blocker, "interactive", 1, gate.ROTATION)
+    for name in lanes:
+        assert not store.acquire(endpoint, pending[name], name, 1, gate.ROTATION)
+    store.release(endpoint, blocker, 1)
+    for _ in range(20):
+        for name in lanes:
+            if store.acquire(endpoint, pending[name], name, 1, gate.ROTATION):
+                counts[name] += 1
+                previous = pending[name]
+                pending[name] = uuid4()
+                assert not store.acquire(endpoint, pending[name], name, 1, gate.ROTATION)
+                store.release(endpoint, previous, 1)
+                break
+        else:
+            pytest.fail("No eligible category despite available capacity")
+    assert counts == {"interactive": 6, "manual": 6, "automation": 5, "sync": 3}
+
+
+def test_weighted_turns_and_dead_waiters(test_db):
+    endpoint = "https://vm.example:443"
+    assert gate.origin("https://VM.Example./api?q=private") == endpoint
+    def take(token, category):
+        return store.acquire(endpoint, token, category, 1, gate.ROTATION)
+    first, manual, sync, second = [uuid4() for _ in range(4)]
+    assert take(first, "interactive")
+    assert not take(sync, "sync")
+    assert not take(manual, "manual")
+    assert not take(second, "manual")
+    assert store.extend(first)
+    store.release(endpoint, first, 1)
+    assert not take(sync, "sync")
+    assert not take(second, "manual")
+    assert take(manual, "manual")
+    with connect() as conn:
+        conn.execute("UPDATE mpvm_permits SET expires_at=now() WHERE id=%s", (manual,))
+    assert take(sync, "sync")
+    assert not store.extend(manual)
+    store.release(endpoint, manual, 1)
+    assert not take(second, "manual")
+    store.release(endpoint, sync, 1)
+    assert take(second, "manual")
+
+
+@pytest.fixture
+def local_server(test_db):
+    lock = Lock()
+    state = {"active": 0, "peak": 0, "total": 0}
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                state["active"] += 1
+                state["total"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            try:
+                time.sleep(0.15)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+        def do_POST(self):
+            self.send_response(429)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", state
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_process_limit(local_server):
+    url, state = local_server
+    code = """
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from app.mpvm.transport import build_session
+from app.services import mpvm_capacity
+mpvm_capacity.CEILING = 2
+def send(_):
+    with build_session(verify_tls=True) as session:
+        assert session.get(sys.argv[1], timeout=4).content == b'ok'
+with ThreadPoolExecutor(4) as pool:
+    list(pool.map(send, range(6)))
+"""
+    def call(_):
+        subprocess.run([sys.executable, "-c", code, url], timeout=45, check=True)
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(call, range(2)))
+    assert state == {"active": 0, "peak": 2, "total": 12}
+
+
+def test_overload_recovery_and_stream_lifetime(local_server, monkeypatch):
+    url, _ = local_server
+    monkeypatch.setattr(gate, "CEILING", 4)
+    def capacity():
+        with connect() as conn:
+            return conn.execute("SELECT capacity FROM mpvm_capacity WHERE endpoint=%s", (url,)).fetchone()["capacity"]
+    with build_session(verify_tls=True) as session:
+        assert session.post(url, timeout=3).status_code == 429
+        assert capacity() == 2
+        assert session.post(url, timeout=3).status_code == 429
+        assert capacity() == 2
+        with connect() as conn:
+            conn.execute("UPDATE mpvm_capacity SET changed_at=now()-interval '31 seconds'")
+        with session.get(url, timeout=3, stream=True) as response:
+            with connect() as conn:
+                assert conn.execute("SELECT count(*) AS n FROM mpvm_permits WHERE running").fetchone()["n"] == 1
+            assert response.content == b"ok"
+        assert capacity() == 3
+        with connect() as conn:
+            assert not conn.execute("SELECT 1 FROM mpvm_permits").fetchone()
+
+
+def test_timeout_and_independent_endpoints(test_db, monkeypatch):
+    monkeypatch.setattr(gate, "CEILING", 1)
+    monkeypatch.setattr(gate, "WAIT_SECONDS", 0)
+    with gate.permit("https://a.example"):
+        with gate.permit("https://b.example"):
+            with pytest.raises(requests.Timeout):
+                with gate.permit("https://a.example/path"):
+                    pytest.fail("over limit")
+    with connect() as conn:
+        assert not conn.execute("SELECT 1 FROM mpvm_permits").fetchone()

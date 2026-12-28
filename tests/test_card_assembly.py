@@ -1,0 +1,122 @@
+"""Card module contracts shared by direct and background collection."""
+import threading
+from collections import Counter
+from types import SimpleNamespace
+
+import pytest
+
+from app.modules.assets.resources import AssetResources
+from app.modules.assets.rows import CardRows
+from app.modules.assets.source import AssetTreeSource
+from app.modules.assets.tree import traverse_tree
+from app.mpvm_identity import binding
+
+
+def source(client=None, *, executor=None, resources=None):
+    warnings = []
+    adapter = AssetTreeSource(
+        resources or AssetResources(), client, executor, "synthetic", "https://fixture.invalid", "point",
+        False, 2, 10, Counter(), warnings.append,
+    )
+    return adapter, warnings
+
+
+def test_nested_rows_keep_indices_and_parent_without_technical_fields():
+    rows = CardRows([])
+    rows.add_embedded_data_rows({
+        "data": {"type": "Hidden", "rules": [{"data": {"port": 443, "object_id": "technical"}}, None],
+                 "more": {"hasItems": True}, "flags": {"enabled": False}}
+    }, "asset.network", "Host", "parent")
+    by_path = {row["path"]: row for row in rows.rows}
+    assert sorted(by_path) == [
+        "asset.network.flags", "asset.network.flags.enabled", "asset.network.more",
+        "asset.network.rules", "asset.network.rules[0]", "asset.network.rules[0].port", "asset.network.rules[1]",
+    ]
+    assert by_path["asset.network.rules[0].port"]["value"] == "443"
+    assert by_path["asset.network.flags.enabled"]["value"] == "false"
+    assert by_path["asset.network.rules[1]"]["value"] == "null"
+    assert {row["parent_object_id"] for row in rows.rows} == {"parent"}
+
+
+def test_missing_metadata_and_interrupted_owner_release_all_waiters():
+    resources = AssetResources()
+    adapter, warnings = source(resources=resources)
+    adapter.metadata_for_types(["Host", "Host"])
+    assert len(warnings) == 1 and not resources.inflight
+    assert "direct MP VM client" in warnings[0]
+    value, error = adapter.run_operations([("node", lambda remote: None)])[0]
+    assert value is None and isinstance(error, RuntimeError)
+
+    class Interrupted:
+        def map_labeled_settled(self, _operations):
+            self.waiters = list(resources.inflight.values())
+            raise RuntimeError("interrupted")
+
+    executor = Interrupted()
+    adapter, _ = source(executor=executor, resources=resources)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        adapter.metadata_for_types(["Host", "File"])
+    assert not resources.inflight
+    assert len(executor.waiters) == 2 and all(waiter.is_set() for waiter in executor.waiters)
+
+
+def test_failed_shared_load_is_visible_to_a_waiting_collector():
+    adapter, warnings = source()
+    key = (f"{binding()}:{adapter.api_url}", "Host")
+    finished = threading.Event()
+    finished.set()
+    adapter.resources.inflight[key] = finished
+    adapter.metadata_for_types(["Host"])
+    assert adapter.metadata_cache["Host"] == {}
+    assert warnings == ["metadata Host: unavailable after concurrent load"]
+
+
+def test_metadata_cache_evicts_oldest_and_honors_disabled_storage():
+    client = SimpleNamespace(get_asset_metadata=lambda _, name: {"name": name})
+    adapter, warnings = source(client)
+    adapter.metadata_for_types([str(i) for i in range(129)])
+    assert not warnings
+    assert len(adapter.resources.cache) == 128
+    assert {key[1] for key in adapter.resources.cache} == {str(i) for i in range(1, 129)}
+    other, _ = source(client, resources=AssetResources(ttl=0))
+    other.metadata_for_types(["Host"])
+    assert not other.resources.cache and other.metadata_cache["Host"]["name"] == "Host"
+
+
+def test_repeated_references_fetch_one_node_and_do_not_follow_cycles():
+    class Client:
+        requested = []
+
+        def get_asset_metadata(self, _token, name):
+            return {"name": name}
+
+        def get_asset_tree_node(self, _token, name, key, _point):
+            self.requested.append(key)
+            return {"objectId": key, "type": name, "data": {"back": {"objectId": "h", "type": "Host"}}}
+
+    item = {"type": "Device", "objectId": "d"}
+    root = {"type": "Host", "objectId": "h", "data": {"a": item, "b": item}}
+    client = Client()
+    adapter, warnings = source(client)
+    nodes = []
+    traverse_tree(adapter, root, "h", 5, nodes, [], [])
+    assert not warnings
+    assert client.requested == ["d"]
+    assert [row["object_id"] for row in nodes] == ["d"]
+
+
+def test_cutoff_produces_warnings_for_explicit_and_metadata_only_collections():
+    client = SimpleNamespace(get_asset_metadata=lambda *_: {
+        "properties": [{"name": "other", "isCollection": True}],
+    })
+    adapter, warnings = source(client)
+    root = {"type": "Host", "objectId": "h", "data": {
+        "files": {"hasItems": True}, "device": {"objectId": "d", "type": "Device"},
+    }}
+    traverse_tree(adapter, root, "h", 0, [], [], [])
+    assert sorted(warnings) == [
+        "max depth reached before collection asset.files",
+        "max depth reached before collection asset.other",
+        "max depth reached before node asset.device",
+    ]
+    assert adapter.stats["node_requests"] == adapter.stats["collection_requests"] == 0

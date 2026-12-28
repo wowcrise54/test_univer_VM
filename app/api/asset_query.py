@@ -8,22 +8,28 @@ from typing import Any
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
-from .. import db
-from ..services.main_host import host
+from ..core.ports import ApiAssetQueryPorts, Provider, provider
+from ..http_compat import legacy_http
+from ..modules.assets.queries import QueryAssets
+from ..repositories.asset_cards import presets as presets_repo
+from ..repositories.asset_cards import queries as queries_repo
 from .routers import asset_query_router
 from .schemas import AssetCardFieldQueryRequest, AssetCardPresetQueryRequest
+
+ports: Provider[ApiAssetQueryPorts] = provider(ApiAssetQueryPorts)
 
 
 @asset_query_router.get("/api/asset-card-query/fields")
 def asset_card_query_fields(q: str | None = None, limit: int = 100) -> dict[str, Any]:
-    host.start_asset_search_backfill()
-    return host.CONTAINER.services.asset_query.fields(q=q, limit=limit)
+    deps = ports()
+    deps.start_asset_search_backfill()
+    return deps.CONTAINER.services.asset_query.fields(q=q, limit=limit)
 
 
 @asset_query_router.get("/api/asset-card-query/presets")
 def asset_card_query_presets() -> dict[str, Any]:
     return {
-        "rows": db.list_asset_card_query_presets(),
+        "rows": presets_repo.list_asset_card_query_presets(),
         "execution": "local",
         "source": "asset_cards",
     }
@@ -34,9 +40,9 @@ def execute_asset_card_query_preset(
     preset_id: str,
     payload: AssetCardPresetQueryRequest,
 ) -> dict[str, Any]:
-    host.start_asset_search_backfill()
+    ports().start_asset_search_backfill()
     try:
-        return db.query_asset_card_preset(
+        return queries_repo.query_asset_card_preset(
             preset_id,
             software_name=payload.software_name,
             software_version_like=payload.software_version_like,
@@ -71,9 +77,9 @@ def execute_asset_card_query_preset_assets(
     preset_id: str,
     payload: AssetCardPresetQueryRequest,
 ) -> dict[str, Any]:
-    host.start_asset_search_backfill()
+    ports().start_asset_search_backfill()
     try:
-        return db.query_asset_card_preset_assets(
+        return queries_repo.query_asset_card_preset_assets(
             preset_id,
             software_name=payload.software_name,
             software_version=payload.software_version,
@@ -105,26 +111,13 @@ def execute_asset_card_query_preset_assets(
 
 @asset_query_router.post("/api/asset-card-query")
 def asset_card_query(payload: AssetCardFieldQueryRequest) -> dict[str, Any]:
-    host.start_asset_search_backfill()
-    try:
-        return host.CONTAINER.services.asset_query.query(
-            payload.query,
-            sort_by=payload.sort_by,
-            sort_dir=payload.sort_dir,
-            limit=payload.limit,
-            offset=payload.offset,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": "INVALID_ASSET_QUERY", "message": str(exc), "component": "asset_cards"},
-        ) from exc
+    return legacy_http(QueryAssets(ports()).asset_card_query)(payload)
 
 
 @asset_query_router.post("/api/asset-card-query/export")
 def export_asset_card_query(payload: AssetCardFieldQueryRequest) -> Response:
     try:
-        first_page = db.query_asset_cards_by_fields(
+        first_page = queries_repo.query_asset_cards_by_fields(
             payload.query,
             sort_by=payload.sort_by,
             sort_dir=payload.sort_dir,
@@ -158,7 +151,7 @@ def export_asset_card_query(payload: AssetCardFieldQueryRequest) -> Response:
             offset += len(page["rows"])
             if not page["rows"] or offset >= page["total"]:
                 break
-            page = db.query_asset_cards_by_fields(
+            page = queries_repo.query_asset_cards_by_fields(
                 payload.query,
                 sort_by=payload.sort_by,
                 sort_dir=payload.sort_dir,

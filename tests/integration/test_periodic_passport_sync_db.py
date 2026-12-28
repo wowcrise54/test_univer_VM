@@ -50,10 +50,10 @@ def periodic(test_db, monkeypatch):
             return state.details[identifier]
 
     client = Client()
-    monkeypatch.setattr(main, "MpVmClient", Client)
-    monkeypatch.setattr(main, "require_mpvm", lambda: (client, "fake-token"))
-    monkeypatch.setattr(main, "sync_trending_vulnerability_passports", lambda **_: {"status": "completed"})
-    monkeypatch.setattr(main, "PASSPORT_DETAIL_WORKERS", 1)
+    monkeypatch.setattr("app.mpvm_client.MpVmClient", Client)
+    monkeypatch.setattr("app.services.mpvm_session.require_mpvm", lambda: (client, "fake-token"))
+    monkeypatch.setattr("app.services.vulnerability_passport_jobs.sync_trending_vulnerability_passports", lambda **_: {"status": "completed"})
+    monkeypatch.setattr(main.runtime, "PASSPORT_DETAIL_WORKERS", 1)
     runner = main.CONTAINER.operation_runner
     scheduler = PassportSyncScheduler(
         settings=Settings(_env_file=None, passport_sync_enabled=True, passport_sync_interval_seconds=60),
@@ -175,7 +175,7 @@ def test_unknown_total_does_not_replace_or_remove_existing_passports(periodic, m
     periodic.state.records = [{"@VulnerPassport": {"internalId": "p1-new", "id": "EXT-1", "name": "one"},
                                "VulnerPassport.PackageId": "pkg", "VulnerPassport.PackageVersion": "1"}]
     periodic.state.details["p1-new"] = {"name": "one", "description": "new evidence"}
-    monkeypatch.setattr(main, "fetch_asset_grid_records", lambda **_: (periodic.state.records, {
+    monkeypatch.setattr("app.mpvm.scan_results.fetch_asset_grid_records", lambda **_: (periodic.state.records, {
         "reportedTotal": None, "batches": [{"reported_total": None}],
     }))
     periodic.tick()

@@ -152,11 +152,56 @@ describe("ExportPanel vulnerability reports", () => {
     );
   });
 
+  it("keeps CSV scoped to explicit IDs until the user selects all assets", async () => {
+    api.mockResolvedValue({
+      rows: [{ asset_id: "host-1", display_name: "Test host" }],
+    });
+    renderPanel();
+    const csv = screen.getByRole("button", { name: "Скачать уязвимости ОС" });
+    expect(csv).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Поиск актива для XLSX-отчёта"), {
+      target: { value: "Test" },
+    });
+    fireEvent.click(await screen.findByRole("option", { name: /Test host/ }));
+    expect(csv).toBeDisabled();
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Добавить актив в CSV" }),
+    );
+    expect(screen.getByText("Выбрано активов · 1")).toBeVisible();
+    fireEvent.click(csv);
+    await waitFor(() =>
+      expect(downloadApiFile).toHaveBeenLastCalledWith(
+        "/api/reports/vulnerabilities/os/csv",
+        expect.objectContaining({
+          body: JSON.stringify({ asset_ids: ["host-1"] }),
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Все сохранённые активы"));
+    expect(
+      screen.getByText("В отчёт войдут все сохранённые активы"),
+    ).toBeVisible();
+    expect(screen.getByLabelText("Asset ID для отчёта")).toBeDisabled();
+    fireEvent.click(csv);
+    await waitFor(() =>
+      expect(downloadApiFile).toHaveBeenLastCalledWith(
+        "/api/reports/vulnerabilities/os/csv",
+        expect.objectContaining({ body: JSON.stringify({ asset_ids: [] }) }),
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Все сохранённые активы"));
+    expect(screen.getByLabelText("Asset ID для отчёта")).toHaveValue("host-1");
+    expect(downloadApiFile).toHaveBeenCalledTimes(2);
+    expect(api).toHaveBeenCalledTimes(1);
+  });
+
   it("shows the existing error alert when download fails", async () => {
     const { showAlert } = renderPanel({
       downloadError: new Error("Не удалось сформировать отчёт"),
     });
     openReports();
+    fireEvent.click(screen.getByLabelText("Все сохранённые активы"));
     fireEvent.click(
       screen.getByRole("button", { name: "Скачать уязвимости ОС" }),
     );
@@ -171,6 +216,7 @@ describe("ExportPanel vulnerability reports", () => {
   it("keeps OS, software, and Docker download states independent", () => {
     renderPanel({ busy: { "report-os": true } });
     openReports();
+    fireEvent.click(screen.getByLabelText("Все сохранённые активы"));
     const busyButton = screen.getByRole("button", {
       name: "Скачать уязвимости ОС",
     });
@@ -186,6 +232,114 @@ describe("ExportPanel vulnerability reports", () => {
 describe("VulnerabilityPassportsPanel read-only view", () => {
   beforeEach(() => {
     api.mockReset();
+  });
+
+  it.each([true, false])(
+    "shows a single retryable connection error with permission %s",
+    async (allowed) => {
+      const alert = vi.fn();
+      let attempts = 0;
+      api.mockImplementation(async (path) => {
+        if (path.includes("/local?"))
+          return { rows: [{ internal_id: "p", name: "Record" }], total: 1 };
+        if (!attempts++)
+          throw Object.assign(new Error("offline"), {
+            operatorMessage: "Требуется повторное подключение к MP VM.",
+            context: { requires_connection: true },
+            traceId: "test-trace",
+          });
+        return { raw: { name: "Загруженный паспорт" } };
+      });
+      render(
+        <VulnerabilityPassportsPanel
+          defaults={null}
+          busy={{}}
+          runBusy={async (_, action) => {
+            try {
+              await action();
+            } catch (e) {
+              alert(e.message);
+            }
+          }}
+          showAlert={alert}
+          currentUser={{
+            permissions: [
+              "passports.read",
+              ...(allowed ? ["connection.read", "connection.manage"] : []),
+            ],
+          }}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Найти" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Открыть" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "подключение к MP VM",
+      );
+      expect(screen.getByText("Детали не загружены")).toBeVisible();
+      expect(screen.queryByText("CVE не найдены.")).toBeNull();
+      expect(
+        screen.getByRole("button", { name: /Скопировать.*test-trace/ }),
+      ).toBeVisible();
+      expect(
+        Boolean(screen.queryByRole("link", { name: "Настроить подключение" })),
+      ).toBe(allowed);
+      expect(alert).not.toHaveBeenCalled();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Повторить загрузку" }),
+      );
+      expect(await screen.findByText("Загруженный паспорт")).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+    },
+  );
+
+  it("retries passport searches, clears an empty result and labels paging", async () => {
+    const notify = vi.fn();
+    let first = true;
+    api.mockImplementation(async (path) => {
+      if (first) {
+        first = false;
+        throw new Error("Список недоступен");
+      }
+      if (path.includes("q=missing")) return { rows: [], total: 0 };
+      return {
+        rows: [
+          {
+            name: path.includes("offset=50") ? "Последняя" : "Первая",
+            internal_id: "p",
+          },
+        ],
+        total: 51,
+      };
+    });
+    render(
+      <VulnerabilityPassportsPanel
+        busy={{}}
+        runBusy={(_, action) => action()}
+        currentUser={{ permissions: ["passports.read"] }}
+        showAlert={notify}
+      />,
+    );
+    const input = screen.getByLabelText("Поиск по паспортам");
+    expect(screen.getByText(/Нажмите «Сохранённые»/)).toBeVisible();
+    fireEvent.change(input, { target: { value: "missing" } });
+    fireEvent.click(screen.getByRole("button", { name: "Найти" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Список недоступен",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+    expect(await screen.findByText(/Ничего не найдено/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Сбросить поиск" }));
+    expect(await screen.findByText("Первая")).toBeVisible();
+    expect(input).toHaveValue("");
+    const pages = screen.getByRole("combobox", { name: "Страница паспортов" });
+    expect(pages).toBeEnabled();
+    fireEvent.change(pages, { target: { value: "2" } });
+    expect(await screen.findByText("Последняя")).toBeVisible();
+    expect(pages).toHaveValue("2");
+    expect(notify).not.toHaveBeenCalledWith(
+      expect.stringContaining("Загружено из локальной БД"),
+      "success",
+    );
   });
 
   it.each(["completed", "completed_with_errors", "failed"])(
@@ -266,6 +420,7 @@ describe("VulnerabilityPassportsPanel read-only view", () => {
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(api).toHaveBeenCalledWith(
       expect.stringContaining("/api/vulnerability-passports/local?"),
+      { signal: expect.any(AbortSignal) },
     );
   });
 

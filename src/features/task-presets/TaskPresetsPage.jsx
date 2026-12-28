@@ -170,7 +170,7 @@ export function TaskPresetsPage({ showAlert }) {
           />
         </div>
         <div className="table-shell preset-table-scroll">
-          <table>
+          <table className="action-table">
             <thead>
               <tr>
                 <th scope="col">Название</th>
@@ -194,18 +194,18 @@ export function TaskPresetsPage({ showAlert }) {
                       </small>
                     ) : null}
                   </td>
-                  <td>{OS_LABELS[preset.os_family] || preset.os_family}</td>
-                  <td>
+                  <td data-label="ОС">{OS_LABELS[preset.os_family] || preset.os_family}</td>
+                  <td data-label="Роли">
                     {(preset.role_ids || [])
                       .map((id) => nameById(roles, id))
                       .join(", ") || "—"}
                   </td>
-                  <td>
+                  <td data-label="Лимиты">
                     {preset.max_active_tasks
                       ? `${preset.max_active_tasks} одновременно`
                       : "без лимита запусков"}
                   </td>
-                  <td>
+                  <td data-label="Состояние">
                     {preset.is_active ? "Активен" : "В архиве"}
                   </td>
                   <td>
@@ -230,7 +230,7 @@ export function TaskPresetsPage({ showAlert }) {
               ))}
               {!presetsQuery.isLoading && !presets.length ? (
                 <tr>
-                  <td colSpan={7} className="empty-cell">
+                  <td colSpan={6} className="empty-cell">
                     Пресетов нет. Создайте по шаблону ниже.
                   </td>
                 </tr>

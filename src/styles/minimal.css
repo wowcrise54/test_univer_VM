@@ -147,8 +147,8 @@
   position: absolute;
   z-index: 60;
   top: calc(100% + 7px);
-  right: 0;
-  width: min(440px, 80vw);
+  left: 0;
+  width: min(440px, calc(100vw - 16px));
   max-height: 360px;
   overflow: auto;
   border: 1px solid var(--line);
@@ -191,17 +191,6 @@
   color: var(--muted);
   font-size: 11px;
 }
-@media (max-width: 720px) {
-  .global-search {
-    width: min(100%, 240px);
-    order: -1;
-  }
-  .global-search__results {
-    right: auto;
-    left: 0;
-  }
-}
-
 .status-chip {
   gap: 7px;
   padding: 7px 9px;
@@ -1281,6 +1270,18 @@ tr.is-selected td {
 @media (max-width: 1220px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .topbar__actions .global-search {
+    flex: 1 1 200px;
+    min-width: 0;
   }
 
   .sidebar {

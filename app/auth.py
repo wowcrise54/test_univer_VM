@@ -20,16 +20,18 @@ from pydantic import BaseModel, Field, field_validator
 
 from .ldap import LdapError, resolve_ldap_identity
 from .persistence import codecs, connection
-from .repositories import access_catalog
+from .repositories import access_catalog, personal_sessions
 
 COOKIE_NAME = "mpvm_app_session"
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
 SYSTEM_ROLE_KEYS = {"admin", "operator", "viewer", "engineer_windows", "engineer_linux"}
 
 PERMISSIONS: dict[str, tuple[str, str]] = {
+    "security.jobs.read": ("Система", "Просмотр очереди фоновых заданий"),
+    "security.jobs.manage": ("Система", "Отмена и повтор фоновых заданий"),
     "system.read": ("Система", "Просмотр состояния и общих настроек"),
     "connection.read": ("Подключение", "Просмотр состояния подключения MP VM"),
-    "connection.manage": ("Подключение", "Изменение глобального подключения MP VM"),
+    "connection.manage": ("Подключение", "Управление личным подключением MP VM"),
     "tasks.read": ("Задачи", "Просмотр задач сканирования"),
     "tasks.manage": ("Задачи", "Создание, изменение и удаление задач"),
     "tasks.execute": ("Задачи", "Проверка, запуск и остановка задач"),
@@ -349,7 +351,7 @@ def create_session(
     return token
 
 
-def get_session_user(token: str | None) -> dict[str, Any] | None:
+def get_session_user(token: str | None, *, touch: bool = True) -> dict[str, Any] | None:
     if not token: return None
     current, hashed = _iso(_utc_now()), _token_hash(token)
     with connection.connect() as conn:
@@ -360,7 +362,8 @@ def get_session_user(token: str | None) -> dict[str, Any] | None:
             WHERE sessions.token_hash=%s AND sessions.revoked_at IS NULL AND sessions.expires_at>%s AND users.is_active=TRUE
               AND (sessions.mcp_token_id IS NULL OR (tokens.revoked_at IS NULL AND tokens.expires_at>now()))""", (hashed, current)).fetchone()
         if not row: return None
-        conn.execute("UPDATE app_auth_sessions SET last_seen_at=%s WHERE token_hash=%s AND last_seen_at<%s", (current, hashed, _iso(_utc_now()-timedelta(minutes=5))))
+        if touch:
+            conn.execute("UPDATE app_auth_sessions SET last_seen_at=%s WHERE token_hash=%s AND last_seen_at<%s", (current, hashed, _iso(_utc_now()-timedelta(minutes=5))))
         permissions = _permissions_for_user(conn, row["id"])
         mcp_token = None
         if row["mcp_token_id"] is not None:
@@ -433,6 +436,7 @@ def update_user(user_id: int, payload: UserUpdateRequest, *, actor_id: int) -> d
         # Role changes keep sessions: permissions are re-read from the database on
         # every request, so a removed role stops granting access immediately.
         if changes.get("is_active") is False or "password_hash" in changes:
+            personal_sessions.revoke_in_transaction(conn, user_id)
             conn.execute("UPDATE app_auth_sessions SET revoked_at=%s WHERE user_id=%s AND revoked_at IS NULL",(codecs.now_utc(),user_id))
         assert row is not None
         return public_user(dict(row),roles=_roles_for_user(conn,user_id),permissions=_permissions_for_user(conn,user_id))
@@ -543,6 +547,10 @@ def cleanup_audit_events(retention_days:int=365)->int:
     return int(result.rowcount or 0)
 
 
+class LoginThrottled(HTTPException):
+    """Shared rate limit signal for UI and scoped token authentication."""
+
+
 class LoginLimiter:
     def __init__(self,attempts:int=8,window_seconds:int=300,max_keys:int=10_000):
         self.attempts = attempts
@@ -563,7 +571,7 @@ class LoginLimiter:
                 self._entries.pop(key, None)
                 return
             if len(entries) >= self.attempts:
-                raise HTTPException(429, detail={"code": "LOGIN_RATE_LIMIT", "message": "Слишком много попыток входа."})
+                raise LoginThrottled(429, detail={"code": "LOGIN_RATE_LIMIT", "message": "Слишком много попыток входа."})
     def fail(self,key:str)->None:
         now = time.monotonic()
         with self._lock:

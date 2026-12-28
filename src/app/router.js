@@ -27,7 +27,7 @@ function currentBrowserLocation() {
 
 export function useRouter() {
   const [location, setLocation] = useState(currentBrowserLocation);
-  const { path, search } = location;
+  const { path, search, pageId = 0 } = location;
 
   useEffect(() => {
     const initialLocation = currentBrowserLocation();
@@ -51,7 +51,7 @@ export function useRouter() {
           to: nextLocation.path,
           navigation_type: "popstate",
         });
-        return nextLocation;
+        return { ...nextLocation, pageId: (currentLocation.pageId ?? 0) + 1 };
       });
     };
     window.addEventListener("popstate", handlePopState);
@@ -59,23 +59,30 @@ export function useRouter() {
   }, []);
 
   const navigate = useCallback(
-    (targetPath) => {
+    (targetPath, { preservePage = false } = {}) => {
       const target = new URL(String(targetPath || "/"), window.location.origin);
       const nextPath = normalizeRoutePath(target.pathname);
       const nextSearch = target.search;
-      if (nextPath === path && nextSearch === search) return;
+      if (nextPath === path && nextSearch === window.location.search) return;
+      const keep = preservePage && nextPath === path;
       recordFrontendEvent("ui.navigation", {
         from: path,
         to: nextPath,
         navigation_type: "push",
       });
       window.history.pushState({}, "", nextPath + nextSearch);
-      setLocation({ path: nextPath, search: nextSearch });
-      window.scrollTo({ top: 0, behavior: "instant" });
+      // Changing a selection on the current page must not destroy its form,
+      // scroll position or focus. History navigation restores the whole entry.
+      setLocation((previous) => ({
+        path: nextPath,
+        search: nextSearch,
+        pageId: (previous.pageId ?? 0) + (keep ? 0 : 1),
+      }));
+      if (!keep) window.scrollTo({ top: 0, behavior: "instant" });
     },
-    [path, search],
+    [path],
   );
 
   const route = useMemo(() => routeByPath(path), [path]);
-  return { navigate, path, search, route };
+  return { navigate, path, search, pageId, route };
 }

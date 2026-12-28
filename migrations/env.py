@@ -38,6 +38,9 @@ def run_migrations_online() -> None:
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
+            # Wait before Alembic reads the current head. A concurrently starting
+            # API or standby must discover the peer's committed migration.
+            connection.exec_driver_sql("SELECT pg_advisory_xact_lock(134783315, 8)")
             context.run_migrations()
 
 

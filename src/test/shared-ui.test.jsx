@@ -1,12 +1,8 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import {
-  Button,
-  ConfirmDialog,
-  Disclosure,
-  Panel,
-} from "../shared/ui.jsx";
+import { Button, ConfirmDialog, Disclosure, Panel } from "../shared/ui.jsx";
 import { filterOptions, formatDate, optionLabel } from "../shared/format.js";
+import { SeverityBreakdown } from "../features/vulnerabilities/VulnerabilityMetrics.jsx";
 import {
   operationKindLabel,
   remediationStatusLabel,
@@ -41,13 +37,19 @@ describe("shared components without explanatory text", () => {
         <span>Поля</span>
       </Panel>,
     );
-    expect(screen.getByRole("heading", { name: "Фильтры" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Фильтры" }),
+    ).toBeInTheDocument();
     expect(screen.queryByText("Лишний текст")).not.toBeInTheDocument();
   });
 
   it("shows a disclosure title and state but no subtitle", () => {
     render(
-      <Disclosure title="Параметры" description="Лишний текст" meta="Не настроено">
+      <Disclosure
+        title="Параметры"
+        description="Лишний текст"
+        meta="Не настроено"
+      >
         <span>Поля</span>
       </Disclosure>,
     );
@@ -58,11 +60,18 @@ describe("shared components without explanatory text", () => {
 
   it("confirms without a generic eyebrow and describes only when asked", () => {
     const { rerender } = render(
-      <ConfirmDialog open title="Удалить группу?" onConfirm={vi.fn()} onClose={vi.fn()} />,
+      <ConfirmDialog
+        open
+        title="Удалить группу?"
+        onConfirm={vi.fn()}
+        onClose={vi.fn()}
+      />,
     );
     const dialog = screen.getByRole("dialog", { name: "Удалить группу?" });
     expect(dialog).not.toHaveAttribute("aria-describedby");
-    expect(screen.queryByText("Подтверждение действия")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Подтверждение действия"),
+    ).not.toBeInTheDocument();
 
     rerender(
       <ConfirmDialog
@@ -82,6 +91,28 @@ describe("shared components without explanatory text", () => {
 });
 
 describe("shared formatting", () => {
+  it("uses the Russian count forms on the severity chart", () => {
+    render(
+      <SeverityBreakdown
+        rows={[
+          { severity: "high", findings: 1, affected_hosts: 1 },
+          { severity: "medium", findings: 12, affected_hosts: 12 },
+          { severity: "low", findings: 24, affected_hosts: 22 },
+        ]}
+      />,
+    );
+    for (const label of [
+      "1 находка",
+      "1 хост",
+      "12 находок",
+      "12 хостов",
+      "24 находки",
+      "22 хоста",
+    ]) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+  });
+
   it("shows option names and adds the ID only for duplicate names", () => {
     const items = [
       { id: "p-1", name: "Windows" },

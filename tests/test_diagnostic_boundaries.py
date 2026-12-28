@@ -292,3 +292,15 @@ def test_module_cli_entry_builds_archive_and_shuts_down_its_own_listener(tmp_pat
     finally:
         for shutdown in registered:
             shutdown()
+
+
+def test_workflow_context_does_not_bypass_database_log_level(logging_config, monkeypatch):
+    monkeypatch.setattr(diagnostics, "_CONFIG", replace(logging_config, level="INFO"))
+    with patch.object(diagnostics._LOGGER, "log") as write:
+        with diagnostics.diagnostic_context(workflow_id="w", step_id="collect", operation_id="op"):
+            diagnostics.log_event("database", "query", level=logging.DEBUG)
+            write.assert_not_called()
+            diagnostics.log_event("database", "error", level=logging.ERROR)
+            fields = write.call_args.kwargs["extra"]["fields"]
+            assert fields["workflow_id"] == "w" and fields["step_id"] == "collect" and fields["operation_id"] == "op"
+        assert not {"workflow_id", "step_id", "operation_id"}.intersection(diagnostics.current_context())

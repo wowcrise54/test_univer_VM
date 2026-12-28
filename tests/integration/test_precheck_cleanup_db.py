@@ -57,9 +57,9 @@ def test_failed_remote_delete_is_retried_next_time(tasks):
 
 def test_deleting_the_audit_task_deletes_its_prechecks_everywhere(tasks):
     client = MagicMock()
-    with patch("app.main.require_mpvm", return_value=(client, "t")), \
+    with patch("app.services.mpvm_session.require_mpvm", return_value=(client, "t")), \
             patch.object(scanner_task_launch, "remote_scanner_task_exists", return_value=True), \
-            patch("app.main.CONTAINER", MagicMock()):
+            patch("app.bootstrap.runtime.CONTAINER", MagicMock()):
         client.delete_scanner_task.return_value = {"id": "audit"}
         scanner_task_launch.delete_scanner_task_impl("audit", DeleteScannerTaskRequest(mode="auto"))
 
@@ -68,7 +68,7 @@ def test_deleting_the_audit_task_deletes_its_prechecks_everywhere(tasks):
 
 
 def test_local_only_delete_removes_prechecks_without_calling_mpvm(tasks):
-    with patch("app.main.CONTAINER", MagicMock()):
+    with patch("app.bootstrap.runtime.CONTAINER", MagicMock()):
         scanner_task_launch.delete_scanner_task_impl("audit", DeleteScannerTaskRequest(mode="local_only"))
     assert _ids() == {"other", "pre-other"}
 

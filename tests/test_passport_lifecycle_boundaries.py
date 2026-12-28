@@ -125,9 +125,9 @@ def test_missing_advisory_lock_result_fails_closed(monkeypatch):
 def test_cleanup_never_overwrites_started_or_terminal_children(monkeypatch, current):
     tasks = BackgroundTasks()
     tasks.add_task(Mock(), job_id="child", cancel_event=threading.Event())
-    monkeypatch.setattr(refresh.db, "get_vulnerability_passport_detail_job", lambda _: current)
+    monkeypatch.setattr(refresh.detail_jobs_repo, "get_vulnerability_passport_detail_job", lambda _: current)
     finish = Mock()
-    monkeypatch.setattr(refresh.db, "finish_vulnerability_passport_detail_job", finish)
+    monkeypatch.setattr(refresh.detail_jobs_repo, "finish_vulnerability_passport_detail_job", finish)
     refresh._finish_pending_details(tasks, "cancelled")
     finish.assert_not_called()
 
@@ -137,9 +137,9 @@ def test_cleanup_handles_missing_child_event(monkeypatch):
 
     tasks = BackgroundTasks()
     tasks.add_task(Mock(), job_id="child")
-    monkeypatch.setattr(refresh.db, "get_vulnerability_passport_detail_job", lambda _: {"status": "queued"})
+    monkeypatch.setattr(refresh.detail_jobs_repo, "get_vulnerability_passport_detail_job", lambda _: {"status": "queued"})
     finish = Mock()
-    monkeypatch.setattr(refresh.db, "finish_vulnerability_passport_detail_job", finish)
+    monkeypatch.setattr(refresh.detail_jobs_repo, "finish_vulnerability_passport_detail_job", finish)
     remove = Mock()
     monkeypatch.setattr(main.CONTAINER.operation_runner.cancellations, "remove", remove)
     refresh._finish_pending_details(tasks, "failed")
@@ -155,9 +155,9 @@ def test_parent_cancel_between_queued_callbacks_cleans_remaining_child(monkeypat
     second = Mock()
     update = Mock()
     monkeypatch.setattr(refresh.passport_refresh, "update", update)
-    monkeypatch.setattr(refresh.db, "get_vulnerability_passport_detail_job", lambda _: {"status": "queued"})
+    monkeypatch.setattr(refresh.detail_jobs_repo, "get_vulnerability_passport_detail_job", lambda _: {"status": "queued"})
     finish = Mock()
-    monkeypatch.setattr(refresh.db, "finish_vulnerability_passport_detail_job", finish)
+    monkeypatch.setattr(refresh.detail_jobs_repo, "finish_vulnerability_passport_detail_job", finish)
     monkeypatch.setattr(main.CONTAINER.operation_runner.cancellations, "remove", Mock())
 
     def query(_payload, tasks, _progress):

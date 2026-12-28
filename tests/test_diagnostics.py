@@ -176,7 +176,7 @@ class DiagnosticLoggingTests(unittest.TestCase):
                 "status": "failed", "details": {"password": "nested-secret"},
             }],
         }
-        with patch.object(main.db, "get_operation", return_value=operation):
+        with patch("app.repositories.operations.get_operation", return_value=operation):
             response = main.operation_diagnostics("operation-1")
         with zipfile.ZipFile(response.path) as archive:
             snapshot = json.loads(archive.read("operation.json"))
@@ -201,11 +201,11 @@ class DiagnosticLoggingTests(unittest.TestCase):
         from app import main
         client = TestClient(main.app)
         for role in ("viewer", "operator"):
-            with patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": role}), patch.object(main.db, "get_operation") as get_operation:
+            with patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": role}), patch("app.repositories.operations.get_operation") as get_operation:
                 response = client.get("/api/operations/missing/diagnostics")
                 self.assertEqual(response.status_code, 403)
                 get_operation.assert_not_called()
-        with patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": "admin"}), patch.object(main.db, "get_operation", return_value=None):
+        with patch.object(main.app_auth, "get_session_user", return_value={"id": 1, "role": "admin"}), patch("app.repositories.operations.get_operation", return_value=None):
             response = client.get("/api/operations/missing/diagnostics")
             self.assertEqual(response.status_code, 404)
     def test_authorized_download_returns_a_usable_zip_without_log_identifiers(self):
@@ -215,7 +215,7 @@ class DiagnosticLoggingTests(unittest.TestCase):
 
         operation = {"operation_id": "operation-ok", "status": "completed", "events": []}
         user = {"id": 1, "role": "custom", "permissions": ["diagnostics.read"]}
-        with patch.object(main.app_auth, "get_session_user", return_value=user), patch.object(main.db, "get_operation", return_value=operation):
+        with patch.object(main.app_auth, "get_session_user", return_value=user), patch("app.repositories.operations.get_operation", return_value=operation):
             response = TestClient(main.app).get("/api/operations/operation-ok/diagnostics")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "application/zip")

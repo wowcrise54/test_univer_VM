@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from app.repositories.search_patterns import contains_literal
-
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
+from psycopg import Connection
 from psycopg.errors import DeadlockDetected
 
 from ...diagnostics import log_event
 from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value, first_non_empty, json_loads
 from ...persistence.sql import validated_sort_sql
+from ..jobs import inventory_updated
+from ..scan_tasks.postprocess import assert_owner
+from ..search_patterns import contains_literal
 from .inventory import replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
 from .search_index import build_asset_card_search_rows, replace_asset_card_search_index
@@ -27,11 +30,34 @@ def asset_card_exists(asset_id: str) -> bool:
     return row is not None
 
 
+def saved_card_stats_for_removal(asset_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Read the saved proof in one batch, excluding superseded or unfinished builds."""
+    with connection.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.asset_id, c.stats_json FROM asset_cards c
+            WHERE c.asset_id = ANY(%s::text[])
+              AND NOT EXISTS (
+                  SELECT FROM asset_card_build_jobs j WHERE j.asset_id = c.asset_id
+                  -- Jobs store whole seconds. A different job in the same
+                  -- second may be a failed refresh after this snapshot.
+                  AND ((j.created_at::timestamptz >= date_trunc('second', c.last_seen::timestamptz)
+                        AND j.job_id IS DISTINCT FROM (c.stats_json::jsonb->>'build_job_id'))
+                       OR j.status IN ('queued', 'running', 'cancelling')
+                       OR (j.job_id = c.stats_json::jsonb->>'build_job_id'
+                           AND (j.status <> 'completed' OR j.cancel_requested OR j.warning_count > 0)))
+              )
+            """,
+            (asset_ids,),
+        ).fetchall()
+    return {row["asset_id"]: json_loads(row["stats_json"], {}) for row in rows}
+
+
 def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
     schema.init_db()
     write_started = datetime.now(UTC)
     # Separate merge statements can encounter shared selectors in opposite
-    # orders. Retry only a rolled-back transaction, never the history write.
+    # orders. The entire unit of work, including history, rolls back together.
     for attempt in range(3):
         try:
             saved = _save_card(card, write_started)
@@ -43,8 +69,6 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
         return None
     row, asset_id, save_duration_ms = saved
     result = decode_asset_card_summary(dict(row)) if row else None
-    if result:
-        record_asset_card_history(result, card)
     log_event(
         "database",
         "db.write.completed",
@@ -72,6 +96,9 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
     fqdn = clean_value(data.get("fqdn"))
     hostname = clean_value(data.get("hostname"))
     ip_address = clean_value(data.get("ipAddress"))
+    # A partial first snapshot is useful for diagnostics, but must never
+    # replace an archived card, including a card rebound to a canonical id.
+    incomplete = (card.get("stats") or {}).get("complete") is False
 
     with connection.connect() as conn:
         locks._lock_vulnerability_passport_writes(conn, shared=True)
@@ -120,6 +147,7 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 stats_json = EXCLUDED.stats_json,
                 raw_card_json = EXCLUDED.raw_card_json,
                 last_seen = EXCLUDED.last_seen
+            WHERE NOT %s
             RETURNING
                 id, asset_id, display_name, asset_type, fqdn, hostname, ip_address,
                 os_name, os_version, vulnerability_level, token_timestamp,
@@ -148,14 +176,18 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 current,
                 current,
                 current,
+                incomplete,
             ),
         ).fetchone()
+        if row is None:
+            return None
         from .cache import replace_asset_card_cache
 
         replace_asset_card_cache(conn, asset_id, card, current)
         fields = build_asset_card_search_rows(card)
         replace_asset_card_search_index(conn, asset_id, card, current, fields)
         replace_asset_card_software_inventory(conn, asset_id, card, current, fields, mark_updated=False)
+        inventory_updated(conn, asset_id)
         save_duration_ms = round((datetime.now(UTC) - write_started).total_seconds() * 1000, 2)
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):
@@ -164,6 +196,9 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 "UPDATE asset_cards SET stats_json = %s WHERE asset_id = %s",
                 (json.dumps(stats, ensure_ascii=False), asset_id),
             )
+        record_asset_card_history(decode_asset_card_summary(dict(row)), card, transaction=conn)
+        # Check at commit so a long inventory build cannot overwrite a newer scan.
+        assert_owner(conn)
     return row, asset_id, save_duration_ms
 
 
@@ -182,18 +217,20 @@ def asset_card_quality(card: dict[str, Any]) -> dict[str, Any]:
     return {"score": score, "status": "good" if score >= 90 else "warning" if score >= 60 else "poor", "warning_count": len(warnings), "http_error_count": errors}
 
 
-def record_asset_card_history(summary: dict[str, Any], card: dict[str, Any]) -> None:
+def record_asset_card_history(
+    summary: dict[str, Any], card: dict[str, Any], *, transaction: Connection[dict[str, Any]] | None = None,
+) -> None:
     asset_id = str(summary.get("asset_id") or "")
     if not asset_id:
         return
     compact = {k: summary.get(k) for k in ("display_name", "asset_type", "fqdn", "hostname", "ip_address", "os_name", "os_version", "vulnerability_level")}
     compact.update({k: len(card.get(k) or []) for k in ("nodes", "collections", "table_rows")})
     quality = asset_card_quality(card)
-    with connection.connect() as conn:
-        previous = conn.execute("SELECT summary_json FROM asset_card_history WHERE asset_id=%s ORDER BY captured_at DESC LIMIT 1", (asset_id,)).fetchone()
+    with (nullcontext(transaction) if transaction is not None else connection.connect()) as conn:
+        previous = conn.execute("SELECT summary_json FROM asset_card_history WHERE asset_id=%s ORDER BY captured_at DESC,id DESC LIMIT 1", (asset_id,)).fetchone()
         before = json_loads(previous["summary_json"], {}) if previous else {}
         changes = [{"field": k, "before": before.get(k), "after": v} for k, v in compact.items() if k in before and before.get(k) != v]
-        conn.execute("INSERT INTO asset_card_history (asset_id,captured_at,quality_json,changes_json,summary_json) VALUES (%s,%s,%s,%s,%s)", (asset_id, codecs.now_utc(), json.dumps(quality), json.dumps(changes, ensure_ascii=False), json.dumps(compact, ensure_ascii=False)))
+        conn.execute("INSERT INTO asset_card_history (asset_id,captured_at,quality_json,changes_json,summary_json) VALUES (%s,%s,%s,%s,%s)", (asset_id, summary.get("last_seen") or codecs.now_utc(), json.dumps(quality), json.dumps(changes, ensure_ascii=False), json.dumps(compact, ensure_ascii=False)))
     log_event("database", "asset_card.history_recorded", asset_id=asset_id, quality=quality, change_count=len(changes))
 
 

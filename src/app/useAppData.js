@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAlerts } from "../features/notifications/useAlerts.js";
+import { useOperationStream } from "../features/operations/useOperationStream.ts";
 import { api } from "../api/client.js";
 
 const EMPTY_LOOKUPS = {
@@ -93,7 +94,7 @@ const DEFAULT_OPERATION_QUERY = {
   sort_dir: "desc",
 };
 
-function operationsQuery(query) {
+function operationsQuery(query, signal) {
   const params = new URLSearchParams({
     limit: String(query.limit || DEFAULT_OPERATION_QUERY.limit),
     offset: String(query.offset || 0),
@@ -103,7 +104,7 @@ function operationsQuery(query) {
   if (query.kind) params.set("kind", query.kind);
   if (query.sort_by) params.set("sort_by", query.sort_by);
   if (query.sort_dir) params.set("sort_dir", query.sort_dir);
-  return api(`/api/operations?${params}`);
+  return api(`/api/operations?${params}`, { signal });
 }
 
 export function useAppData(routeId) {
@@ -151,11 +152,15 @@ export function useAppData(routeId) {
   const databaseAvailable =
     systemStatus?.components?.database?.state !== "down";
 
+  const liveOperations = useOperationStream(
+    routeId === "operations" && databaseAvailable,
+  );
   const operationsQueryResult = useQuery({
     queryKey: ["operations", operationQuery],
-    queryFn: () => operationsQuery(operationQuery),
+    queryFn: ({ signal }) => operationsQuery(operationQuery, signal),
     enabled: routeId === "operations" && databaseAvailable,
     refetchInterval: (query) => {
+      if (liveOperations) return 30000;
       const rows = query.state.data?.rows || [];
       return rows.some((item) => ACTIVE_OPERATION_STATUSES.has(item.status))
         ? 2000
@@ -167,7 +172,11 @@ export function useAppData(routeId) {
     queryFn: () => api("/api/operations/summary"),
     enabled: databaseAvailable,
     refetchInterval: (query) =>
-      Number(query.state.data?.active || 0) > 0 ? 2000 : 15000,
+      liveOperations
+        ? 30000
+        : Number(query.state.data?.active || 0) > 0
+          ? 2000
+          : 15000,
   });
   const tasksQueryResult = useQuery({
     queryKey: ["scanner-tasks"],
@@ -303,7 +312,7 @@ export function useAppData(routeId) {
       setOperationQuery(query);
       return queryClient.fetchQuery({
         queryKey: ["operations", query],
-        queryFn: () => operationsQuery(query),
+        queryFn: ({ signal }) => operationsQuery(query, signal),
         staleTime: 0,
       });
     },

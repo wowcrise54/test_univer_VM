@@ -300,7 +300,7 @@ function UsersTab({ users, roles, form, setForm, currentUser, mutate }) {
         </span>
       </div>
       <div className="table-shell">
-        <table>
+        <table className="action-table">
           <thead>
             <tr>
               <th>Пользователь</th>
@@ -322,11 +322,11 @@ function UsersTab({ users, roles, form, setForm, currentUser, mutate }) {
                       {isSelf ? " · это вы" : ""}
                     </small>
                   </td>
-                  <td>
+                  <td data-label="Роли">
                     <RoleChips roles={user.roles} />
                   </td>
-                  <td>{user.is_active ? "Активен" : "Отключён"}</td>
-                  <td>
+                  <td data-label="Состояние">{user.is_active ? "Активен" : "Отключён"}</td>
+                  <td data-label="Последний вход">
                     {user.last_login_at
                       ? new Date(user.last_login_at).toLocaleString("ru-RU")
                       : "—"}

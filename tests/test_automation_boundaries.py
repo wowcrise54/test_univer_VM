@@ -5,7 +5,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app import db
 from app.automations.repository import AutomationRepository
 from app.automations.service import AutomationService
 from app.core.config import Settings
@@ -30,7 +29,7 @@ def automation(monkeypatch):
     runner.submit.side_effect = lambda *_args: Future()
     handler = MagicMock(return_value={"operation_id": "child"})
     register = MagicMock()
-    monkeypatch.setattr(db, "register_operation", register)
+    monkeypatch.setattr("app.repositories.operations.register_operation", register)
     service = AutomationService(repository, runner, Settings(_env_file=None), handler, lambda: True)
     return SimpleNamespace(
         repository=repository, runner=runner, handler=handler, register=register, service=service, run=run

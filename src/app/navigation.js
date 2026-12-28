@@ -32,6 +32,14 @@ export const routes = [
     title: "Пресеты задач",
   },
   {
+    id: "jobs",
+    requiredPermission: "security.jobs.read",
+    group: "admin",
+    path: "/jobs",
+    label: "Фоновые задания",
+    title: "Фоновые задания",
+  },
+  {
     id: "users",
     requiredAnyPermission: [
       "security.users.read",

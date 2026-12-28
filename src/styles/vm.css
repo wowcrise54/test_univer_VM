@@ -74,6 +74,13 @@
   grid-template-columns: minmax(320px, 0.8fr) minmax(420px, 1.2fr);
   gap: 14px;
 }
+.vm-grid--reader {
+  grid-template-columns: minmax(0, 1fr);
+}
+.vm-grid--reader .vm-attention .panel__header {
+  flex-wrap: wrap;
+  gap: 12px;
+}
 .vm-launcher label {
   display: grid;
   gap: 7px;

@@ -5,9 +5,8 @@ import json
 from typing import Any
 from urllib.parse import quote
 
-from .search_patterns import contains_literal
-
 from ..persistence import connection, schema
+from .search_patterns import contains_literal
 
 _PRIORITY = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _RETRYABLE_OPERATION_KINDS = {"asset_card_build", "passport_detail_sync", "automation_run"}

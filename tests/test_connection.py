@@ -50,8 +50,8 @@ class ConnectionTokenTests(unittest.TestCase):
         )
 
         with (
-            patch.object(main, "SESSION", runtime_session),
-            patch.object(main, "resume_scan_postprocess_runs") as resume,
+            patch.object(main.runtime, "SESSION", runtime_session),
+            patch("app.services.scan_postprocess.resume_scan_postprocess_runs") as resume,
         ):
             result = main.connect_session(payload, background_tasks)
 
@@ -74,8 +74,8 @@ class ConnectionTokenTests(unittest.TestCase):
         )
 
         with (
-            patch.object(main, "SESSION", runtime_session),
-            patch.object(main, "configure_session_from_env") as configure,
+            patch.object(main.runtime, "SESSION", runtime_session),
+            patch("app.services.mpvm_session.configure_session_from_env") as configure,
         ):
             result = main.session_info()
 
@@ -98,10 +98,10 @@ class ConnectionTokenTests(unittest.TestCase):
 
         with (
             patch.dict(main.os.environ, env, clear=True),
-            patch.object(main, "SESSION", runtime_session),
-            patch.object(main, "MPVM_ENV_CONNECT_ERROR", None),
-            patch.object(main, "MPVM_ENV_CONNECT_RETRY_AFTER", 0.0),
-            patch.object(main, "log_exception"),
+            patch.object(main.runtime, "SESSION", runtime_session),
+            patch.object(main.runtime.state, "MPVM_ENV_CONNECT_ERROR", None),
+            patch.object(main.runtime.state, "MPVM_ENV_CONNECT_RETRY_AFTER", 0.0),
+            patch("app.diagnostics.log_exception"),
         ):
             result = main.session_info()
             self.assertFalse(result["connected"])
@@ -122,9 +122,9 @@ class ConnectionTokenTests(unittest.TestCase):
 
         with (
             patch.dict(main.os.environ, env, clear=True),
-            patch.object(main, "SESSION", runtime_session),
-            patch.object(main, "MPVM_ENV_CONNECT_ERROR", "previous failure"),
-            patch.object(main, "MPVM_ENV_CONNECT_RETRY_AFTER", 0.0),
+            patch.object(main.runtime, "SESSION", runtime_session),
+            patch.object(main.runtime.state, "MPVM_ENV_CONNECT_ERROR", "previous failure"),
+            patch.object(main.runtime.state, "MPVM_ENV_CONNECT_RETRY_AFTER", 0.0),
         ):
             main.configure_session_from_env(force=True)
             try:

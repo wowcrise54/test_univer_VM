@@ -34,6 +34,9 @@ PASSWORD = "S3cure-Passw0rd!"
 # ``request_path`` may carry query params so the handler resolves; ``body`` is a
 # JSON body for mutation routes (None for pure reads).
 ROUTES: list[tuple[str, str, str, dict | None]] = [
+    ("GET", "/api/system/jobs", "/api/system/jobs", None),
+    ("GET", "/api/system/jobs/alerts", "/api/system/jobs/alerts", None),
+    ("GET", "/api/system/jobs/alerts/failed", "/api/system/jobs/alerts/failed", None),
     ("GET", "/api/system/status", "/api/system/status", None),
     ("GET", "/api/defaults", "/api/defaults", None),
     ("GET", "/api/operations", "/api/operations", None),
@@ -160,6 +163,76 @@ def rbac_matrix(migrated_db):
     return {"clients": clients, "permissions": permissions}
 
 
+def test_progress_stream_and_scoped_run_enforce_permissions(rbac_matrix, monkeypatch):
+    from app.api import operations
+    from app.repositories.scan_tasks import postprocess
+    from app.services.operation_progress import current_progress
+
+    clients = rbac_matrix["clients"]
+    path = "/api/operations/events/progress"
+    assert clients["none"].get(path).status_code == 403
+
+    async def once(authorized, disconnected):
+        assert await authorized()
+        assert not await disconnected()
+        yield "event: progress\ndata: {}\n\n"
+
+    monkeypatch.setattr(operations, "progress_events", once)
+    response = clients["viewer"].get(path)
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
+    assert "event: progress" in response.text
+    assert current_progress()["active"] >= 0
+    postprocess.create_scan_postprocess_run("pinned-run", mp_task_id="task", started_from="2026-01-01", options={})
+    route = "/api/scanner-tasks/{}/postprocess-runs/pinned-run"
+    assert clients["none"].get(route.format("task")).status_code == 403
+    assert clients["admin"].get(route.format("other")).status_code == 404
+    assert clients["admin"].get(route.format("task")).json()["run_id"] == "pinned-run"
+
+
+def test_removal_evidence_requires_asset_access(rbac_matrix, monkeypatch):
+    from app.repositories import external_operations
+
+    admin = rbac_matrix["clients"]["admin"]
+    external_operations.reserve("scan:review:9", ["review-asset"], endpoint="https://fixture.invalid:443")
+    response = admin.get("/api/system/jobs").json()
+    assert response["removals"][0]["asset_ids"] == ["review-asset"]
+    assert response["removals"][0]["manual_review"]
+    assert "execution_identity" not in response["removals"][0]
+    monkeypatch.setattr("app.api.system.effective_permissions", lambda user: {"security.jobs.read"})
+    restricted = admin.get("/api/system/jobs")
+    assert restricted.status_code == 200 and "removals" not in restricted.json()
+    assert "review-asset" not in restricted.text
+
+
+def test_job_controls(rbac_matrix):
+    from app.repositories import jobs
+
+    clients = rbac_matrix["clients"]
+    admin = clients["admin"]
+    path = "/api/system/jobs"
+    with db.connect() as conn:
+        key = jobs.enqueue(conn, "assessment", "private-key", {"asset_id": "private-asset"})
+        conn.execute("UPDATE runtime_jobs SET state='failed',attempts=5,finished_at=now() WHERE id=%s", (key,))
+    assert admin.get(path + "/alerts").json()["counts"]["failed"] == 1
+    response = admin.get(path + "?state=failed")
+    assert "private-" not in response.text
+    row = response.json()["rows"][0]
+    body = {"expected_version": row["version"]}
+    for role in ("viewer", "operator"):
+        assert clients[role].get(path).status_code == 403
+        assert clients[role].post(f"{path}/{key}/retry", json=body).status_code == 403
+    assert admin.post(f"{path}/{key}/retry", json=body).status_code == 200
+    assert admin.post(f"{path}/{key}/cancel", json=body).status_code == 409
+    assert admin.get(path + "/alerts").json()["counts"]["failed"] == 0
+    job = jobs.claim(["assessment"])
+    assert job["attempts"] == 1
+    body["expected_version"] = admin.get(path + "?state=running").json()["rows"][0]["version"]
+    assert jobs.renew(job, 42)
+    assert admin.post(f"{path}/{key}/cancel", json=body).status_code == 200
+    assert not jobs.settle(job)
+    assert admin.get(path + "?state=cancelled").json()["rows"][0]["id"] == key
+
+
 @pytest.mark.parametrize("role,method,request_path,policy_path,body", CASES,
                          ids=[f"{r}-{m}-{rp}" for (r, m, rp, _, _) in CASES])
 def test_rbac_matrix_enforcement(role, method, request_path, policy_path, body, rbac_matrix):
@@ -237,3 +310,71 @@ def test_task_folder_routes_enforce_manage_permission_and_write_audit(rbac_matri
     assert {row["event_type"] for row in audit_rows} >= {
         "task_folder_created", "task_folder_renamed", "task_folder_deleted"
     }
+
+
+def test_job_activity(rbac_matrix, monkeypatch):
+    from uuid import uuid4
+
+    from app.automations.repository import AutomationRepository
+    from app.repositories import operations, runtime_nodes
+
+    monkeypatch.setenv("MPVM_EXTERNAL_EXECUTION", "1")
+    admin = rbac_matrix["clients"]["admin"]
+    node = uuid4()
+    runtime_nodes.heartbeat(node, "remote-worker")
+    runtime_nodes.heartbeat(uuid4(), "automation-worker")
+    operations.register_operation("op-monitor", kind="import", source_id="private-source",
+                                  progress_percent=17, request={"private": True})
+    repo = AutomationRepository()
+    definition = {"private": True}
+    book = repo.create_runbook(name="Monitor", description="", definition=definition)
+    repo.create_run(runbook_id=book["runbook_id"], version=1, definition=definition,
+                    trigger_type="manual", dry_run=True)
+    path = "/api/system/jobs?source="
+    response = admin.get(path + "operations&status=queued")
+    assert response.status_code == 200 and "private" not in response.text
+    data = response.json()
+    assert data["executors"]["remote-worker"]["state"] == "ok"
+    assert data["executors"]["automation-worker"]["state"] == "ok"
+    assert any(r["id"] == "op-monitor" and r["progress"] == 17 for r in data["rows"])
+    with db.connect() as conn:
+        conn.execute("UPDATE runtime_nodes SET seen_at=now()-interval '40 seconds' WHERE id=%s", (node,))
+    response = admin.get(path + "automations")
+    assert response.status_code == 200 and "private" not in response.text
+    assert response.json()["executors"]["remote-worker"]["state"] == "delayed"
+    assert any(r["kind"] == "Monitor" and r["dry_run"] for r in response.json()["rows"])
+    assert admin.get(path + "automations&status=failed").json()["rows"] == []
+    assert admin.get(path + "invalid").status_code == 422
+    with db.connect() as conn:
+        conn.execute("UPDATE runtime_nodes SET seen_at=now()-interval '70 seconds' WHERE id=%s", (node,))
+    assert runtime_nodes.execution_status()["remote-worker"]["state"] == "down"
+    alerts = "/api/system/jobs/alerts"
+    with db.connect() as conn:
+        conn.execute("UPDATE operations SET status='failed' WHERE operation_id='op-monitor'")
+        conn.execute("UPDATE automation_runs SET status='failed' WHERE runbook_id=%s", (book["runbook_id"],))
+    result = admin.get(alerts).json()
+    assert result["counts"]["operations"] >= 1 and result["counts"]["automations"] >= 1
+    assert result["unavailable"]["remote-worker"] == "down"
+    assert "automation-worker" not in result["unavailable"]
+    assert "private" not in str(result)
+    operations.register_operation("op-ok", kind="import", source_id="public-ok", status="completed")
+    operations.register_operation("op-old", kind="import", source_id="public-old", status="failed")
+    with db.connect() as conn:
+        conn.execute("UPDATE operations SET updated_at=%s WHERE operation_id=%s", ("2020-01-01T00:00:00+00:00", "op-old"))
+    for source in ("operations", "automations"):
+        response = admin.get(f"{alerts}/{source}")
+        assert response.status_code == 200 and "private" not in response.text
+        matching = response.json()
+        assert sum(matching["counts"].values()) == result["counts"][source]
+        assert matching["rows"] and all(row["status"] == "failed" for row in matching["rows"])
+        if source == "operations":
+            assert {row["id"] for row in matching["rows"]} == {"op-monitor"}
+        else:
+            assert matching["rows"][0]["kind"] == "Monitor"
+        assert admin.get(f"{alerts}/{source}?offset=50").json()["rows"] == []
+    assert admin.get(f"{alerts}/other").status_code == 422
+    monkeypatch.setattr("app.api.system.effective_permissions", lambda user: {"security.jobs.read"})
+    assert set(admin.get(alerts).json()["counts"]) == {"failed", "stalled", "recovering"}
+    for source in ("operations", "automations"):
+        assert admin.get(path + source).status_code == 403
+        assert admin.get(f"{alerts}/{source}").status_code == 403

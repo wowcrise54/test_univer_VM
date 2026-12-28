@@ -1,11 +1,4 @@
-"""In-process memo of passport list totals, invalidated on every catalog write.
-
-The list total depends only on which rows match the filter, and rows change
-only through the write paths in this package (catalog upsert/delete, detail
-upserts, trends replacement). Each write path calls
-:func:`invalidate_passport_totals` after its transaction commits, so a cached
-total can never outlive a write — there is no TTL and no cross-process state
-(the app runs a single uvicorn process without workers).
+"""Process-local totals, fenced by the shared PostgreSQL catalog revision.
 
 The memo is bounded: more distinct filters than :data:`_MAX_ENTRIES` clears
 it, which is safe because a miss only costs one re-computed ``COUNT(*)``.
@@ -18,6 +11,17 @@ from threading import Lock
 _MAX_ENTRIES = 512
 
 _lock = Lock()
+_revision = 0
+
+
+def observe_revision(value: int) -> None:
+    global _revision
+    with _lock:
+        if value != _revision:
+            _totals.clear()
+            _revision = value
+
+
 _totals: dict[tuple[str, str, str, int], int] = {}
 
 
@@ -41,8 +45,10 @@ def cached_passport_total(key: tuple[str, str, str, int]) -> int | None:
         return _totals.get(key)
 
 
-def remember_passport_total(key: tuple[str, str, str, int], total: int) -> None:
+def remember_passport_total(key: tuple[str, str, str, int], total: int, revision: int | None = None) -> None:
     with _lock:
+        if revision is not None and revision != _revision:
+            return
         if key not in _totals and len(_totals) >= _MAX_ENTRIES:
             _totals.clear()
         _totals[key] = total

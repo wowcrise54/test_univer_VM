@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import pytest
 from fastapi import BackgroundTasks
 
-from app import db
 from app.api.schemas import VulnerabilityPassportQueryRequest
+from app.bootstrap import runtime
 from app.services import passport_refresh as service
 from app.services import vulnerability_passport_jobs as jobs
 
@@ -31,7 +31,7 @@ def test_periodic_parent_waits_for_child_and_aggregates_status(monkeypatch, chil
     update = Mock()
     monkeypatch.setattr(service.passport_refresh, "update", update)
     child = {"job_id": "child", "status": child_status} if child_status else None
-    monkeypatch.setattr(db, "get_vulnerability_passport_detail_job", Mock(return_value=child))
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.get_vulnerability_passport_detail_job", Mock(return_value=child))
     parent_event = threading.Event()
     submit = Mock()
 
@@ -57,11 +57,10 @@ def test_periodic_cleanup_of_child_not_started(monkeypatch, raise_error):
     finish = Mock()
     remove = Mock()
     monkeypatch.setattr(service.passport_refresh, "update", update)
-    monkeypatch.setattr(db, "get_vulnerability_passport_detail_job", Mock(return_value={"status": "queued"}))
-    monkeypatch.setattr(db, "finish_vulnerability_passport_detail_job", finish)
-    from app import main
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.get_vulnerability_passport_detail_job", Mock(return_value={"status": "queued"}))
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.finish_vulnerability_passport_detail_job", finish)
 
-    monkeypatch.setattr(main.CONTAINER.operation_runner.cancellations, "remove", remove)
+    monkeypatch.setattr(runtime.CONTAINER.operation_runner.cancellations, "remove", remove)
     parent = threading.Event()
     own = threading.Event()
     details = Mock()
@@ -93,7 +92,7 @@ def test_periodic_parent_cancelled_during_child(monkeypatch):
     parent = threading.Event()
     update = Mock()
     monkeypatch.setattr(service.passport_refresh, "update", update)
-    monkeypatch.setattr(db, "get_vulnerability_passport_detail_job", Mock(return_value={"job_id": "child", "status": "completed"}))
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.get_vulnerability_passport_detail_job", Mock(return_value={"job_id": "child", "status": "completed"}))
 
     def query(_payload, tasks, _progress):
         tasks.add_task(lambda **_: parent.set(), job_id="child", cancel_event=threading.Event())
@@ -121,7 +120,6 @@ def test_periodic_adapter_forces_details_without_changing_manual_defaults(monkey
 
 @pytest.mark.parametrize("during_fetch", [False, True])
 def test_parent_cancellation_stops_detail_scheduling(monkeypatch, during_fetch):
-    from app import main
 
     parent = threading.Event()
     own = threading.Event()
@@ -141,11 +139,11 @@ def test_parent_cancellation_stops_detail_scheduling(monkeypatch, during_fetch):
             parent.set()
             return {"description": "new"}
 
-    monkeypatch.setattr(main, "MpVmClient", Client)
-    monkeypatch.setattr(db, "start_vulnerability_passport_detail_job", Mock(return_value=job))
-    monkeypatch.setattr(db, "get_vulnerability_passport_detail_job", Mock(return_value=job))
-    monkeypatch.setattr(db, "save_vulnerability_passport_detail_job_batch", Mock())
-    monkeypatch.setattr(db, "finish_vulnerability_passport_detail_job", finish)
+    monkeypatch.setattr("app.mpvm_client.MpVmClient", Client)
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.start_vulnerability_passport_detail_job", Mock(return_value=job))
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.get_vulnerability_passport_detail_job", Mock(return_value=job))
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.save_vulnerability_passport_detail_job_batch", Mock())
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.finish_vulnerability_passport_detail_job", finish)
     cleanup = Mock()
     monkeypatch.setattr(jobs, "unregister_vulnerability_passport_detail_job", cleanup)
     if not during_fetch:
@@ -162,18 +160,17 @@ def test_parent_cancellation_stops_detail_scheduling(monkeypatch, during_fetch):
 
 @pytest.mark.parametrize("forced", [False, True])
 def test_query_forces_candidates_only_when_explicit(monkeypatch, forced):
-    from app import main
 
     client = SimpleNamespace(auth=SimpleNamespace(), create_pdql_token=lambda *_a, **_kw: "pdql")
-    monkeypatch.setattr(main, "require_mpvm", lambda: (client, "test"))
-    monkeypatch.setattr(main, "fetch_asset_grid_records", lambda **_: ([{"@VulnerPassport": {"internalId": "p1"}}], {"reportedTotal": 1}))
-    monkeypatch.setattr(main, "sync_trending_vulnerability_passports", lambda **_: {"status": "completed"})
-    monkeypatch.setattr(db, "get_active_vulnerability_passport_detail_job", lambda: None)
-    monkeypatch.setattr(db, "upsert_vulnerability_passports", lambda *_a, **_kw: {"saved": 1})
+    monkeypatch.setattr("app.services.mpvm_session.require_mpvm", lambda: (client, "test"))
+    monkeypatch.setattr("app.mpvm.scan_results.fetch_asset_grid_records", lambda **_: ([{"@VulnerPassport": {"internalId": "p1"}}], {"reportedTotal": 1}))
+    monkeypatch.setattr("app.services.vulnerability_passport_jobs.sync_trending_vulnerability_passports", lambda **_: {"status": "completed"})
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.get_active_vulnerability_passport_detail_job", lambda: None)
+    monkeypatch.setattr("app.repositories.passports.catalog.upsert_vulnerability_passports", lambda *_a, **_kw: {"saved": 1})
     candidates = Mock(return_value={"requested": ["p1"], "eligible": [], "skipped_fresh": ["p1"]})
-    monkeypatch.setattr(db, "vulnerability_passport_detail_refresh_candidates", candidates)
-    monkeypatch.setattr(db, "create_vulnerability_passport_detail_job", lambda *_a, **_kw: {"job_id": "child", "status": "completed"})
-    monkeypatch.setattr(db, "list_vulnerability_passports", lambda **_: {"rows": []})
+    monkeypatch.setattr("app.repositories.passports.details.vulnerability_passport_detail_refresh_candidates", candidates)
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.create_vulnerability_passport_detail_job", lambda *_a, **_kw: {"job_id": "child", "status": "completed"})
+    monkeypatch.setattr("app.repositories.passports.catalog.list_vulnerability_passports", lambda **_: {"rows": []})
     jobs._execute_vulnerability_passport_query(VulnerabilityPassportQueryRequest(), BackgroundTasks(), force_details=forced)
     assert candidates.call_args.kwargs.get("force", False) is forced
 
@@ -184,18 +181,17 @@ def test_query_forces_candidates_only_when_explicit(monkeypatch, forced):
     ([{}, {}], {"reportedTotal": 2}),
 ])
 def test_invalid_full_catalog_has_no_local_writes(monkeypatch, records, summary):
-    from app import main
 
     client = SimpleNamespace(create_pdql_token=lambda *_a, **_kw: "pdql")
-    monkeypatch.setattr(main, "require_mpvm", lambda: (client, "test"))
-    monkeypatch.setattr(main, "fetch_asset_grid_records", lambda **_: (records, summary))
+    monkeypatch.setattr("app.services.mpvm_session.require_mpvm", lambda: (client, "test"))
+    monkeypatch.setattr("app.mpvm.scan_results.fetch_asset_grid_records", lambda **_: (records, summary))
     save = Mock()
     trends = Mock()
     detail = Mock()
-    monkeypatch.setattr(db, "get_active_vulnerability_passport_detail_job", lambda: None)
-    monkeypatch.setattr(db, "upsert_vulnerability_passports", save)
-    monkeypatch.setattr(main, "sync_trending_vulnerability_passports", trends)
-    monkeypatch.setattr(db, "create_vulnerability_passport_detail_job", detail)
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.get_active_vulnerability_passport_detail_job", lambda: None)
+    monkeypatch.setattr("app.repositories.passports.catalog.upsert_vulnerability_passports", save)
+    monkeypatch.setattr("app.services.vulnerability_passport_jobs.sync_trending_vulnerability_passports", trends)
+    monkeypatch.setattr("app.repositories.passports.detail_jobs.create_vulnerability_passport_detail_job", detail)
     with pytest.raises(ValueError):
         jobs._execute_vulnerability_passport_query(VulnerabilityPassportQueryRequest(), BackgroundTasks())
     save.assert_not_called()

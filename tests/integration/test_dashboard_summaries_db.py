@@ -26,6 +26,27 @@ def seed_cases(rows):
             )
 
 
+def test_shared_revisions_follow_commit_and_rollback(test_db):
+    from app.services.risk import RiskService
+    from app.services.vm_workflows import VmWorkflowService
+
+    risk = RiskService(RiskRepository())
+    repo = VmWorkflowRepository()
+    view = VmWorkflowService(repo, None, None)
+    assert risk.summary()["total"] == view.overview()["open_cases"] == 0
+    seed_cases([("stale", "critical", "open", None)])
+    assert risk.summary()["total"] == view.overview()["open_cases"] == 1
+    version = repo.snapshot_revision()
+    with pytest.raises(RuntimeError, match="rollback"):
+        with db.connect() as conn:
+            conn.execute("UPDATE remediation_cases SET status='resolved'")
+            raise RuntimeError("rollback")
+    assert repo.snapshot_revision() == version
+    with db.connect() as conn:
+        conn.execute("UPDATE remediation_cases SET status='resolved'")
+    assert risk.summary()["total"] == view.overview()["open_cases"] == 0
+
+
 def test_overview_lists_overdue_cases_first_then_by_severity_and_caps_at_ten(test_db):
     past = datetime.now(UTC) - timedelta(days=3)
     future = datetime.now(UTC) + timedelta(days=3)

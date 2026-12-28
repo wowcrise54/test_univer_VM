@@ -15,7 +15,7 @@ class RiskService:
         return self.repository.queue(**filters)
 
     def summary(self) -> dict[str, Any]:
-        return self._snapshots.get("summary", self.repository.summary)
+        return self._snapshots.get(self.repository.snapshot_revision(), self.repository.summary)
 
     def set_contexts(self, asset_ids: list[str], values: dict[str, Any], actor: str | None, expected_versions: dict[str, int] | None = None) -> dict[str, Any]:
         result = self.repository.set_contexts(asset_ids, values, actor, expected_versions)

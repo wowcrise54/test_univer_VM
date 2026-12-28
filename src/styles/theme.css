@@ -115,6 +115,11 @@ html[data-theme="dark"] .nav-more {
   border-color: var(--line);
 }
 
+html[data-theme="dark"] .operation-status {
+  background: var(--bg-elevated);
+  border-color: var(--border-control);
+}
+
 html[data-theme="dark"] .sidebar-warning,
 html[data-theme="dark"] .alert--error,
 html[data-theme="dark"] .system-banner--down,
@@ -1365,11 +1370,6 @@ html[data-theme="dark"] .nav-more > summary:hover {
   background: var(--bg-hover);
 }
 
-html[data-theme="dark"] .nav-scroll-hint {
-  color: var(--text-secondary);
-  background: linear-gradient(90deg, transparent, var(--bg-secondary) 45%);
-}
-
 html[data-theme="dark"] .theme-toggle svg {
   width: 18px;
   height: 18px;
@@ -1511,7 +1511,10 @@ html[data-theme="dark"] .operation-progress span {
   background: var(--accent);
 }
 
+html[data-theme="dark"] .freshness--fresh,
+html[data-theme="dark"] .operation-status--succeeded,
 html[data-theme="dark"] .operation-status--completed {
+  border-color: var(--success-border);
   color: var(--success);
   background: var(--success-soft);
 }

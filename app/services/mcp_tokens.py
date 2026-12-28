@@ -17,13 +17,13 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import HTTPException
 from starlette.requests import Request
 from starlette.types import Scope
 
 from mcp_server.principal import TOKEN_PREFIX, AuthRejected, Principal
 
 from .. import auth as app_auth
+from ..domain.errors import Conflict, InvalidInput, NotFound
 from ..persistence import connection
 from ..repositories import mcp_tokens as repository
 
@@ -85,7 +85,7 @@ def scope_permissions(scopes: list[str] | tuple[str, ...]) -> list[str]:
 def validate_scopes(scopes: list[str]) -> list[str]:
     unknown = sorted(set(scopes) - set(MCP_SCOPES))
     if unknown:
-        raise HTTPException(422, detail={"code": "INVALID_SCOPES", "message": f"Неизвестные области доступа: {', '.join(unknown)}."})
+        raise InvalidInput({"code": "INVALID_SCOPES", "message": f"Неизвестные области доступа: {', '.join(unknown)}."})
     return sorted(set(scopes))
 
 
@@ -95,7 +95,7 @@ def validate_ip_allowlist(values: list[str]) -> list[str]:
         try:
             networks.append(str(ipaddress.ip_network(value.strip(), strict=False)))
         except ValueError as exc:
-            raise HTTPException(422, detail={"code": "INVALID_IP_ALLOWLIST", "message": f"Некорректный адрес или сеть: {value}."}) from exc
+            raise InvalidInput({"code": "INVALID_IP_ALLOWLIST", "message": f"Некорректный адрес или сеть: {value}."}) from exc
     return sorted(set(networks))
 
 
@@ -149,11 +149,11 @@ def _issue(
 ) -> tuple[int, str]:
     owner = repository.lock_owner(conn, owner_user_id)
     if not owner:
-        raise HTTPException(404, detail={"code": "USER_NOT_FOUND", "message": "Пользователь не найден."})
+        raise NotFound({"code": "USER_NOT_FOUND", "message": "Пользователь не найден."})
     if not owner["is_active"]:
-        raise HTTPException(409, detail={"code": "OWNER_INACTIVE", "message": "Владелец токена отключён."})
+        raise Conflict({"code": "OWNER_INACTIVE", "message": "Владелец токена отключён."})
     if repository.count_active(conn, owner_user_id, now=_now()) >= MAX_ACTIVE_TOKENS_PER_OWNER:
-        raise HTTPException(409, detail={"code": "TOKEN_LIMIT", "message": f"У владельца уже {MAX_ACTIVE_TOKENS_PER_OWNER} действующих токенов: отзовите ненужные."})
+        raise Conflict({"code": "TOKEN_LIMIT", "message": f"У владельца уже {MAX_ACTIVE_TOKENS_PER_OWNER} действующих токенов: отзовите ненужные."})
     public_id, secret = secrets.token_hex(6), secrets.token_urlsafe(32)
     now = _now()
     token_pk = repository.insert_token(
@@ -197,9 +197,9 @@ def revoke_token(token_id: int, *, actor: dict[str, Any]) -> dict[str, Any]:
     with connection.connect() as conn:
         row = repository.get_token(token_id, conn=conn, lock=True)
         if not row:
-            raise HTTPException(404, detail={"code": "TOKEN_NOT_FOUND", "message": "Токен не найден."})
+            raise NotFound({"code": "TOKEN_NOT_FOUND", "message": "Токен не найден."})
         if not repository.revoke(conn, token_id, by_username=actor.get("username"), now=_now()):
-            raise HTTPException(409, detail={"code": "TOKEN_REVOKED", "message": "Токен уже отозван."})
+            raise Conflict({"code": "TOKEN_REVOKED", "message": "Токен уже отозван."})
         row = repository.get_token(token_id, conn=conn)
     assert row is not None
     return public_token(row)
@@ -211,9 +211,9 @@ def rotate_token(token_id: int, *, actor: dict[str, Any], grace_hours: int, expi
     with connection.connect() as conn:
         old = repository.get_token(token_id, conn=conn, lock=True)
         if not old:
-            raise HTTPException(404, detail={"code": "TOKEN_NOT_FOUND", "message": "Токен не найден."})
+            raise NotFound({"code": "TOKEN_NOT_FOUND", "message": "Токен не найден."})
         if _status(old, now) != "active":
-            raise HTTPException(409, detail={"code": "TOKEN_NOT_ACTIVE", "message": "Заменить можно только действующий токен."})
+            raise Conflict({"code": "TOKEN_NOT_ACTIVE", "message": "Заменить можно только действующий токен."})
         new_pk, plaintext = _issue(
             conn, name=old["name"], owner_user_id=int(old["owner_user_id"]), scopes=list(old["scopes"]),
             ip_allowlist=list(old["ip_allowlist"] or []), expires_in_days=expires_in_days, actor=actor, rotated_from=token_id,
@@ -246,7 +246,7 @@ def _check_limits(ip: str, token_key: str) -> None:
     try:
         _IP_LIMITER.check(ip)
         _TOKEN_LIMITER.check(token_key)
-    except HTTPException as exc:
+    except app_auth.LoginThrottled as exc:
         raise AuthRejected(429, THROTTLE_RETRY_AFTER_SECONDS) from exc
 
 

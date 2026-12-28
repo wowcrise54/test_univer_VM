@@ -21,6 +21,7 @@ export async function api(path, options = {}) {
       headers: { ...headers, ...(options.headers || {}), "X-Request-ID": requestId },
     });
   } catch (error) {
+    if (options.signal?.aborted) throw error;
     recordFrontendEvent(
       "ui.fetch.failed",
       { method, path, duration_ms: Math.round((performance.now() - started) * 100) / 100, message: error?.message },
@@ -83,7 +84,7 @@ export async function api(path, options = {}) {
   return body;
 }
 
-export async function downloadApiFile(path, options = {}) {
+export async function downloadApiFile(path, options = {}, fallbackName = "download.csv") {
   const headers = options.body instanceof FormData ? {} : { "Content-Type": "application/json" };
   const requestId = options.headers?.["X-Request-ID"] || createRequestId();
   const method = options.method || "GET";
@@ -147,7 +148,7 @@ export async function downloadApiFile(path, options = {}) {
   const disposition = response.headers.get("content-disposition") || "";
   const utf8Name = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   const plainName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
-  const filename = utf8Name ? decodeURIComponent(utf8Name) : plainName || "download.csv";
+  const filename = utf8Name ? decodeURIComponent(utf8Name) : plainName || fallbackName;
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = objectUrl;

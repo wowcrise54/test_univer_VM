@@ -17,10 +17,6 @@ into the frontend:
 
 from __future__ import annotations
 
-from typing import Any
-from urllib.parse import quote
-
-import pytest
 from fastapi.testclient import TestClient
 
 from app import auth, db, main
@@ -72,6 +68,13 @@ def test_public_routes_are_reachable_without_session(test_db):
     response = client.post("/api/auth/login", json={"username": "ghost", "password": "wrong-pass-123"})
     assert response.status_code == 401
     assert _detail_code(response) in {"INVALID_CREDENTIALS", "LOGIN_RATE_LIMIT"}
+
+
+def test_bootstrap_status_tracks_first_user(test_db):
+    client = TestClient(main.app)
+    assert client.get("/api/auth/bootstrap-status").json() == {"configured": False}
+    _make_user("bootstrap-admin", ADMIN)
+    assert client.get("/api/auth/bootstrap-status").json() == {"configured": True}
 
 
 def test_protected_route_without_session_returns_401(test_db):

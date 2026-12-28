@@ -25,6 +25,7 @@ MODULE_PREFIXES: list[tuple[str, str]] = [
     ("app/services/vm_workflows.py", "critical"),
     ("app/repositories/", "critical"),
     ("app/api/", "critical"),
+    ("app/modules/", "critical"),
     ("app/", "other"),
 ]
 

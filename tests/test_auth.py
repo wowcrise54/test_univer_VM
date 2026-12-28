@@ -44,7 +44,7 @@ def test_denied_mutation_is_audited_before_handler_runs():
     with (
         patch.object(auth, "get_session_user", return_value=VIEWER),
         patch.object(auth, "audit_event") as audit,
-        patch.object(main.db, "get_operation") as get_operation,
+        patch("app.repositories.operations.get_operation") as get_operation,
     ):
         response = TestClient(main.app).post("/api/operations/example/cancel")
 
@@ -283,7 +283,7 @@ def test_permissions_from_multiple_roles_are_used_as_a_union():
     with (
         patch.object(auth, "get_session_user", return_value=user),
         patch.object(auth, "audit_event"),
-        patch.object(main.db, "get_operation", return_value={"operation_id": "one", "can_cancel": False})
+        patch("app.repositories.operations.get_operation", return_value={"operation_id": "one", "can_cancel": False})
     ):
         response = TestClient(main.app).post("/api/operations/one/cancel")
     assert response.status_code == 200

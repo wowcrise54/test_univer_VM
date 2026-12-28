@@ -431,7 +431,7 @@ def test_http_automation_replay_keeps_202_and_reports_changed_request_as_409(tes
     runbook = _published_runbook(repository)
     runner = MagicMock()
     service = AutomationService(repository, runner, Settings(_env_file=None), MagicMock(), lambda: True)
-    monkeypatch.setattr(main, "get_automation_service", lambda: service)
+    monkeypatch.setattr(main.runtime, "get_automation_service", lambda: service)
     monkeypatch.setattr(auth, "get_session_user", lambda _token: {"id": 1, "username": "operator", "role": "admin"})
     client = TestClient(main.app)
     url = f"/api/automations/runbooks/{runbook['runbook_id']}/run"

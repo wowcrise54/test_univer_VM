@@ -18,7 +18,7 @@ import requests
 from psycopg.rows import dict_row
 
 from ..persistence.connection import DATABASE_URL
-from ..repositories import circl
+from ..repositories import circl, database_budget
 from . import circl_osv
 from .wazuh_asset_match import PACKAGE, PLATFORMS, VERSION, extract_rules
 
@@ -315,6 +315,7 @@ def restore_catalog(stop: Event, *, debian_rules: DebianRules | None = None,
     after = "circl:"
     restored = 0
     with psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True, connect_timeout=5) as conn:
+        database_budget.admit(conn)
         lock = conn.execute("SELECT pg_try_advisory_lock(hashtextextended('circl:cvelistv5', 0)) AS acquired").fetchone()
         if not lock or not lock["acquired"]:
             raise RuntimeError("CIRCL sync is active")
@@ -428,6 +429,7 @@ def retry_delay(exc: Exception, fallback: int) -> float:
 
 def synchronize(session: requests.Session, stop: Event) -> None:
     with psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True, connect_timeout=5) as conn:
+        database_budget.admit(conn)
         lock = conn.execute(
             "SELECT pg_try_advisory_lock(hashtextextended('circl:cvelistv5', 0)) AS acquired",
         ).fetchone()
@@ -468,6 +470,7 @@ def watch_advisories(session: requests.Session, stop: Event) -> None:
 
 
 def main() -> None:
+    database_budget.install()
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--osv-only", action="store_true", help="Update CIRCL OSV advisories once and exit")

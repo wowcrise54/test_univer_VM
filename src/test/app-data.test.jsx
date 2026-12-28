@@ -241,11 +241,13 @@ describe("application data loading and recovery", () => {
     expect(result.current.operationsUpdatedAt).toMatch(/^\d{4}-/);
     api.mockClear();
     await act(async () => result.current.refreshOperations());
-    expect(api).toHaveBeenCalledWith(path);
+    expect(api).toHaveBeenCalledWith(path, { signal: expect.any(AbortSignal) });
     await act(async () =>
       result.current.refreshOperations({ limit: 0, sort_by: "", sort_dir: "" }),
     );
-    expect(api).toHaveBeenCalledWith("/api/operations?limit=50&offset=0");
+    expect(api).toHaveBeenCalledWith("/api/operations?limit=50&offset=0", {
+      signal: expect.any(AbortSignal),
+    });
     await waitFor(() => expect(result.current.operationsTotal).toBe(0));
   });
 

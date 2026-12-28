@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api/client.js";
+import { usePolling } from "../../shared/usePolling.ts";
 
 const ACTIVE_STATUSES = new Set([
   "queued",
@@ -36,7 +37,7 @@ export function useOperationDetail() {
     [],
   );
 
-  const refreshDetail = useCallback(async () => {
+  const refreshDetail = useCallback(async (signal) => {
     const operation = current.current;
     if (!operation || pending.current) return;
     const activeSession = session.current;
@@ -46,6 +47,7 @@ export function useOperationDetail() {
     try {
       const detail = await api(
         "/api/operations/" + encodeURIComponent(operation.operation_id),
+        ...(signal instanceof AbortSignal ? [{ signal }] : []),
       );
       if (session.current !== activeSession || request.current !== ticket)
         return;
@@ -110,11 +112,16 @@ export function useOperationDetail() {
 
   const operationId = selected?.operation_id;
   const status = selected?.status;
-  useEffect(() => {
-    if (!operationId || !ACTIVE_STATUSES.has(status)) return;
-    const timer = window.setInterval(refreshDetail, 2000);
-    return () => window.clearInterval(timer);
-  }, [operationId, status, refreshDetail]);
+  usePolling(
+    ACTIVE_STATUSES.has(status) ? operationId : null,
+    2000,
+    async (signal) => {
+      await refreshDetail(signal);
+      return ACTIVE_STATUSES.has(current.current?.status);
+    },
+    setDetailError,
+    2000,
+  );
 
   return {
     selected,

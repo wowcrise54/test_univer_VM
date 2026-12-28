@@ -223,7 +223,7 @@ class RemediationServiceTests(unittest.TestCase):
         self.assertEqual(result, {"period_days": 90, "recent_limit": 20})
 
     def test_reconcile_all_keeps_partial_results_when_one_asset_fails(self):
-        self.repository.asset_ids = lambda: ["host-1", "host-broken", "host-3"]  # type: ignore[method-assign]
+        self.repository.iter_asset_ids = lambda: iter(["host-1", "host-broken", "host-3"])  # type: ignore[method-assign]
 
         def reconcile(asset_id, *, stale_days):
             if asset_id == "host-broken":

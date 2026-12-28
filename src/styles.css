@@ -289,10 +289,6 @@
   outline: none;
 }
 
-.nav-scroll-hint {
-  display: none;
-}
-
 .query-state {
   display: flex;
   align-items: center;
@@ -746,8 +742,7 @@
 
 .freshness small {
   margin-top: 1px;
-  opacity: 0.75;
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .operation-timeline small {
@@ -3103,21 +3098,6 @@ td code {
     margin: 0 -18px;
     padding: 0 18px 8px;
     scrollbar-width: none;
-  }
-
-  .nav-scroll-hint {
-    position: sticky;
-    right: -18px;
-    z-index: 2;
-    display: grid;
-    place-items: center;
-    flex: 0 0 24px;
-    min-height: 38px;
-    margin-right: -18px;
-    color: #64748b;
-    background: linear-gradient(90deg, transparent, #f8fbff 48%);
-    font-size: 26px;
-    pointer-events: none;
   }
 
   .nav-more,

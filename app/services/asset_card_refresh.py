@@ -4,38 +4,62 @@ import asyncio
 import copy
 import threading
 import time
-from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 import requests
-from fastapi import BackgroundTasks, HTTPException
 
-from .. import db
-from ..api.schemas import (
+from ..automations import AutomationStepCancelled
+from ..contracts import (
     AssetCardFieldQueryRequest,
     AssetCardRefreshScanRequest,
     PdqlExportRequest,
     StartScannerTaskRequest,
     VulnerabilityPassportQueryRequest,
 )
-from ..automations import AutomationStepCancelled
-from ..mpvm.common import as_dict, http_error
+from ..core.ports import Provider, ServicesAssetCardRefreshPorts, provider
+from ..core.runtime import OperationRunner
+from ..core.tasks import PendingCalls
+from ..domain.errors import Conflict, QueueFull
+from ..mpvm.client_base import MpVmApiError
+from ..mpvm.common import as_dict, request_error
 from ..mpvm.scanner_task_rows import remote_scanner_task_templates
-from ..mpvm_client import MpVmApiError
-from .main_host import host
+from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
+from ..repositories import operations as operations_repo
+from ..repositories.asset_cards import build_jobs as build_jobs_repo
+from ..repositories.execution import freeze_selection
+from ..repositories.scan_tasks import tasks as tasks_repo
+from .execution_mode import external
+
+ports: Provider[ServicesAssetCardRefreshPorts] = provider(ServicesAssetCardRefreshPorts)
+_bulk_admission = threading.Lock()
+
+
+@contextmanager
+def bulk_admission(runner: OperationRunner) -> Iterator[None]:
+    # Only the embedded path lacks a durable consumer. Serialize check + submit
+    # so a rejected request never leaves an unstartable operation behind.
+    if external():
+        yield
+        return
+    with _bulk_admission:
+        if not runner.has_room("asset-card-bulk-refresh"):
+            raise QueueFull()
+        yield
 
 
 def resolve_asset_card_refresh_template(
     asset_id: str,
     template_task_id: str | None = None,
 ) -> dict[str, Any]:
-    local = db.get_asset_card_refresh_template(asset_id, template_task_id)
+    local = build_jobs_repo.get_asset_card_refresh_template(asset_id, template_task_id)
     if local and isinstance(local.get("payload"), dict):
         return local
 
-    client, token = host.require_mpvm()
+    client, token = ports().require_mpvm()
     try:
         remote = remote_scanner_task_templates(
             client,
@@ -44,7 +68,7 @@ def resolve_asset_card_refresh_template(
             max_tasks=200 if template_task_id else 50,
         )
     except (MpVmApiError, requests.RequestException) as exc:
-        raise http_error(exc) from exc
+        raise request_error(exc) from exc
 
 
     selected = next(
@@ -52,9 +76,7 @@ def resolve_asset_card_refresh_template(
         None,
     )
     if not selected:
-        raise HTTPException(
-            status_code=409,
-            detail={
+        raise Conflict({
                 "code": "SCANNER_TASK_TEMPLATE_REQUIRED",
                 "message": (
                     "Выберите сохранённую задачу MP VM с заполненными scope и scanner profile; "
@@ -62,7 +84,7 @@ def resolve_asset_card_refresh_template(
                 ),
             },
         )
-    return db.record_scan_task(
+    return tasks_repo.record_scan_task(
         mp_task_id=selected["mp_task_id"],
         payload=selected["payload"],
         status="imported_as_refresh_template",
@@ -93,7 +115,7 @@ def build_asset_refresh_task_payload(
     return task_payload
 
 
-def run_background_tasks(background_tasks: BackgroundTasks) -> None:
+def run_background_tasks(background_tasks: PendingCalls) -> None:
     if background_tasks.tasks:
         asyncio.run(background_tasks())
 
@@ -109,7 +131,7 @@ def wait_for_automation_operation(
     while time.monotonic() < deadline:
         if cancel_check and cancel_check():
             raise AutomationStepCancelled("Automation run was cancelled.")
-        operation = db.get_operation(operation_id)
+        operation = operations_repo.get_operation(operation_id)
         if operation and operation.get("status") in terminal:
             if operation["status"] == "cancelled":
                 raise AutomationStepCancelled(f"Operation {operation_id} was cancelled.")
@@ -127,6 +149,7 @@ def execute_automation_step(
     run_id: str,
     step_index: int,
 ) -> dict[str, Any]:
+    deps = ports()
     idempotency_key = f"automation:{run_id}:{step_index}"
     register_child = _context.get("_register_child_operation")
     cancel_check = _context.get("_is_cancel_requested")
@@ -134,15 +157,15 @@ def execute_automation_step(
         task_id = str(config.get("task_id") or "").strip()
         if not task_id:
             raise ValueError("scanner_task_start requires task_id.")
-        background = BackgroundTasks()
+        background = PendingCalls()
         options = StartScannerTaskRequest(**(config.get("options") or {}))
-        result = host.start_scanner_task(task_id, background, options, idempotency_key=idempotency_key)
-        host.run_background_tasks(background)
+        result = deps.start_scanner_task(task_id, background, options, idempotency_key=idempotency_key)
+        deps.run_background_tasks(background)
         operation_id = result.get("operation_id") or result.get("postprocess_run_id")
         if operation_id and callable(register_child):
             register_child(str(operation_id))
         if operation_id and bool(config.get("wait", True)):
-            operation = host.wait_for_automation_operation(
+            operation = deps.wait_for_automation_operation(
                 str(operation_id),
                 float(config.get("timeout_seconds") or 7200),
                 cancel_check=cancel_check if callable(cancel_check) else None,
@@ -150,11 +173,11 @@ def execute_automation_step(
             return {**result, "operation_id": operation_id, "operation": operation}
         return {**result, "operation_id": operation_id}
     if step_type == "pdql_export":
-        return host.export_pdql(PdqlExportRequest(**config))
+        return deps.export_pdql(PdqlExportRequest(**config))
     if step_type == "passport_sync":
-        background = BackgroundTasks()
-        result = host.query_vulnerability_passports(VulnerabilityPassportQueryRequest(**config), background)
-        host.run_background_tasks(background)
+        background = PendingCalls()
+        result = deps.query_vulnerability_passports(VulnerabilityPassportQueryRequest(**config), background)
+        deps.run_background_tasks(background)
         operation_id = (result.get("detail_job") or {}).get("job_id")
         return {**result, "operation_id": operation_id}
     if step_type == "asset_card_build":
@@ -173,7 +196,7 @@ def execute_automation_step(
         asset_id = str(config.get("asset_id") or "").strip()
         if not asset_id:
             raise ValueError("asset_card_build requires asset_id when selection=asset.")
-        return host.refresh_one_asset_card_for_automation(
+        return deps.refresh_one_asset_card_for_automation(
             asset_id=asset_id,
             config=config,
             register_child=register_child if callable(register_child) else None,
@@ -181,7 +204,7 @@ def execute_automation_step(
             idempotency_key=idempotency_key,
         )
     if step_type == "asset_query":
-        return host.asset_card_query(AssetCardFieldQueryRequest(**config))
+        return deps.asset_card_query(AssetCardFieldQueryRequest(**config))
     raise ValueError(f"Unsupported automation step: {step_type}")
 
 
@@ -193,11 +216,12 @@ def refresh_one_asset_card_for_automation(
     cancel_check: Callable[[], bool] | None,
     idempotency_key: str,
 ) -> dict[str, Any]:
+    deps = ports()
     if cancel_check and cancel_check():
         raise AutomationStepCancelled("Automation run was cancelled.")
-    background = BackgroundTasks()
+    background = PendingCalls()
     start_options = as_dict(config.get("start_options"))
-    result = host.refresh_asset_card_by_scan(
+    result = deps.refresh_asset_card_by_scan(
         asset_id,
         AssetCardRefreshScanRequest(
             template_task_id=str(config.get("template_task_id") or "").strip() or None,
@@ -206,12 +230,12 @@ def refresh_one_asset_card_for_automation(
         background,
         idempotency_key=idempotency_key,
     )
-    host.run_background_tasks(background)
+    deps.run_background_tasks(background)
     operation_id = result.get("operation_id") or result.get("postprocess_run_id")
     if operation_id and register_child:
         register_child(str(operation_id))
     if operation_id and bool(config.get("wait", True)):
-        operation = host.wait_for_automation_operation(
+        operation = deps.wait_for_automation_operation(
             str(operation_id),
             float(config.get("timeout_seconds") or 14400),
             cancel_check=cancel_check,
@@ -229,15 +253,16 @@ def refresh_asset_card_batch(
     idempotency_prefix: str,
     progress_callback: Callable[[int, int, int, str | None], Any] | None = None,
 ) -> dict[str, Any]:
+    deps = ports()
     requested_limit = config.get("max_assets")
     max_assets = int(requested_limit) if requested_limit is not None and requested_limit != "" else None
     if max_assets is not None and max_assets < 1:
         raise ValueError("max_assets must be greater than zero.")
     requested_parallelism = config.get("parallelism")
     parallelism = (
-        host.ASSET_CARD_REFRESH_WORKERS
+        deps.ASSET_CARD_REFRESH_WORKERS
         if requested_parallelism is None or requested_parallelism == ""
-        else min(int(requested_parallelism), host.ASSET_CARD_REFRESH_WORKERS)
+        else min(int(requested_parallelism), deps.ASSET_CARD_REFRESH_WORKERS)
     )
     if parallelism < 1:
         raise ValueError("parallelism must be greater than zero.")
@@ -250,24 +275,30 @@ def refresh_asset_card_batch(
             raise AutomationStepCancelled("Automation run was cancelled.")
         limit = page_size if max_assets is None else min(page_size, max_assets - len(rows))
         if selection == "stale":
-            page = host.CONTAINER.services.coverage.list_assets(q=None, issue="stale", limit=limit, offset=offset)
+            page = deps.CONTAINER.services.coverage.list_assets(q=None, issue="stale", limit=limit, offset=offset)
         else:
-            page = host.CONTAINER.services.asset_cards.list(
+            page = deps.CONTAINER.services.asset_cards.list(
                 q=None,
                 limit=limit,
                 offset=offset,
                 sort_by="last_seen",
                 sort_dir="asc",
             )
-        page_rows = page.get("rows") if isinstance(page.get("rows"), list) else []
+        page_rows = page.get("rows")
+        if not isinstance(page_rows, list):
+            page_rows = []
         rows.extend(item for item in page_rows if item.get("asset_id"))
         offset += len(page_rows)
         if len(page_rows) < limit or offset >= int(page.get("total") or 0):
             break
 
+    if external() and idempotency_prefix.startswith("bulk-refresh:"):
+        assets = freeze_selection(idempotency_prefix.split(":", 1)[1], [str(row["asset_id"]) for row in rows])
+        rows = [{"asset_id": asset} for asset in assets]
+
     batch_config = config
     if rows:
-        template = host.resolve_asset_card_refresh_template(
+        template = deps.resolve_asset_card_refresh_template(
             str(rows[0]["asset_id"]),
             str(config.get("template_task_id") or "").strip() or None,
         )
@@ -293,25 +324,25 @@ def refresh_asset_card_batch(
             started_child_ids = tuple(child_operation_ids)
         for child_id in started_child_ids:
             try:
-                child = db.get_operation(child_id)
+                child = operations_repo.get_operation(child_id)
                 if child and child.get("can_cancel"):
-                    host.cancel_operation(child_id)
+                    deps.cancel_operation(child_id)
             except Exception:
-                host.log_exception(
+                deps.log_exception(
                     "asset-card-bulk-refresh",
                     "bulk_refresh.child_cancel_failed",
                     child_operation_id=child_id,
                 )
 
     def refresh_one(index: int, item: dict[str, Any]) -> tuple[int, str, dict[str, Any]]:
-        while not host.ASSET_CARD_REFRESH_SEMAPHORE.acquire(timeout=0.25):
+        while not deps.ASSET_CARD_REFRESH_SEMAPHORE.acquire(timeout=0.25):
             if cancel_check and cancel_check():
                 raise AutomationStepCancelled("Automation run was cancelled.")
         asset_id = str(item["asset_id"])
         try:
             if cancel_check and cancel_check():
                 raise AutomationStepCancelled("Automation run was cancelled.")
-            result = host.refresh_one_asset_card_for_automation(
+            result = deps.refresh_one_asset_card_for_automation(
                 asset_id=asset_id,
                 config=batch_config,
                 register_child=track_child,
@@ -320,7 +351,7 @@ def refresh_asset_card_batch(
             )
             return index, asset_id, result
         finally:
-            host.ASSET_CARD_REFRESH_SEMAPHORE.release()
+            deps.ASSET_CARD_REFRESH_SEMAPHORE.release()
 
     worker_count = min(parallelism, len(rows)) if rows else parallelism
     next_index = 0
@@ -379,7 +410,7 @@ def refresh_asset_card_batch(
 
     summary = {
         "selection": selection,
-        "stale_days": host.CONTAINER.services.coverage.stale_days,
+        "stale_days": deps.CONTAINER.services.coverage.stale_days,
         "parallelism": worker_count,
         "selected_count": len(rows),
         "completed_count": len(results),
@@ -463,7 +494,7 @@ def run_asset_card_bulk_refresh_operation(
                 failed_count=failed,
                 current_asset_id=asset_id,
             )
-            db.register_operation(
+            operations_repo.register_operation(
                 operation_id,
                 kind="asset_card_bulk_refresh",
                 source_id=operation_id,
@@ -488,7 +519,7 @@ def run_asset_card_bulk_refresh_operation(
                     child_ids.append(child_id)
                 state["current_child_operation_id"] = child_id
                 snapshot = copy.deepcopy(state)
-            db.register_operation(
+            operations_repo.register_operation(
                 operation_id,
                 kind="asset_card_bulk_refresh",
                 source_id=operation_id,
@@ -504,7 +535,7 @@ def run_asset_card_bulk_refresh_operation(
             )
 
     try:
-        db.register_operation(
+        operations_repo.register_operation(
             operation_id,
             kind="asset_card_bulk_refresh",
             source_id=operation_id,
@@ -531,7 +562,7 @@ def run_asset_card_bulk_refresh_operation(
         )
         failed = int(summary["failed_count"])
         terminal_status = "completed_with_errors" if failed else "completed"
-        db.register_operation(
+        operations_repo.register_operation(
             operation_id,
             kind="asset_card_bulk_refresh",
             source_id=operation_id,
@@ -548,7 +579,7 @@ def run_asset_card_bulk_refresh_operation(
         )
     except AutomationStepCancelled:
         snapshot = state_snapshot(current_child_operation_id=None)
-        db.register_operation(
+        operations_repo.register_operation(
             operation_id,
             kind="asset_card_bulk_refresh",
             source_id=operation_id,
@@ -562,9 +593,9 @@ def run_asset_card_bulk_refresh_operation(
             finished_at=datetime.now(UTC).isoformat(timespec="seconds"),
         )
     except Exception as exc:
-        host.log_exception("asset-card-bulk-refresh", "bulk_refresh.failed", operation_id=operation_id)
+        ports().log_exception("asset-card-bulk-refresh", "bulk_refresh.failed", operation_id=operation_id)
         snapshot = state_snapshot(current_child_operation_id=None)
-        db.register_operation(
+        operations_repo.register_operation(
             operation_id,
             kind="asset_card_bulk_refresh",
             source_id=operation_id,

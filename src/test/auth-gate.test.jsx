@@ -267,7 +267,11 @@ describe("AuthGate keeps the current user's access fresh", () => {
       const next = responses.length > 1 ? responses.shift() : responses[0];
       return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
     });
-    renderWorkspace();
+    // Flush the initial /me promise and the effect that installs the listeners
+    // before advancing the fake clock to the exact refresh boundary.
+    await act(async () => {
+      renderWorkspace();
+    });
     await screen.findByText("Права: operations.read, tasks.team");
   });
 

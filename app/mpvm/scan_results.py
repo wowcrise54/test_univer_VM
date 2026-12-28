@@ -5,8 +5,10 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from ..mpvm_client import MpVmApiError, MpVmClient, build_asset_resolution_pdql
 from .asset_metadata import asset_value_to_text, normalize_asset_candidate_record
+from .asset_queries import build_asset_resolution_pdql
+from .client import MpVmClient
+from .client_base import MpVmApiError
 from .common import first_present, parse_mpvm_datetime
 
 

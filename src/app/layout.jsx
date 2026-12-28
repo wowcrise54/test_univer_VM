@@ -57,9 +57,24 @@ export function Sidebar({
   );
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef(null);
+  const [wide, setWide] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      Boolean(window.matchMedia?.("(min-width: 1221px)").matches),
+  );
+  useEffect(() => {
+    const media = window.matchMedia?.("(min-width: 1221px)");
+    if (!media) return;
+    const change = () => {
+      setWide(media.matches);
+      setMoreOpen(false);
+    };
+    media.addEventListener?.("change", change);
+    return () => media.removeEventListener?.("change", change);
+  }, []);
 
   useEffect(() => {
-    if (!moreOpen) return undefined;
+    if (!moreOpen || wide) return undefined;
     const onPointerDown = (event) => {
       if (!moreRef.current?.contains(event.target)) setMoreOpen(false);
     };
@@ -69,19 +84,21 @@ export function Sidebar({
       moreRef.current?.querySelector("summary")?.focus({ preventScroll: true });
     };
     document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("focusin", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("focusin", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [moreOpen]);
+  }, [moreOpen, wide]);
 
   useEffect(() => setMoreOpen(false), [activePath]);
 
   // The panel is fixed so the scrolling mobile nav cannot clip it.
   const [morePos, setMorePos] = useState(null);
   useLayoutEffect(() => {
-    if (!moreOpen) return undefined;
+    if (!moreOpen || wide) return undefined;
     const place = () => {
       const rect = moreRef.current
         ?.querySelector("summary")
@@ -92,23 +109,19 @@ export function Sidebar({
         top: rect.bottom + 4,
         left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
         width,
-        maxHeight: Math.max(160, window.innerHeight - rect.bottom - 16),
+        maxHeight: Math.max(0, window.innerHeight - rect.bottom - 16),
       });
     };
     place();
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
-  }, [moreOpen]);
+  }, [moreOpen, wide]);
 
   useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      !window.matchMedia?.("(max-width: 760px)").matches
-    )
-      return;
     const activeLink = navRef.current?.querySelector('a[aria-current="page"]');
+    if (!wide && activeLink?.closest(".nav-more")) return;
     activeLink?.scrollIntoView?.({ block: "nearest", inline: "center" });
-  }, [activePath]);
+  }, [activePath, wide]);
 
   return (
     <aside className="sidebar">
@@ -151,14 +164,24 @@ export function Sidebar({
           ))}
         </div>
         {secondaryRoutes.length ? (
-          <details
-            className="nav-more"
-            ref={moreRef}
-            open={moreOpen}
-            onToggle={(event) => setMoreOpen(event.currentTarget.open)}
-          >
-            <summary>Ещё</summary>
-            <div className="nav-more__panel" style={morePos || undefined}>
+          <details className="nav-more" ref={moreRef} open={wide || moreOpen}>
+            <summary
+              className={
+                secondaryRoutes.some((route) => route.path === activePath)
+                  ? "is-current"
+                  : undefined
+              }
+              onClick={(event) => {
+                event.preventDefault();
+                if (!wide) setMoreOpen((value) => !value);
+              }}
+            >
+              Ещё
+            </summary>
+            <div
+              className="nav-more__panel"
+              style={!wide && moreOpen ? morePos : undefined}
+            >
               {navigationGroups
                 .filter((group) => group.id !== "primary")
                 .map((group) => {
@@ -196,9 +219,6 @@ export function Sidebar({
             </div>
           </details>
         ) : null}
-        <span className="nav-scroll-hint" aria-hidden="true">
-          ›
-        </span>
       </nav>
       {systemStatus?.components?.database?.state === "down" ? (
         <div className="sidebar-warning">База данных недоступна</div>
@@ -476,13 +496,13 @@ export function GlobalSearch({ onNavigate, permissions }) {
           const data = await api(`/api/search?${params}`, {
             signal: controller.signal,
           });
-          if (requestId === requestRef.current) {
+          if (!controller.signal.aborted && requestId === requestRef.current) {
             setResults(data?.items || []);
             setNext(data?.next_cursor || null);
             if (listRef.current) listRef.current.scrollTop = 0;
           }
         } catch (cause) {
-          if (requestId === requestRef.current) {
+          if (!controller.signal.aborted && requestId === requestRef.current) {
             setResults([]);
             setError(
               cause.operatorMessage ||
@@ -491,13 +511,13 @@ export function GlobalSearch({ onNavigate, permissions }) {
             );
           }
         } finally {
-          if (requestId === requestRef.current) setLoading(false);
+          if (!controller.signal.aborted && requestId === requestRef.current)
+            setLoading(false);
         }
       },
       cursor ? 0 : 250,
     );
     return () => {
-      requestRef.current++;
       controller.abort();
       window.clearTimeout(timer);
     };
@@ -512,8 +532,50 @@ export function GlobalSearch({ onNavigate, permissions }) {
     setPages(history);
   }
 
+  const open = enabled && focused && value.trim().length >= 2;
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!open || !list) return;
+    const viewport = window.visualViewport;
+    const place = () => {
+      const field = inputRef.current.getBoundingClientRect();
+      const top = viewport?.offsetTop ?? 0;
+      const bottom = top + (viewport?.height ?? window.innerHeight);
+      const left = viewport?.offsetLeft ?? 0;
+      const width = viewport?.width ?? document.documentElement.clientWidth;
+      const below = bottom - field.bottom - 15;
+      const above = field.top - top - 15;
+      const flip = below < 160 && above > below;
+      const panelWidth = Math.min(
+        440,
+        width - 16,
+        window.innerWidth <= 760 ? field.width : Infinity,
+      );
+      const preferred =
+        window.innerWidth <= 1220 ? field.left : field.right - panelWidth;
+      list.style.width = panelWidth + "px";
+      list.style.left =
+        Math.max(left + 8, Math.min(preferred, left + width - panelWidth - 8)) -
+        field.left +
+        "px";
+      list.style.maxHeight =
+        Math.max(0, Math.min(360, flip ? above : below)) + "px";
+      list.style.top = flip ? "auto" : "calc(100% + 7px)";
+      list.style.bottom = flip ? "calc(100% + 7px)" : "auto";
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place);
+    viewport?.addEventListener("resize", place);
+    viewport?.addEventListener("scroll", place);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place);
+      viewport?.removeEventListener("resize", place);
+      viewport?.removeEventListener("scroll", place);
+    };
+  }, [open]);
   if (!enabled) return null;
-  const open = focused && value.trim().length >= 2;
   const handleKeyDown = (event) => {
     if (event.key === "Escape") {
       setFocused(false);

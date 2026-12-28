@@ -80,6 +80,7 @@ export function operationStatusLabel(status) {
       running: "Выполняется",
       cancelling: "Останавливается",
       recovering: "Восстанавливается",
+      succeeded: "Завершено",
       completed: "Завершено",
       completed_with_errors: "С ошибками",
       failed: "Ошибка",

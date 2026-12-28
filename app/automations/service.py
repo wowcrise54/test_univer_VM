@@ -14,10 +14,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 from croniter import croniter
 
-from .. import db
 from ..core.config import Settings
 from ..core.runtime import OperationRunner
+from ..domain.errors import QueueFull
+from ..domain.workflows import Resume, recovery
+from ..mpvm_identity import current as current_principal
 from ..persistence import codecs
+from ..repositories import operations as operations_repo
+from ..services.execution_mode import external
 from .repository import AutomationRepository
 
 StepHandler = Callable[[str, dict[str, Any], dict[str, Any], str, int], dict[str, Any]]
@@ -52,6 +56,8 @@ class AutomationService:
         self.service_account_ready = service_account_ready
         self.housekeeping = housekeeping
         self._scheduler_stop = threading.Event()
+        self._embedded_lock = threading.RLock()
+        self._embedded: set[str] = set()
         self._scheduler_future: Future[Any] | None = None
 
     @staticmethod
@@ -213,7 +219,7 @@ class AutomationService:
         runbook = self.repository.get_runbook(runbook_id)
         if not runbook:
             raise ValueError("Runbook not found.")
-        db.register_operation(
+        operations_repo.register_operation(
             run["run_id"],
             kind="automation_run",
             source_id=run["run_id"],
@@ -225,15 +231,44 @@ class AutomationService:
             message="Runbook queued.",
             request={"version": version["version"], "dry_run": dry_run},
         )
+        actor = current_principal.get()
+        details: dict[str, Any] = {"trigger": trigger_type}
+        if actor is not None:
+            details["initiated_by"] = actor.user_id
         self.repository.audit(
-            "run.started", runbook_id=runbook_id, run_id=run["run_id"], details={"trigger": trigger_type}
+            "run.started", runbook_id=runbook_id, run_id=run["run_id"], details=details,
         )
-        self.runner.submit("automation-run", self.execute_run, run["run_id"])
+
+        if not external():
+            self._submit_embedded(run["run_id"])
         return run
+
+    def _submit_embedded(self, run_id: str) -> None:
+        def finished(_: Future[Any]) -> None:
+            with self._embedded_lock:
+                self._embedded.discard(run_id)
+
+        with self._embedded_lock:
+            if run_id in self._embedded:
+                return
+            try:
+                future = self.runner.submit("automation-run", self.execute_run, run_id)
+            except QueueFull:
+                return
+            self._embedded.add(run_id)
+        future.add_done_callback(finished)
+
+    def resume_deferred(self) -> None:
+        # A concurrent local submission must not look like a crashed remote step.
+        with self._embedded_lock:
+            active = set(self._embedded)
+            limit = 1 + self.runner.available("automation-run")
+            if self.resume_runs(dispatch=self._submit_embedded, active=active, limit=limit) >= limit:
+                self.runner.rediscover.set()
 
     def execute_run(self, run_id: str) -> None:
         run = self.repository.get_run(run_id)
-        if not run:
+        if not run or run.get("status", "queued") not in {"queued", "running", "cancelling"}:
             return
         definition = run["definition"]
         context: dict[str, Any] = {"steps": {}}
@@ -243,7 +278,7 @@ class AutomationService:
                 context["steps"][item["step_id"]] = item.get("output") or {}
         warnings = 0
         self.repository.set_run_status(run_id, "running", current_step=0)
-        db.register_operation(
+        operations_repo.register_operation(
             run_id, kind="automation_run", source_id=run_id, status="running", stage="running", progress_percent=0
         )
         try:
@@ -252,7 +287,7 @@ class AutomationService:
                     continue
                 current = self.repository.get_run(run_id, include_steps=False)
                 if not current:
-                    db.register_operation(
+                    operations_repo.register_operation(
                         run_id,
                         kind="automation_run",
                         source_id=run_id,
@@ -337,7 +372,7 @@ class AutomationService:
                         return
                     warnings += 1
                 progress = round((index + 1) * 100 / max(1, len(definition.get("steps") or [])))
-                db.register_operation(
+                operations_repo.register_operation(
                     run_id,
                     kind="automation_run",
                     source_id=run_id,
@@ -349,14 +384,24 @@ class AutomationService:
         except Exception as exc:
             self._finish_run(run_id, "needs_attention", context, error=str(exc)[:2000])
 
-    def resume_runs(self) -> None:
-        for run in self.repository.resumable_runs():
-            if not run:
+    def resume_runs(self, *, dispatch: Callable[[str], None] | None = None,
+                    active: set[str] | None = None, limit: int | None = None) -> int:
+        runs = self.repository.resumable_runs(
+            registered=True, exclude=tuple(active or ()), limit=limit,
+        ) if dispatch else self.repository.resumable_runs()
+        for run in runs:
+            if not run or (active and run["run_id"] in active):
                 continue
-            if run.get("cancel_requested"):
+            action = recovery(
+                run.get("status", "queued"), cancelled=bool(run.get("cancel_requested")),
+                uncertain=any(step.get("status") == "running" for step in run.get("steps") or []),
+            )
+            if action == Resume.IGNORE:
+                continue
+            if action == Resume.CANCEL:
                 self._finish_run(run["run_id"], "cancelled", {"steps": {}})
                 continue
-            if any(step.get("status") == "running" for step in run.get("steps") or []):
+            if action == Resume.REVIEW:
                 self._finish_run(
                     run["run_id"],
                     "needs_attention",
@@ -364,12 +409,22 @@ class AutomationService:
                     error="Application restarted while a remote step outcome was ambiguous.",
                 )
                 continue
-            self.runner.submit("automation-run", self.execute_run, run["run_id"])
+            if dispatch:
+                dispatch(run["run_id"])
+            else:
+                self._submit_embedded(run["run_id"])
+        return len(runs)
+
+    def execution_failed(self, run_id: str) -> None:
+        run = self.repository.get_run(run_id)
+        if run and run["status"] in {"queued", "running", "cancelling"}:
+            self._finish_run(run_id, "needs_attention", run.get("result") or {},
+                             error="Исполнение прервано. Проверьте результат последнего шага перед повтором.")
 
     def _finish_run(self, run_id: str, status: str, context: dict[str, Any], error: str | None = None) -> None:
         self.repository.set_run_status(run_id, status, result=context, error=error)
         operation_status = "completed_with_errors" if status == "completed_with_warnings" else status
-        db.register_operation(
+        operations_repo.register_operation(
             run_id,
             kind="automation_run",
             source_id=run_id,

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, createIdempotencyKey } from "../api/client.js";
+import { formatQuantity } from "../shared/format.js";
 import { Button, ConfirmDialog, Disclosure, Field, Panel } from "../shared/ui.jsx";
 
 const EMPTY_RULE = () => ({ field_path: "asset.ipAddress", operator: "in_cidr", value: "" });
@@ -120,7 +121,7 @@ export function AssetGroupsPage({ currentUser, showAlert }) {
     })),
     onSuccess: async (result, variables) => {
       const label = variables.action === "verify" ? "Проверка запущена" : "Сканирование запущено";
-      showAlert(`${label}: ${result.asset_count || 0} активов.`, "success");
+      showAlert(`${label}: ${formatQuantity(result.asset_count, "актив", "актива", "активов")}.`, "success");
       await queryClient.invalidateQueries({ queryKey: ["vm-overview"] });
     },
   });
@@ -279,7 +280,7 @@ function Preview({ result }) {
 }
 
 function GroupNode({ group, selectedId, onSelect, selectedIds, onToggle, canManage, level = 0 }) {
-  return <div><div className="asset-group-node-row" style={{ "--tree-level": level }}>{canManage ? <input type="checkbox" checked={selectedIds.includes(group.group_id)} onChange={() => onToggle(group.group_id)} aria-label={`Выбрать группу ${group.name}`} /> : null}<button type="button" className={`asset-group-node asset-group-node--button${selectedId === group.group_id ? " is-selected" : ""}`} onClick={() => onSelect(group.group_id)}><span>{group.children?.length ? "▾" : "·"}</span><span><strong>{group.name}</strong><small>{group.member_count || 0} активов · {statusLabel(group.status)}</small></span></button></div>{(group.children || []).map((child) => <GroupNode key={child.group_id} group={child} selectedId={selectedId} onSelect={onSelect} selectedIds={selectedIds} onToggle={onToggle} canManage={canManage} level={level + 1} />)}</div>;
+  return <div><div className="asset-group-node-row" style={{ "--tree-level": level }}>{canManage ? <input type="checkbox" checked={selectedIds.includes(group.group_id)} onChange={() => onToggle(group.group_id)} aria-label={`Выбрать группу ${group.name}`} /> : null}<button type="button" className={`asset-group-node asset-group-node--button${selectedId === group.group_id ? " is-selected" : ""}`} onClick={() => onSelect(group.group_id)}><span>{group.children?.length ? "▾" : "·"}</span><span><strong>{group.name}</strong><small>{formatQuantity(group.member_count, "актив", "актива", "активов")} · {statusLabel(group.status)}</small></span></button></div>{(group.children || []).map((child) => <GroupNode key={child.group_id} group={child} selectedId={selectedId} onSelect={onSelect} selectedIds={selectedIds} onToggle={onToggle} canManage={canManage} level={level + 1} />)}</div>;
 }
 
 function Metric({ label, value }) { return <article className="metric-card"><span>{label}</span><strong>{value ?? 0}</strong></article>; }

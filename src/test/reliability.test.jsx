@@ -26,20 +26,23 @@ describe("reliability UI", () => {
     api.mockResolvedValue({ rows: [] });
   });
 
-  it.each(["circl", "wazuh-cti"])("reports missing %s rules", async (source) => {
-    api.mockResolvedValue({
-      platform: ["debian", "bookworm"],
-      rules_available: false,
-      inventory_complete: true,
-      packages: 20,
-      evaluated_packages: 0,
-      matches: [],
-    });
-    render(<AssetWazuhMatches assetId="asset-1" source={source} />);
-    expect(await screen.findByText(/Индекс правил .* пуст/)).toBeVisible();
-    expect(screen.getByText(/Недостаточно данных для оценки/)).toBeVisible();
-    expect(screen.queryByText(/не найдено/i)).toBeNull();
-  });
+  it.each(["circl", "wazuh-cti"])(
+    "reports missing %s rules",
+    async (source) => {
+      api.mockResolvedValue({
+        platform: ["debian", "bookworm"],
+        rules_available: false,
+        inventory_complete: true,
+        packages: 20,
+        evaluated_packages: 0,
+        matches: [],
+      });
+      render(<AssetWazuhMatches assetId="asset-1" source={source} />);
+      expect(await screen.findByText(/Индекс правил .* пуст/)).toBeVisible();
+      expect(screen.getByText(/Недостаточно данных для оценки/)).toBeVisible();
+      expect(screen.queryByText(/не найдено/i)).toBeNull();
+    },
+  );
 
   it("shows CIRCL coverage, exclusions and independent catalog dates", async () => {
     api.mockResolvedValue({
@@ -52,7 +55,11 @@ describe("reliability UI", () => {
       checked_at: "2026-01-01T10:00:00Z",
       catalogs: [
         { source: "cvelistv5", updated_at: null },
-        { source: "osv_ubuntu", updated_at: "2026-01-02T10:00:00Z", age_hours: 5 },
+        {
+          source: "osv_ubuntu",
+          updated_at: "2026-01-02T10:00:00Z",
+          age_hours: 5,
+        },
       ],
     });
     render(<AssetWazuhMatches assetId="example" source="circl" />);
@@ -61,7 +68,9 @@ describe("reliability UI", () => {
     expect(screen.getByText(/статус неизвестен — 2/)).toBeVisible();
     fireEvent.click(screen.getByText("Свежесть справочников CIRCL"));
     expect(screen.getByText(/CVE List V5 — дата неизвестна/)).toBeVisible();
-    expect(screen.getByText(/Ubuntu OSV .*5 ч назад .*обновлён после сверки/)).toBeVisible();
+    expect(
+      screen.getByText(/Ubuntu OSV .*5 ч назад .*обновлён после сверки/),
+    ).toBeVisible();
   });
 
   it("distinguishes unresolved versions from a missing CIRCL index", async () => {
@@ -87,7 +96,9 @@ describe("reliability UI", () => {
       matches: [],
     });
     render(<AssetWazuhMatches assetId="win" source="circl" />);
-    expect(await screen.findByText(/точная сборка и архитектура Windows/)).toBeVisible();
+    expect(
+      await screen.findByText(/точная сборка и архитектура Windows/),
+    ).toBeVisible();
     expect(screen.queryByText(/Инвентарь пакетов неполный/)).toBeNull();
   });
 
@@ -162,7 +173,9 @@ describe("reliability UI", () => {
     expect(openPassport).toHaveBeenCalledWith({ internal_id: passportId });
     fireEvent.click(secondPackage);
     expect(screen.getAllByRole("button", { name: cve })).toHaveLength(2);
-    expect(screen.getByRole("status")).toHaveTextContent("Дополнительных CVE: 1");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Дополнительных CVE: 1",
+    );
     fireEvent.click(firstPackage);
     expect(firstPackage).toHaveAttribute("aria-expanded", "false");
     expect(screen.getAllByRole("button", { name: cve })).toHaveLength(1);
@@ -293,6 +306,28 @@ describe("reliability UI", () => {
     );
   });
 
+  it("closes action menus on Escape and outside pointer events", async () => {
+    render(
+      <>
+        <ActionMenu>
+          <button>Выбор</button>
+        </ActionMenu>
+        <button>Снаружи</button>
+      </>,
+    );
+    const toggle = screen.getByText("Ещё");
+    fireEvent.click(toggle);
+    const item = screen.getByText("Выбор");
+    item.focus();
+    fireEvent.keyDown(item, { key: "Escape" });
+    expect(toggle).toHaveFocus();
+    expect(toggle.closest("details").open).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.closest("details").open).toBe(true));
+    fireEvent.pointerDown(screen.getByText("Снаружи"));
+    expect(toggle.closest("details").open).toBe(false);
+  });
+
   it("restores focus to an action menu after choosing an item", async () => {
     render(
       <ActionMenu>
@@ -340,8 +375,55 @@ describe("reliability UI", () => {
     expect(onClick).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["failed", "missing", "empty"])(
+    "prevents bulk rescan with %s scope data",
+    async (reason) => {
+      api.mockImplementation(async (path) => {
+        if (path === "/api/asset-cards/refresh-scan/templates")
+          return { rows: [{ mp_task_id: "tpl", name: "Test template" }] };
+        if (path === "/api/asset-cards/local?limit=1") {
+          if (reason === "failed") throw new Error("offline");
+          return reason === "missing" ? { rows: [] } : { rows: [], total: 0 };
+        }
+        return { job: null, rows: [], total: 0 };
+      });
+      render(
+        <AssetCardsPanel
+          defaults={{}}
+          busy={{}}
+          runBusy={(_, action) => action()}
+          currentUser={{
+            permissions: ["asset_cards.read", "asset_cards.build"],
+          }}
+          showAlert={vi.fn()}
+        />,
+      );
+      const request = await screen.findByRole("button", {
+        name: "Пересканировать все сохранённые активы…",
+      });
+      await waitFor(() => expect(request).toBeEnabled());
+      fireEvent.click(request);
+      await screen.findByText(
+        reason === "empty"
+          ? /Все сохранённые активы · 0/
+          : /Не удалось определить количество/,
+      );
+      const confirm = screen.getByRole("button", {
+        name: "Начать пересканирование",
+      });
+      expect(confirm).toBeDisabled();
+      fireEvent.click(confirm);
+      expect(api.mock.calls.some(([, opts]) => opts?.method === "POST")).toBe(
+        false,
+      );
+    },
+  );
+
   it("queues refreshes for every saved asset card from the dedicated button", async () => {
     api.mockImplementation((path) => {
+      if (path === "/api/asset-cards/local?limit=1") {
+        return Promise.resolve({ rows: [{ asset_id: "one" }], total: 42 });
+      }
       if (path === "/api/asset-cards/build-jobs/active") {
         return Promise.resolve({ job: null });
       }
@@ -381,13 +463,32 @@ describe("reliability UI", () => {
     );
 
     const refreshAll = await screen.findByRole("button", {
-      name: "Обновить все карточки активов",
+      name: "Пересканировать все сохранённые активы…",
     });
     await waitFor(() => expect(refreshAll).toBeEnabled());
     fireEvent.change(screen.getByLabelText("Параллельных обновлений"), {
       target: { value: "2" },
     });
     fireEvent.click(refreshAll);
+    const dialog = await screen.findByRole("dialog", {
+      name: /Пересканировать все/,
+    });
+    await waitFor(() => expect(dialog).toHaveTextContent("42"));
+    expect(dialog).toHaveTextContent("Production");
+    expect(
+      api.mock.calls.some(([path]) => path.endsWith("/refresh-scan/bulk")),
+    ).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+    expect(
+      api.mock.calls.some(([path]) => path.endsWith("/refresh-scan/bulk")),
+    ).toBe(false);
+    fireEvent.click(refreshAll);
+    const confirm = await screen.findByRole("button", {
+      name: "Начать пересканирование",
+    });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
 
     await waitFor(() =>
       expect(api).toHaveBeenCalledWith(
@@ -402,6 +503,9 @@ describe("reliability UI", () => {
         }),
       ),
     );
+    expect(
+      api.mock.calls.filter(([path]) => path.endsWith("/refresh-scan/bulk")),
+    ).toHaveLength(1);
   });
 
   it("sorts typed values stably and always leaves empty cells last", () => {

@@ -6,7 +6,8 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from ..mpvm_client import MpVmApiError
+from ..domain.errors import ServiceError
+from .client_base import MpVmApiError
 
 
 def as_dict(value: Any) -> dict[str, Any]:
@@ -116,9 +117,14 @@ def first_present(*values: Any) -> Any:
 
 
 def http_error(exc: Exception) -> HTTPException:
+    error = request_error(exc)
+    return HTTPException(error.status_code, detail=error.detail, headers=error.headers)
+
+
+def request_error(exc: Exception) -> ServiceError:
     if isinstance(exc, MpVmApiError) and exc.status_code == 429:
         headers = {"Retry-After": exc.retry_after} if exc.retry_after else None
-        return HTTPException(
+        return ServiceError(
             status_code=429,
             detail={
                 "code": "MPVM_RATE_LIMITED",
@@ -129,4 +135,4 @@ def http_error(exc: Exception) -> HTTPException:
             },
             headers=headers,
         )
-    return HTTPException(status_code=502, detail=str(exc))
+    return ServiceError(status_code=502, detail=str(exc))
