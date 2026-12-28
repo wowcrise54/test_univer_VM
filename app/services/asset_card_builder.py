@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime
+from queue import SimpleQueue
 from typing import Any
 
 from ..core.ports import provider
@@ -177,24 +178,9 @@ class AssetCardRequestExecutor:
         count_progress: bool = True,
         label: str = "request",
     ) -> list[tuple[Any | None, Exception | None]]:
-        results: list[tuple[Any | None, Exception | None]] = []
-        for start in range(0, len(operations), self.worker_count):
-            if self.cancel_event.is_set():
-                raise AssetCardBuildCancelled("Asset card build was cancelled.")
-            # Keep the executor queue bounded. This also means cancellation stops
-            # the coordinator before it schedules another batch of requests.
-            futures = [
-                self.submit(operation, count_progress=count_progress, label=label)
-                for operation in operations[start : start + self.worker_count]
-            ]
-            for future in futures:
-                try:
-                    results.append((future.result(), None))
-                except AssetCardBuildCancelled:
-                    raise
-                except Exception as exc:
-                    results.append((None, exc))
-        return results
+        return self.map_labeled_settled(
+            [(label, operation) for operation in operations], count_progress=count_progress,
+        )
 
     def map_labeled_settled(
         self,
@@ -202,21 +188,40 @@ class AssetCardRequestExecutor:
         *,
         count_progress: bool = True,
     ) -> list[tuple[Any | None, Exception | None]]:
-        results: list[tuple[Any | None, Exception | None]] = []
-        for start in range(0, len(operations), self.worker_count):
-            if self.cancel_event.is_set():
-                raise AssetCardBuildCancelled("Asset card build was cancelled.")
-            futures = [
-                self.submit(operation, count_progress=count_progress, label=label)
-                for label, operation in operations[start : start + self.worker_count]
-            ]
-            for future in futures:
-                try:
-                    results.append((future.result(), None))
-                except AssetCardBuildCancelled:
-                    raise
-                except Exception as exc:
-                    results.append((None, exc))
+        if not operations:
+            return []
+        if self.cancel_event.is_set():
+            raise AssetCardBuildCancelled("Asset card build was cancelled.")
+
+        # Refill one slot per completion. Callers zip results with the original
+        # specs, so completion order must never determine the destination.
+        results: list[tuple[Any | None, Exception | None]] = [(None, None)] * len(operations)
+        completed: SimpleQueue[Future[Any]] = SimpleQueue()
+        pending: dict[Future[Any], int] = {}
+
+        def schedule(index: int) -> None:
+            label, operation = operations[index]
+            future = self.submit(operation, count_progress=count_progress, label=label)
+            pending[future] = index
+            future.add_done_callback(completed.put)
+
+        next_index = min(self.worker_count, len(operations))
+        for index in range(next_index):
+            schedule(index)
+        while pending:
+            future = completed.get()
+            index = pending.pop(future)
+            try:
+                results[index] = (future.result(), None)
+            except AssetCardBuildCancelled:
+                raise
+            except Exception as exc:
+                results[index] = (None, exc)
+            if next_index < len(operations):
+                if self.cancel_event.is_set():
+                    raise AssetCardBuildCancelled("Asset card build was cancelled.")
+                schedule(next_index)
+                next_index += 1
         return results
 
     def telemetry(self) -> dict[str, Any]:
