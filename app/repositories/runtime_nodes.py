@@ -48,8 +48,7 @@ def tick_due(conn: Connection[Row], seconds: int) -> bool:
 
 
 def healthy(node: UUID) -> bool:
-    # A Docker probe runs once. Avoid pool and diagnostic listener threads,
-    # but reserve the same shared connection slot as a regular worker.
+    # Explicit database check for one node, independent of the local Docker probe.
     with psycopg.connect(
         connection.DATABASE_URL, connect_timeout=connection.DATABASE_CONNECT_TIMEOUT_SECONDS,
     ) as conn:
