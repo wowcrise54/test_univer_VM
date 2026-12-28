@@ -7,7 +7,6 @@ import time
 from collections.abc import Callable
 from concurrent.futures import BrokenExecutor, Future
 from functools import partial
-from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -31,12 +30,11 @@ from .services.asset_card_refresh import run_asset_card_bulk_refresh_operation
 from .services.mpvm_session import require_mpvm
 from .services.scan_postprocess import resume_scan_postprocess_runs, scan_postprocess_cancel_event
 from .services.vulnerability_passport_jobs import run_vulnerability_passport_refresh_job
+from .worker_health import HEARTBEAT, execution_healthy
 
 if TYPE_CHECKING:
     from .automations import AutomationService
     from .core.container import AppContainer
-
-HEARTBEAT = Path("/tmp/mpvm-execution-ready")
 
 
 class Consumer:
@@ -309,7 +307,7 @@ def run(role: str) -> None:
 
 if __name__ == "__main__":
     if sys.argv[1] == "health":
-        sys.exit(0 if HEARTBEAT.exists() and time.time() - HEARTBEAT.stat().st_mtime < 60 else 1)
+        sys.exit(0 if execution_healthy() else 1)
     try:
         run(sys.argv[1])
     except BaseException as exc:

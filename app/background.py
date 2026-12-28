@@ -3,28 +3,25 @@
 import argparse
 import os
 import signal
-from pathlib import Path
 from threading import Event
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from .persistence.connection import close_connection_pool
 from .repositories import database_budget
-from .repositories.runtime_nodes import healthy
 from .services.job_runtime import HANDLERS, run
-
-NODE_FILE = Path("/tmp/mpvm-runtime-node")
+from .worker_health import NODE_FILE, background_healthy
 
 
 def main() -> None:
-    database_budget.install()
     parser = argparse.ArgumentParser()
     parser.add_argument("role", choices=("scheduler", "worker", "health"))
     parser.add_argument("--kinds", nargs="+", choices=sorted(HANDLERS))
     args = parser.parse_args()
     if args.role == "health":
-        raise SystemExit(0 if NODE_FILE.exists() and healthy(UUID(NODE_FILE.read_text())) else 1)
+        raise SystemExit(0 if background_healthy() else 1)
     if args.kinds and args.role != "worker":
         parser.error("--kinds requires worker")
+    database_budget.install()
     node = uuid4()
     NODE_FILE.write_text(str(node))
     stop = Event()
