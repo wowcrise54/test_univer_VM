@@ -100,6 +100,22 @@ def _api_for_cve() -> FakeApi:
     return api
 
 
+def test_large_selector_fix_does_not_crowd_out_the_page():
+    result = {"total": 1, "rows": [host_row("a")], "selection": {"has_fix": True, "how_to_fix": "x" * 80000}}
+    page = vuln.selector_page(result, "id:a", 14, "brief", 0, 25)
+    assert page["selection"]["how_to_fix_truncated"] is True
+    assert len(page["selection"]["how_to_fix"]) == vuln.BRIEF_FIX_TEXT_CHARS
+    assert page["hosts"][0][0] == "a"
+
+
+def test_merge_keeps_highest_score_and_components_from_later_selectors():
+    first = host_row("a", sources=[], cvss_score=0, objects=["lib1"])
+    second = host_row("a", sources=["docker"], cvss_score=9.8, objects=["lib1", "lib2"], docker_images=["img"])
+    host, = vuln._merge_hosts([("a", [first]), ("b", [second])], stale_days=14)
+    assert host["sources"] == ["docker"] and host["cvss_score"] == 9.8
+    assert host["objects"] == ["lib1", "lib2"] and host["docker_images"] == ["img"]
+
+
 def test_find_hosts_unions_selectors_and_ignores_substring_matches():
     result = _find(_api_for_cve(), query="CVE-2024-3094")
 
@@ -235,6 +251,33 @@ def test_find_hosts_with_no_match_returns_empty_answer():
     assert result["data_source"]["hosts_freshest_last_seen"] is None
 
 
+def test_parallel_pages_share_a_budget_and_preserve_order(monkeypatch):
+    monkeypatch.setattr(vuln, "PAGE_SIZE", 2)
+
+    class Pages:
+        active = 0
+        peak = 0
+
+        async def get(self, path, **params):
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            start = params["offset"]
+            await asyncio.sleep(0.01 if start == 2 else 0)
+            self.active -= 1
+            return {"total": 9, "rows": [{"asset_id": i} for i in range(start, min(start + 2, 9))]}
+
+    async def run():
+        api = Pages()
+        gate = asyncio.Semaphore(vuln.HOST_FETCH_CONCURRENCY)
+        results = await asyncio.gather(*(vuln.collect_hosts(api, key, gate=gate) for key in ["a", "b"]))
+        assert api.peak == vuln.HOST_FETCH_CONCURRENCY == 3
+        for rows, total, cut in results:
+            assert [row["asset_id"] for row in rows] == list(range(9))
+            assert total == 9 and not cut
+
+    asyncio.run(run())
+
+
 def test_collect_hosts_follows_pagination():
     api = FakeApi()
     pages = {0: [host_row(f"h{i}") for i in range(500)], 500: [host_row(f"h{i}") for i in range(500, 620)]}
@@ -269,3 +312,42 @@ def test_get_fix_info_reports_status_per_vulnerability():
     result = asyncio.run(run())
     assert [v["fix"]["status"] for v in result["vulnerabilities"]] == ["available", "unknown"]
     assert "no fix is applied" in result["note"]
+
+
+def test_collect_hosts_can_page_beyond_previous_hard_limit():
+    api = FakeApi()
+
+    def hosts(request: httpx2.Request) -> httpx2.Response:
+        offset = int(request.url.params["offset"])
+        rows = [host_row(f"h{i}") for i in range(offset, min(offset + 500, 2201))]
+        return httpx2.Response(200, json={"total": 2201, "rows": rows})
+
+    api.routes["/api/vulnerabilities/hosts"] = hosts
+
+    async def run():
+        client = make_client(api.transport())
+        try:
+            return await vuln.collect_hosts(client, "id:1")
+        finally:
+            await client.aclose()
+
+    rows, total, truncated = asyncio.run(run())
+    assert len(rows) == total == 2201
+    assert not truncated
+
+
+def test_search_collects_hosts_for_more_than_ten_selectors():
+    api = FakeApi()
+    api.json("/api/vulnerabilities", {"total": 12, "rows": [
+        vuln_row(f"id:{i}", cve="CVE-2024-3094") for i in range(12)
+    ]})
+
+    def hosts(request: httpx2.Request) -> httpx2.Response:
+        selector = request.url.params["selector"]
+        return httpx2.Response(200, json={"total": 1, "rows": [host_row(selector)]})
+
+    api.routes["/api/vulnerabilities/hosts"] = hosts
+    result = _find(api, query="CVE-2024-3094")
+    assert result["total_hosts"] == result["matched_vulnerability_count"] == 12
+    assert result["vulnerability_details_truncated"] is True
+    assert result["truncated"] is False
