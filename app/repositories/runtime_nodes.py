@@ -1,13 +1,16 @@
 """All scheduler writes must share the transaction holding the leader row lock."""
 from uuid import UUID
 
+import psycopg
 from psycopg import Connection
+from psycopg.rows import DictRow as Row
 from psycopg.types.json import Jsonb
 
 from ..job_settings import TIMING
+from ..persistence import connection
 from ..persistence.connection import connect
 from ..telemetry import snapshot
-from .jobs import Row
+from . import database_budget
 
 
 def heartbeat(
@@ -45,7 +48,12 @@ def tick_due(conn: Connection[Row], seconds: int) -> bool:
 
 
 def healthy(node: UUID) -> bool:
-    with connect() as conn:
+    # A Docker probe runs once. Avoid pool and diagnostic listener threads,
+    # but reserve the same shared connection slot as a regular worker.
+    with psycopg.connect(
+        connection.DATABASE_URL, connect_timeout=connection.DATABASE_CONNECT_TIMEOUT_SECONDS,
+    ) as conn:
+        database_budget.admit(conn)
         return bool(conn.execute("""
             SELECT 1 FROM runtime_nodes WHERE id=%s AND seen_at>now()-%s*interval '1 second'
         """, (node, TIMING.warning)).fetchone())
