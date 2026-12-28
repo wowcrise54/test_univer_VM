@@ -330,7 +330,10 @@ def replace_asset_card_cache(
                             WHERE (i.source_type, i.collection_id) = (g.source_type, g.collection_id))
         """, (asset_id,))
 
-    _reconcile_locked(conn, None, updated_at, asset_id=asset_id)
+    # _merge_findings already removed obsolete rows and their dependent
+    # links. With no remaining findings the matching query has no winners.
+    if finding_rows:
+        _reconcile_locked(conn, None, updated_at, asset_id=asset_id)
 
 
 def _merge_findings(cur: psycopg.Cursor[Any], asset_id: str) -> None:

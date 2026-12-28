@@ -34,6 +34,55 @@ def test_lanes_are_propagated_and_reset():
         runner.shutdown(wait=True)
 
 
+def test_polling_preserves_the_queue_row_until_renewal(test_db):
+    endpoint = "https://queue.example:443"
+    first, waiting, later = uuid4(), uuid4(), uuid4()
+
+    def take(token):
+        return store.acquire(endpoint, token, "manual", 1, gate.ROTATION)
+
+    def lease():
+        with connect() as conn:
+            return conn.execute(
+                "SELECT requested_at, expires_at, xmin::text FROM mpvm_permits WHERE id=%s", (waiting,),
+            ).fetchone()
+
+    assert take(first)
+    assert not take(waiting)
+    original = lease()
+    assert not take(later)
+    assert not take(waiting)
+    assert lease() == original
+    with connect() as conn:
+        conn.execute("UPDATE mpvm_permits SET expires_at=now()+interval '1 second' WHERE id=%s", (waiting,))
+    assert not take(waiting)
+    renewed = lease()
+    assert renewed["requested_at"] == original["requested_at"]
+    assert renewed["expires_at"] > original["expires_at"]
+    store.release(endpoint, first, 1, 1)
+    assert not take(later)
+    assert take(waiting)
+    store.release(endpoint, waiting, 1, 1)
+    assert take(later)
+
+
+def test_uncontended_grants_wrap_rotation_and_reclaim_expired_slots(test_db):
+    endpoint = "https://single.example:443"
+    first, second = uuid4(), uuid4()
+    assert store.acquire(endpoint, first, "manual", 1, gate.ROTATION)
+    with connect() as conn:
+        assert conn.execute("SELECT turn FROM mpvm_capacity WHERE endpoint=%s", (endpoint,)).fetchone()["turn"] == 2
+        conn.execute("UPDATE mpvm_capacity SET turn=19 WHERE endpoint=%s", (endpoint,))
+        conn.execute("UPDATE mpvm_permits SET expires_at=now() WHERE id=%s", (first,))
+    assert store.acquire(endpoint, second, "sync", 1, gate.ROTATION)
+    assert not store.extend(first)
+    with connect() as conn:
+        assert conn.execute("SELECT turn FROM mpvm_capacity WHERE endpoint=%s", (endpoint,)).fetchone()["turn"] == 4
+        assert conn.execute("SELECT id,running FROM mpvm_permits WHERE endpoint=%s", (endpoint,)).fetchall() == [
+            {"id": second, "running": True},
+        ]
+
+
 def test_saturated_lanes_share_twenty_turns(test_db):
     endpoint = "https://saturated.example:443"
     lanes = ("sync", "automation", "manual", "interactive")

@@ -23,7 +23,7 @@ MAX_ATTEMPTS = 5
 _JOB_ALERTS = {
     "failed": "state='failed' AND finished_at>=now()-interval '24 hours'",
     "stalled": "state='running' AND lease_until<=now()",
-    "recovering": """state IN ('queued','running')
+    "recovering": """(state='queued' OR state='running')
         AND ((state='queued' AND attempts>0) OR (lease_until>now() AND attempts>1))
         AND errors->-1->>'error'='lease_expired'""",
 }
@@ -40,7 +40,8 @@ def alert_counts(*, operations: bool, automations: bool, since: str) -> Row:
                    count(*) FILTER (WHERE {_JOB_ALERTS["stalled"]}) AS stalled,
                    count(*) FILTER (WHERE {_JOB_ALERTS["recovering"]}) AS recovering
             FROM runtime_jobs
-            WHERE state IN ('queued','running') OR ({_JOB_ALERTS["failed"]})
+            -- Match the separate partial indexes for queued and running jobs.
+            WHERE state='queued' OR state='running' OR ({_JOB_ALERTS["failed"]})
         """).fetchone()
         assert counts is not None
         if operations:

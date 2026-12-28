@@ -18,7 +18,9 @@ def collect() -> dict[str, float]:
                    count(*) FILTER (WHERE state='queued' AND attempts>0) AS retry_pending,
                    count(*) FILTER (WHERE state='running' AND lease_until<=now()) AS stuck_jobs,
                    coalesce(max(extract(epoch FROM now()-queued_at)) FILTER (WHERE state='queued'),0) AS queue_oldest_seconds
-            FROM runtime_jobs WHERE state IN ('queued','running') AND NOT (kind='remediation' AND payload ? 'planned')
+            FROM runtime_jobs
+            -- Allow a bitmap OR of the queue and lease partial indexes.
+            WHERE (state='queued' OR state='running') AND NOT (kind='remediation' AND payload ? 'planned')
         """).fetchone()
         samples = conn.execute("""
             SELECT coalesce(avg(greatest(0,extract(epoch FROM claimed_at-queued_at))),0) AS queue_wait_seconds,
