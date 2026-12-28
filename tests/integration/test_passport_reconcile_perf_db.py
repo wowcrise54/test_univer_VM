@@ -31,6 +31,25 @@ def _finding(conn, asset_id, group_id, instance, vulnerability_id, cve, now):
     ).fetchone()["id"]
 
 
+def test_empty_card_removes_old_links_without_running_matcher(test_db, monkeypatch):
+    from app.repositories.asset_cards import cache
+
+    with db.connect() as conn:
+        conn.execute("INSERT INTO asset_cards(asset_id,first_seen,last_seen) VALUES('a','1','1')")
+        group = conn.execute("""
+            INSERT INTO asset_card_vulnerability_groups
+                (asset_id,source_type,collection_type,collection_id,group_order,updated_at)
+            VALUES('a','os','os','g',0,'1') RETURNING id
+        """).fetchone()["id"]
+        _passport(conn, "direct", "direct", [], "1")
+        _finding(conn, "a", group, "one", "direct", None, "1")
+        assert db.reconcile_asset_card_vulnerability_passport_links(conn, None, "1") == 1
+        monkeypatch.setattr(cache, "_reconcile_locked", lambda *a, **k: pytest.fail("No findings left to match"))
+        cache.replace_asset_card_cache(conn, "a", {}, "2")
+        assert not conn.execute("SELECT FROM asset_card_vulnerabilities WHERE asset_id='a'").fetchone()
+        assert not conn.execute("SELECT FROM asset_card_vulnerability_passports").fetchone()
+
+
 def test_background_repair_skips_busy_cards_preserves_links_and_retries_gaps(test_db):
     from app.persistence import locks
     from app.repositories.asset_cards.passport_links import repair_missing_links
