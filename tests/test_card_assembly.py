@@ -21,6 +21,71 @@ def source(client=None, *, executor=None, resources=None):
     return adapter, warnings
 
 
+def test_tree_requests_refill_free_workers_while_preserving_order_and_errors(monkeypatch):
+    from app.services import asset_card_builder as builder
+
+    ready = threading.Event()
+    resources = AssetResources(
+        semaphore=threading.BoundedSemaphore(2),
+        client_factory=lambda _: SimpleNamespace(session=SimpleNamespace(close=lambda: None)),
+    )
+    monkeypatch.setattr(builder, "resources", lambda: resources)
+    outstanding = []
+    executor = builder.AssetCardRequestExecutor(
+        auth=None, token="synthetic", workers=2,
+        on_progress=lambda discovered, completed: outstanding.append(discovered - completed),
+    )
+
+    def slow(_client):
+        assert ready.wait(timeout=3), "worker left idle until the first batch finished"
+        return "first"
+
+    def failure(_client):
+        raise ValueError("second")
+
+    def release(_client):
+        ready.set()
+        return "third"
+
+    try:
+        results = executor.map_labeled_settled([
+            ("tree_node", slow), ("tree_collection", failure), ("tree_node", release),
+        ])
+    finally:
+        executor.close()
+    assert results[0] == ("first", None)
+    assert results[1][0] is None and isinstance(results[1][1], ValueError)
+    assert results[2] == ("third", None)
+    assert executor.discovered == executor.completed == 3
+    assert executor.peak_active <= 2
+    assert max(outstanding) <= 2
+    assert executor.request_counts == {"tree_node": 2, "tree_collection": 1}
+
+
+def test_cancel_after_refill_stops_new_requests_and_keeps_manual_progress(monkeypatch):
+    from app.services import asset_card_builder as builder
+
+    resources = AssetResources(client_factory=lambda _: SimpleNamespace(session=SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(builder, "resources", lambda: resources)
+    executor = builder.AssetCardRequestExecutor(auth=None, token="synthetic", workers=1)
+
+    def stop(_client):
+        executor.record_request_started()
+        executor.cancel_event.set()
+        executor.record_request_completed()
+
+    try:
+        with pytest.raises(builder.AssetCardBuildCancelled):
+            executor.map_settled(
+                [lambda _: None, stop, lambda _: pytest.fail("scheduled after cancellation")],
+                count_progress=False, label="vulnerability_collection",
+            )
+    finally:
+        executor.close()
+    assert executor.discovered == executor.completed == 1
+    assert executor.request_counts == {"vulnerability_collection": 2}
+
+
 def test_nested_rows_keep_indices_and_parent_without_technical_fields():
     rows = CardRows([])
     rows.add_embedded_data_rows({
