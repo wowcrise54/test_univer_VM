@@ -34,6 +34,41 @@ def test_lanes_are_propagated_and_reset():
         runner.shutdown(wait=True)
 
 
+def test_permits_share_one_renewal_worker_and_do_not_revive_expired_leases(test_db):
+    url = "https://lease.example"
+    with gate.permit(url), gate.permit(url):
+        worker = gate._worker
+        assert worker and worker.is_alive()
+        with gate.permit(url):
+            assert gate._worker is worker
+        with gate._lock:
+            tokens = list(gate._leases)
+        assert len(tokens) == 2
+        with connect() as conn:
+            conn.execute("UPDATE mpvm_permits SET expires_at=now() WHERE id=%s", (tokens[0],))
+            conn.execute("UPDATE mpvm_permits SET expires_at=now()+interval '10 seconds' WHERE id=%s", (tokens[1],))
+        assert store.extend(tokens)
+        with connect() as conn:
+            active = conn.execute("SELECT id FROM mpvm_permits WHERE expires_at>now()+interval '60 seconds'").fetchall()
+            assert active == [{"id": tokens[1]}]
+    with gate._lock:
+        assert not gate._leases
+    assert not store.extend(tokens)
+
+
+def test_renew_only_batches_due_permits(monkeypatch):
+    due, later = uuid4(), uuid4()
+    leases = {due: 1.0, later: 30.0}
+    batches = []
+    monkeypatch.setattr(gate, "_leases", leases)
+    monkeypatch.setattr(gate, "_worker", None)
+    monkeypatch.setattr(gate, "monotonic", lambda: 25.0)
+    monkeypatch.setattr(gate, "sleep", lambda _: leases.clear() if batches else None)
+    monkeypatch.setattr(store, "extend", batches.append)
+    gate._renew()
+    assert batches == [[due]]
+
+
 def test_polling_preserves_the_queue_row_until_renewal(test_db):
     endpoint = "https://queue.example:443"
     first, waiting, later = uuid4(), uuid4(), uuid4()

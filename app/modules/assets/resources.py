@@ -15,3 +15,6 @@ class AssetResources:
     lock: threading.Lock = field(default_factory=threading.Lock)
     ttl: int = 3600
     client_factory: Callable[..., Any] | None = None
+    empty_collections: str = "linux"
+    verify_percent: int = 1
+    full_node_types: frozenset[str] = frozenset()

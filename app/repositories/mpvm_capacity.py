@@ -84,12 +84,13 @@ def acquire(endpoint: str, token: UUID, lane: str, ceiling: int, rotation: tuple
         return False
 
 
-def extend(token: UUID) -> bool:
+def extend(token: UUID | list[UUID]) -> bool:
+    tokens = [token] if isinstance(token, UUID) else token
     with connect() as conn:
         return bool(conn.execute("""
             UPDATE mpvm_permits SET expires_at=clock_timestamp()+interval '90 seconds'
-            WHERE id=%s AND running AND expires_at>clock_timestamp()
-        """, (token,)).rowcount)
+            WHERE id=ANY(%s::uuid[]) AND running AND expires_at>clock_timestamp()
+        """, (tokens,)).rowcount)
 
 
 def release(endpoint: str, token: UUID, ceiling: int, feedback: int = 0) -> None:

@@ -187,6 +187,190 @@ def test_cutoff_produces_warnings_for_explicit_and_metadata_only_collections():
     assert adapter.stats["node_requests"] == adapter.stats["collection_requests"] == 0
 
 
+@pytest.mark.parametrize("os_name,mode,skip", [
+    ("Ubuntu", "linux", True), ("Windows Server", "linux", False), ("", "linux", False),
+    ("Linux", "off", False), ("Windows Server", "all", True),
+])
+def test_only_literal_false_can_skip_a_collection(monkeypatch, os_name, mode, skip):
+    calls = []
+    data = {"empty": {"hasItems": False}, "null": {"hasItems": None}, "zero": {"hasItems": 0},
+            "string": {"hasItems": "false"}, "unknown": {}, "yes": {"hasItems": True}}
+
+    def fetch(_token, _kind, _obj, name, *_args, **_kwargs):
+        calls.append(name)
+        return {"items": [1], "count": 1} if name == "yes" else {"items": [], "count": 0}
+
+    client = SimpleNamespace(
+        get_asset_metadata=lambda *_: {"properties": [
+            {"name": name, "isCollection": True, "title": name.upper()} for name in [*data, "metadataOnly"]
+        ]}, get_asset_tree_collection=fetch,
+    )
+    adapter, warnings = source(client, resources=AssetResources(empty_collections=mode))
+    adapter.windows_asset = "Windows" in os_name
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda *_: False)
+    root = {"type": "Host", "objectId": "h", "data": {**data, "osName": os_name}}
+    collections, rows = [], []
+    traverse_tree(adapter, root, "h", 3, [], collections, rows)
+    assert not warnings
+    assert set(calls) == (set(data) | {"metadataOnly"}) - ({"empty"} if skip else set())
+    assert adapter.stats["empty_collections_skipped"] == int(skip)
+    assert adapter.stats["collection_requests"] == len(calls)
+    empty = next(c for c in collections if c["name"] == "empty")
+    assert empty == {"name": "empty", "title": "EMPTY", "type": None, "kind": None, "path": "asset.empty",
+                     "parent_type": "Host", "parent_object_id": "h", "items": [], "count": 0,
+                     "fetched_count": 0, "truncated": False}
+    assert any(r["path"] == "asset.empty" for r in rows)
+
+
+def test_metadata_cache_does_not_cross_apply_windows_filter():
+    resources = AssetResources()
+    calls = []
+
+    def metadata(*_args):
+        calls.append(1)
+        return {"properties": [{"name": "Bios"}, {"name": "files"}]}
+
+    for windows in (True, False, True):
+        adapter, warnings = source(SimpleNamespace(get_asset_metadata=metadata), resources=resources)
+        adapter.windows_asset = windows
+        adapter.metadata_for_types(["Host"])
+        assert not warnings
+        assert len(adapter.metadata_cache["Host"]["properties"]) == (1 if windows else 2)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("trusted,different", [(False, True), (True, False), (True, True)])
+def test_full_item_comparison_does_not_hide_nested_references(monkeypatch, trusted, different):
+    calls = []
+    items = [{"objectId": obj, "type": "Package", "data": {"version": "1"}} for obj in ("a", "b")]
+
+    def node(_token, kind, obj, _point):
+        calls.append(obj)
+        data = {"version": "1"} if kind == "Package" else {}
+        if obj == "a" and different:
+            data["child"] = {"type": "Device", "objectId": "nested"}
+        return {"objectId": obj, "type": kind, "data": data}
+
+    client = SimpleNamespace(get_asset_metadata=lambda *_: {"properties": []}, get_asset_tree_node=node,
+                             get_asset_tree_collection=lambda *_a, **_kw: {"items": items, "count": 2})
+    adapter, warnings = source(client, resources=AssetResources(
+        full_node_types=frozenset({"Package"}) if trusted else frozenset(),
+    ))
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda *_: False)
+    root = {"type": "Host", "objectId": "h", "data": {"packages": {"hasItems": True}}}
+    traverse_tree(adapter, root, "h", 4, [], [], [])
+    assert ("nested" in calls) == different
+    assert ("b" in calls) != trusted
+    assert bool(warnings) == (trusted and different)
+    checks = adapter.stats["full_node_checks"]["Package"]
+    assert checks["different"] == int(different)
+    assert checks.get("different_links", 0) == checks.get("missing_properties", 0) == int(different)
+
+
+def test_false_hint_with_count_is_verified_even_outside_sample(monkeypatch):
+    client = SimpleNamespace(get_asset_metadata=lambda *_: {"properties": []},
+                             get_asset_tree_collection=lambda *_a, **_kw: {"items": [1], "count": 1})
+    adapter, warnings = source(client)
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda *_: False)
+    root = {"type": "Host", "objectId": "h", "data": {"osName": "Linux", "files": {"hasItems": False, "count": 1}}}
+    collections = []
+    traverse_tree(adapter, root, "h", 3, [], collections, [])
+    assert collections[0]["fetched_count"] == 1
+    assert warnings and adapter.stats["empty_collection_mismatches"] == 1
+
+
+def test_alias_cannot_hide_a_nonempty_collection(monkeypatch):
+    client = SimpleNamespace(
+        get_asset_metadata=lambda *_: {"properties": [
+            {"name": name, "collectionName": "items", "isCollection": True} for name in ("a", "b")
+        ]},
+        get_asset_tree_collection=lambda *_a, **_kw: {"items": [1], "count": 1},
+    )
+    adapter, warnings = source(client)
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda *_: False)
+    root = {"type": "Linux", "objectId": "h", "data": {"a": {"hasItems": False}, "b": {"hasItems": True}}}
+    collections = []
+    traverse_tree(adapter, root, "h", 3, [], collections, [])
+    assert not warnings
+    assert len(collections) == adapter.stats["collection_requests"] == 1
+    assert collections[0]["items"][0]["value"] == 1
+
+
+def test_slow_collection_does_not_block_another_page_or_child(monkeypatch):
+    from app.services import asset_card_builder as builder
+
+    child, last_page = threading.Event(), threading.Event()
+
+    def fetch(_token, _kind, _obj, name, _point, *, offset, **kwargs):
+        if name == "a":
+            assert child.wait(3) and last_page.wait(3)
+            return {"count": 1, "items": [0]}
+        if offset:
+            last_page.set()
+            return {"count": 2, "items": [1]}
+        return {"count": 2, "items": [{"type": "Leaf", "objectId": "l"}]}
+
+    client = SimpleNamespace(
+        get_asset_tree_collection=fetch, get_asset_metadata=lambda *_: {"properties": []},
+        get_asset_tree_node=lambda *_: child.set() or {"type": "Leaf", "objectId": "l", "data": {}},
+        session=SimpleNamespace(close=lambda: None),
+    )
+    resources = AssetResources(semaphore=threading.BoundedSemaphore(2), client_factory=lambda _: client)
+    monkeypatch.setattr(builder, "resources", lambda: resources)
+    executor = builder.AssetCardRequestExecutor(auth=None, token="", workers=2)
+    adapter, warnings = source(executor=executor, resources=resources)
+    root = {"type": "Host", "objectId": "h", "data": {n: {"hasItems": True} for n in ("a", "b")}}
+    collections = []
+    try:
+        traverse_tree(adapter, root, "h", 4, [], collections, [])
+    finally:
+        executor.close()
+    assert not warnings
+    assert [c["fetched_count"] for c in collections] == [1, 2]
+    assert executor.discovered == executor.completed == 6
+
+
+def test_ready_branches_cross_levels_and_keep_the_canonical_path(monkeypatch):
+    from app.services import asset_card_builder as builder
+
+    ready = threading.Event()
+    calls = Counter()
+
+    def node(_t, kind, obj, _point):
+        calls[obj] += 1
+        if obj == "a":
+            assert ready.wait(3)
+        data = {"shared": {"type": "Branch", "objectId": "c"}} if obj in {"a", "b"} else {
+            "leaves": {"hasItems": True}, "back": {"objectId": "h", "type": "Host"},
+        }
+        return {"objectId": obj, "type": kind, "data": data}
+
+    def collection(*args, **kwargs):
+        calls["leaves"] += 1
+        ready.set()
+        return {"items": ["value"], "count": 1}
+
+    client = SimpleNamespace(
+        get_asset_tree_collection=collection, get_asset_metadata=lambda *_: {"properties": []},
+        get_asset_tree_node=node, session=SimpleNamespace(close=lambda: None),
+    )
+    resources = AssetResources(semaphore=threading.BoundedSemaphore(2), client_factory=lambda _: client)
+    monkeypatch.setattr(builder, "resources", lambda: resources)
+    executor = builder.AssetCardRequestExecutor(auth=None, token="", workers=2)
+    adapter, warnings = source(executor=executor, resources=resources)
+    root = {"type": "Host", "objectId": "h", "data": {n: {"type": "Branch", "objectId": n} for n in ("a", "b")}}
+    nodes, collections = [], []
+    try:
+        traverse_tree(adapter, root, "h", 4, nodes, collections, [])
+    finally:
+        executor.close()
+    assert not warnings
+    assert calls == {"a": 1, "b": 1, "c": 1, "leaves": 1}
+    assert [n["path"] for n in nodes] == ["asset.a", "asset.a.shared", "asset.b"]
+    assert collections[0]["path"] == "asset.a.shared.leaves"
+    assert collections[0]["items"] == [{"path": "asset.a.shared.leaves[0]", "value": "value"}]
+
+
 def test_window_refills_before_slow_request_and_retains_order(monkeypatch):
     from app.services import asset_card_builder as builder
 

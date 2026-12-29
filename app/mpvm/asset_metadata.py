@@ -294,6 +294,16 @@ def is_windows_asset_card_root(root: dict[str, Any]) -> bool:
     return any("windows" in str(value or "").casefold() for value in values)
 
 
+def is_linux_asset_card_root(root: dict[str, Any]) -> bool:
+    data = as_dict(root.get("data"))
+    return any(
+        re.search(r"\b(linux|ubuntu|debian|centos|rhel|fedora|almalinux|rocky|sles)\b", value, re.I)
+        for value in (root.get("type"), root.get("assetType"), root.get("osName"), root.get("os_name"),
+                      data.get("osName"), data.get("os_name"), data.get("operatingSystem"))
+        if isinstance(value, str)
+    )
+
+
 def is_excluded_windows_asset_card_branch(*values: Any) -> bool:
     """Match a collection/node property against the Windows exclusion list."""
     for value in values:
@@ -340,6 +350,7 @@ def filter_windows_asset_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 
 
 def should_fetch_collection(prop: dict[str, Any], value: Any) -> bool:
+    """Classify a collection even when its empty contents need no request."""
     if isinstance(value, dict) and "hasItems" in value:
         return True
     return metadata_property_is_collection(prop)

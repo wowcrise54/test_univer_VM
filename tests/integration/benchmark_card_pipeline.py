@@ -1,16 +1,21 @@
 """Opt-in synthetic comparison. Only run on disposable test-postgres."""
 from concurrent.futures import ThreadPoolExecutor
+from math import ceil
 from os import getenv
 from threading import BoundedSemaphore
-from time import perf_counter, sleep
+from time import perf_counter, process_time, sleep
 from types import SimpleNamespace
 
 import pytest
 
 from app import db
 from app.modules.assets.resources import AssetResources
+from app.modules.assets.source import AssetTreeSource
+from app.modules.assets.tree import traverse_tree
 from app.repositories.asset_cards import cards
+from app.repositories.asset_cards.search_index import build_asset_card_search_rows
 from app.services import asset_card_builder as builder
+from app.services import mpvm_capacity
 
 pytestmark = pytest.mark.integration
 SAMPLES = {
@@ -19,6 +24,63 @@ SAMPLES = {
     "srv-ptsandbox02": (121196, None),
     "srv-edrsiem01": (67732, 389377),
 }
+
+
+def test_tree_requests(test_db, monkeypatch):
+    """Local source with real PostgreSQL admission. No network calls to MP VM."""
+    root = {"type": "Host", "objectId": "h", "data": {"osName": "Linux", "software": {"hasItems": True}}}
+    packages = [{"objectId": str(i), "type": "Software", "displayName": f"pkg-{i}",
+                 "data": {"name": f"pkg-{i}", "version": "1", "ports": {"hasItems": i % 10 == 0},
+                          "files": {"hasItems": False}}} for i in range(120)]
+    expected = None
+    for workers, mode in [(4, "off"), (4, "linux"), (6, "linux"), (8, "linux")]:
+        waits, durations = [], []
+
+        def request(value, waits=waits, durations=durations):
+            queued = perf_counter()
+            with mpvm_capacity.permit("https://benchmark.invalid"):
+                started = perf_counter()
+                waits.append(1000 * (started - queued))
+                sleep(0.028)
+                durations.append(1000 * (perf_counter() - started))
+            return value
+
+        def collection(_t, _kind, _id, name, _point, *, limit, offset, full):
+            assert full
+            items = packages if name == "software" else [443] if name == "ports" and int(_id) % 10 == 0 else []
+            return request({"items": items[offset:offset+limit], "count": len(items)})
+
+        client = SimpleNamespace(
+            get_asset_metadata=lambda *_: request({"properties": []}),
+            get_asset_tree_node=lambda _t, _kind, key, _point: request(packages[int(key)]),
+            get_asset_tree_collection=collection, session=SimpleNamespace(close=lambda: None),
+        )
+        resources = AssetResources(semaphore=BoundedSemaphore(20), client_factory=lambda _, client=client: client,
+                                   empty_collections=mode)
+        monkeypatch.setattr(builder, "resources", lambda resources=resources: resources)
+        executor = builder.AssetCardRequestExecutor(auth=None, token="", workers=workers)
+        stats = {"nodes": 0, "collections": 0, "metadata_requests": 0, "collection_requests": 0, "node_requests": 0}
+        warnings = []
+        source = AssetTreeSource(resources, None, executor, "", "https://benchmark.invalid", "point",
+                                 False, 40, None, stats, warnings.append)
+        nodes, collections, rows = [], [], []
+        start, cpu = perf_counter(), process_time()
+        try:
+            traverse_tree(source, root, "h", 5, nodes, collections, rows)
+        finally:
+            executor.close()
+        elapsed, used = perf_counter() - start, process_time() - cpu
+        card = {"asset_id": "h", "root": root, "nodes": nodes, "collections": collections, "table_rows": rows}
+        result = (card, source.metadata_cache, build_asset_card_search_rows(card))
+        if expected is None:
+            expected = result
+        assert result == expected and not warnings
+        assert executor.discovered == executor.completed == len(durations)
+        assert len(durations) + stats.get("empty_collections_skipped", 0) == 365
+        assert executor.peak_active <= workers
+        print("TREE", workers, mode, "calls", len(durations), "elapsed", round(elapsed, 3), "cpu", round(used, 3),
+              "mean_ms", round(sum(durations)/len(durations), 2), "p95_ms", round(sorted(durations)[ceil(.95*len(durations))-1], 2),
+              "permit_ms", round(sum(waits)/len(waits), 2), "shape", len(nodes), len(collections), len(rows))
 
 
 @pytest.mark.parametrize("slots, workers", [(1, 4), (1, 6), (1, 8), (2, 4), (2, 6)])

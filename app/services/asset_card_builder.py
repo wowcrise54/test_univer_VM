@@ -4,7 +4,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime
@@ -188,14 +188,23 @@ class AssetCardRequestExecutor:
         *,
         count_progress: bool = True,
     ) -> list[tuple[Any | None, Exception | None]]:
+        results: list[tuple[Any | None, Exception | None]] = [(None, None)] * len(operations)
+        for index, value, error in self.iter_labeled_settled(operations, count_progress=count_progress):
+            results[index] = (value, error)
+        return results
+
+    def iter_labeled_settled(
+        self,
+        operations: list[tuple[str, Callable[..., Any]]],
+        *,
+        count_progress: bool = True,
+    ) -> Iterator[tuple[int, Any, Exception | None]]:
+        """Yield completions so the caller can append pages and children before refill."""
         if not operations:
-            return []
+            return
         if self.cancel_event.is_set():
             raise AssetCardBuildCancelled("Asset card build was cancelled.")
 
-        # Refill one slot per completion. Callers zip results with the original
-        # specs, so completion order must never determine the destination.
-        results: list[tuple[Any | None, Exception | None]] = [(None, None)] * len(operations)
         completed: SimpleQueue[Future[Any]] = SimpleQueue()
         pending: dict[Future[Any], int] = {}
 
@@ -212,17 +221,18 @@ class AssetCardRequestExecutor:
             future = completed.get()
             index = pending.pop(future)
             try:
-                results[index] = (future.result(), None)
+                value = future.result()
             except AssetCardBuildCancelled:
                 raise
             except Exception as exc:
-                results[index] = (None, exc)
-            if next_index < len(operations):
+                yield index, None, exc
+            else:
+                yield index, value, None
+            while next_index < len(operations) and len(pending) < self.worker_count:
                 if self.cancel_event.is_set():
                     raise AssetCardBuildCancelled("Asset card build was cancelled.")
                 schedule(next_index)
                 next_index += 1
-        return results
 
     def telemetry(self) -> dict[str, Any]:
         with self._progress_lock, self._telemetry_lock:

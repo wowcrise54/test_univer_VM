@@ -53,6 +53,11 @@ def bind_ports(runtime: Application) -> ports.Bindings:
             lock=runtime.CONTAINER.asset_metadata_cache_lock,
             ttl=runtime.ASSET_METADATA_TTL_SECONDS,
             client_factory=runtime.CONTAINER.client_factory,
+            empty_collections=runtime.SETTINGS.asset_card_empty_collections,
+            verify_percent=runtime.SETTINGS.asset_card_verify_percent,
+            full_node_types=frozenset(
+                name.strip() for name in runtime.SETTINGS.asset_card_full_node_types.split(",") if name.strip()
+            ),
         ),
         ports.ApiAssetCardsPorts: lambda: ports.ApiAssetCardsPorts(
             build_asset_card=asset_card_builder.build_asset_card,

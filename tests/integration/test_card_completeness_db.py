@@ -46,6 +46,35 @@ def process():
     )
 
 
+def test_false_empty_sample_blocks_removal_and_preserves_archive(remote, monkeypatch):
+    from app.modules.assets.source import AssetTreeSource
+
+    original = db.upsert_asset_card({"asset_id": "asset-1", "display_name": "archived"})
+    remote.get_asset_tree_root.return_value["data"] = {
+        "osName": "Linux", "files": {"hasItems": False}, "ports": {"hasItems": False},
+    }
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda self, key: key.endswith("|files"))
+    process()
+    remote.get_asset_tree_collection.assert_called_once()
+    remote.remove_assets.assert_not_called()
+    assert db.get_asset_card_summary("asset-1")["last_seen"] == original["last_seen"]
+
+
+def test_false_empty_hint_is_saved_without_http(remote, monkeypatch):
+    from app.modules.assets.source import AssetTreeSource
+
+    remote.get_asset_tree_root.return_value["data"] = {"osName": "Linux", "files": {"hasItems": False}}
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda *_: False)
+    process()
+    remote.get_asset_tree_collection.assert_not_called()
+    result = db.get_asset_card("asset-1")
+    assert result["stats"]["complete"] is True
+    assert result["stats"]["empty_collections_skipped"] == 1
+    assert result["collections"][0]["items"] == []
+    assert result["collections"][0]["parent_object_id"] == "asset-1"
+    remote.remove_assets.assert_called_once_with("test", ["asset-1"])
+
+
 @pytest.mark.parametrize("empty", ["HostOSVulnerabilities", "HostSoftVulnerabilities", "both"])
 def test_widget_204_requires_all_header_findings_saved(remote, empty):
     remote.get_asset_vulnerabilities_header.return_value = {"osSoftVulnerabilitiesCount": 0 if empty == "both" else 2}

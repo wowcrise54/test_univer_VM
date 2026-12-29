@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,7 +37,10 @@ class Settings(BaseSettings):
     # Keep aggregate MP VM concurrency below the remote connection-pool default
     # (25), including when several asset-card builds run concurrently.
     background_request_limit: int = 12
-    asset_card_request_workers: int = 4
+    asset_card_request_workers: int = 6
+    asset_card_empty_collections: Literal["off", "linux", "all"] = "linux"
+    asset_card_verify_percent: int = Field(default=1, ge=1, le=100)
+    asset_card_full_node_types: str = ""
     scan_card_build_slots: int = Field(default=2, ge=1, le=2)
     asset_card_reuse_sections: bool = True
     asset_card_refresh_workers: int = 10

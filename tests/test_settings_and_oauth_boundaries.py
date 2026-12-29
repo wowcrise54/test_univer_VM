@@ -6,8 +6,23 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import Settings, get_settings
+from app.core.limits import ExecutionLimits
 from app.domain.errors import DomainError
 from app.mpvm.auth import resolve_access_token
+
+
+def test_card_tree_defaults_and_verification_bounds(monkeypatch):
+    for field in ("REQUEST_WORKERS", "EMPTY_COLLECTIONS", "VERIFY_PERCENT", "FULL_NODE_TYPES"):
+        monkeypatch.delenv(f"MPVM_ASSET_CARD_{field}", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.asset_card_request_workers == 6
+    assert settings.asset_card_empty_collections == "linux"
+    assert settings.asset_card_verify_percent == 1 and not settings.asset_card_full_node_types
+    for percentage in (0, 101):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, asset_card_verify_percent=percentage)
+    monkeypatch.setenv("MPVM_ASSET_CARD_REQUEST_WORKERS", "12")
+    assert ExecutionLimits.from_settings(Settings(_env_file=None, background_request_limit=20)).card_requests == 8
 
 
 @pytest.mark.parametrize("value", [0, -1, 59])

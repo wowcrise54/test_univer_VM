@@ -2,7 +2,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from os import getenv
-from threading import Event, Thread
+from threading import Lock, Thread
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -32,13 +32,38 @@ def origin(url: str) -> str:
     return f"{parsed.scheme}://{host}:{port}"
 
 
-def _renew(token: UUID, done: Event) -> None:
-    while not done.wait(25):
-        try:
-            if not store.extend(token):
+_RENEW_SECONDS = 25
+_leases: dict[UUID, float] = {}
+_lock = Lock()
+_worker: Thread | None = None
+
+
+def _renew() -> None:
+    global _worker
+    while True:
+        sleep(_RENEW_SECONDS)
+        with _lock:
+            if not _leases:
+                _worker = None
                 return
+            now = monotonic()
+            due = [token for token, deadline in _leases.items() if deadline <= now]
+            for token in due:
+                _leases[token] = now + _RENEW_SECONDS
+        try:
+            if due:
+                store.extend(due)
         except Exception:
             log_exception("runtime", "mpvm.permit.renew_failed")
+
+
+def _track(token: UUID) -> None:
+    global _worker
+    with _lock:
+        _leases[token] = monotonic() + _RENEW_SECONDS
+        if _worker is None or not _worker.is_alive():
+            _worker = Thread(target=_renew, daemon=True, name="mpvm-permit")
+            _worker.start()
 
 
 def feedback(response: requests.Response, elapsed: float) -> int:
@@ -55,7 +80,6 @@ def permit(url: str) -> Iterator[list[requests.Response]]:
     token = uuid4()
     waiting = monotonic()
     deadline = waiting + WAIT_SECONDS
-    done = Event()
     outcome = 0
     responses: list[requests.Response] = []
     try:
@@ -65,7 +89,7 @@ def permit(url: str) -> Iterator[list[requests.Response]]:
                 raise requests.Timeout("MP VM request queue timeout")
             sleep(delay)
             delay = min(0.5, delay * 1.5)
-        Thread(target=_renew, args=(token, done), daemon=True, name="mpvm-permit").start()
+        _track(token)
         started = monotonic()
         observe("admission", started - waiting)
         try:
@@ -79,7 +103,8 @@ def permit(url: str) -> Iterator[list[requests.Response]]:
         finally:
             observe("request", monotonic() - started)
     finally:
-        done.set()
+        with _lock:
+            _leases.pop(token, None)
         try:
             store.release(endpoint, token, CEILING, outcome)
         except Exception:
