@@ -17,7 +17,9 @@ def test_card_tree_defaults_and_verification_bounds(monkeypatch):
     settings = Settings(_env_file=None)
     assert settings.asset_card_request_workers == 6
     assert settings.asset_card_empty_collections == "linux"
-    assert settings.asset_card_verify_percent == 1 and not settings.asset_card_full_node_types
+    assert settings.asset_card_verify_percent == 1 and settings.asset_card_full_node_types == "auto"
+    monkeypatch.setenv("MPVM_ASSET_CARD_FULL_NODE_TYPES", "")
+    assert Settings(_env_file=None).asset_card_full_node_types == ""
     for percentage in (0, 101):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, asset_card_verify_percent=percentage)

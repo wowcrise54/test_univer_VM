@@ -260,11 +260,104 @@ def test_full_item_comparison_does_not_hide_nested_references(monkeypatch, trust
     root = {"type": "Host", "objectId": "h", "data": {"packages": {"hasItems": True}}}
     traverse_tree(adapter, root, "h", 4, [], [], [])
     assert ("nested" in calls) == different
-    assert ("b" in calls) != trusted
+    assert ("b" in calls) == (not trusted or different)
     assert bool(warnings) == (trusted and different)
     checks = adapter.stats["full_node_checks"]["Package"]
     assert checks["different"] == int(different)
     assert checks.get("different_links", 0) == checks.get("missing_properties", 0) == int(different)
+    assert checks["reused"] == int(trusted and not different)
+
+
+@pytest.mark.parametrize("mode,late_mismatch,expected", [
+    ("auto", False, ["a", "c"]), ("auto", True, ["a", "c", "d"]),
+    ("off", False, list("abcd")), ("", False, list("abcd")),
+])
+def test_full_page_reuse_keeps_children_and_checks_each_page(monkeypatch, mode, late_mismatch, expected):
+    packages = [{"type": "Package", "objectId": key, "data": {
+        "version": key, "files": {"hasItems": True}, "owner": {"type": "User", "objectId": "u"},
+    }} for key in "abcd"]
+    calls = []
+
+    def collection(_t, _kind, obj, name, _point, *, full, offset, limit):
+        assert full
+        items = packages if name == "packages" else [obj]
+        return {"items": items[offset:offset + limit], "count": len(items)}
+
+    def node(_t, kind, obj, _point):
+        calls.append(obj)
+        if kind == "User":
+            return {"type": kind, "objectId": obj, "data": {}}
+        if late_mismatch and obj == "c":
+            return {**packages[2], "displayName": "additional configuration"}
+        return next(dict(item) for item in packages if item["objectId"] == obj)
+
+    def metadata(_t, kind):
+        return {"properties": [{"name": "version"}, {"name": "owner"}, {"name": "files", "isCollection": True}]
+                if kind == "Package" else []}
+
+    client = SimpleNamespace(get_asset_tree_collection=collection, get_asset_tree_node=node, get_asset_metadata=metadata)
+    adapter, warnings = source(client, resources=AssetResources(full_node_types=frozenset(mode.split())))
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda *_: False)
+    nodes, collections, rows = [], [], []
+    root = {"type": "Host", "objectId": "h", "data": {"packages": {"hasItems": True}}}
+    traverse_tree(adapter, root, "h", 4, nodes, collections, rows)
+    assert warnings == (["node asset.packages[2]: full collection item differs after reuse"] if late_mismatch else [])
+    assert calls == [*expected, "u"]
+    assert len(nodes) == 5 and len(collections) == 5
+    assert [item["node"]["data"] for item in collections[0]["items"]] == [p["data"] for p in packages]
+    if late_mismatch:
+        assert collections[0]["items"][2]["node"]["displayName"] == "additional configuration"
+    assert [r["value"] for r in rows if r["path"].endswith(".version")] == list("abcd")
+    assert adapter.stats["full_node_checks"]["Package"]["reused"] == 4 - len(expected)
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "unknown", "schema", "truncated", "more", "shape", "sample", "mismatch", "error", "wrong_type", "short",
+])
+def test_auto_full_items_fall_back_to_node_reads(monkeypatch, case):
+    items = [{"type": "Package", "objectId": key, "data": {"name": key, "version": "1"}} for key in "abc"]
+    actual = {item["objectId"]: {**item, "data": dict(item["data"])} for item in items}
+    properties = [{"name": "name"}, {"name": "version"}]
+    if case == "missing":
+        for item in items:
+            del item["data"]["version"]
+    elif case == "unknown":
+        properties = []
+    elif case == "schema":
+        properties.append({"name": "links", "isCollection": True})
+    elif case in ("truncated", "more"):
+        items[1]["truncated" if case == "truncated" else "hasMore"] = True
+    elif case == "shape":
+        items[1]["data"]["version"] = {"hasItems": False}
+    elif case == "mismatch":
+        actual["c"]["data"]["version"] = "2"
+    elif case == "wrong_type":
+        actual["a"]["type"] = "Other"
+    elif case == "short":
+        actual["a"]["truncated"] = True
+    calls = []
+
+    def node(_t, _kind, obj, _point):
+        calls.append(obj)
+        if case == "error" and obj == "a":
+            raise RuntimeError("interrupted")
+        return actual[obj]
+
+    client = SimpleNamespace(get_asset_metadata=lambda *_: {"properties": properties}, get_asset_tree_node=node,
+                             get_asset_tree_collection=lambda *_a, **_kw: {"items": items, "count": 3})
+    adapter, warnings = source(client)
+    adapter.limit_per_collection = 3
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda _, key: case == "sample" or (
+        case == "mismatch" and key.endswith("|c")
+    ))
+    nodes = []
+    root = {"type": "Host", "objectId": "h", "data": {"packages": {"hasItems": True}}}
+    traverse_tree(adapter, root, "h", 4, nodes, [], [])
+    assert bool(warnings) == (case in {"error", "wrong_type", "short"})
+    assert sorted(calls) == (["a", "b"] if case in ("truncated", "more", "shape") else list("abc"))
+    assert {n["object_id"]: n["data"] for n in nodes} == {
+        key: item["data"] for key, item in actual.items() if case != "error" or key != "a"
+    }
 
 
 def test_false_hint_with_count_is_verified_even_outside_sample(monkeypatch):

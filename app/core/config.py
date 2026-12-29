@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     asset_card_request_workers: int = 6
     asset_card_empty_collections: Literal["off", "linux", "all"] = "linux"
     asset_card_verify_percent: int = Field(default=1, ge=1, le=100)
-    asset_card_full_node_types: str = ""
+    asset_card_full_node_types: str = "auto"
     scan_card_build_slots: int = Field(default=2, ge=1, le=2)
     asset_card_reuse_sections: bool = True
     asset_card_refresh_workers: int = 10

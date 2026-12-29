@@ -46,6 +46,35 @@ def process():
     )
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_full_page_reuse_preserves_archive_on_conflicting_duplicate(remote, monkeypatch, conflict):
+    from app.modules.assets.source import AssetTreeSource
+
+    original = db.upsert_asset_card({"asset_id": "asset-1", "display_name": "archived"})
+    items = [{"type": "File", "objectId": obj, "data": {"name": obj}} for obj in "ab"]
+    items.append({**items[1], "data": {"name": "changed" if conflict else "b"}})
+    remote.get_asset_tree_collection.return_value = {"items": items, "count": len(items)}
+    remote.get_asset_tree_node.side_effect = lambda _t, kind, obj, _p: {
+        "type": kind, "objectId": obj, "data": {"name": obj},
+    }
+    remote.get_asset_metadata.side_effect = lambda _t, kind: {
+        "properties": [{"name": "name"}] if kind == "File" else [{"name": "files", "isCollection": True}],
+    }
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda *_: False)
+    process()
+    remote.get_asset_tree_node.assert_called_once_with("test", "File", "a", "timeline")
+    if conflict:
+        remote.remove_assets.assert_not_called()
+        assert db.get_asset_card_summary("asset-1")["last_seen"] == original["last_seen"]
+    else:
+        result = db.get_asset_card("asset-1")
+        assert result["stats"]["complete"] is True
+        assert result["stats"]["full_node_checks"]["File"]["reused"] == 1
+        assert [node["data"]["name"] for node in result["nodes"]] == ["a", "b"]
+        assert [item["node"]["data"]["name"] for item in result["collections"][0]["items"]] == list("abb")
+        remote.remove_assets.assert_called_once_with("test", ["asset-1"])
+
+
 def test_false_empty_sample_blocks_removal_and_preserves_archive(remote, monkeypatch):
     from app.modules.assets.source import AssetTreeSource
 

@@ -17,4 +17,4 @@ class AssetResources:
     client_factory: Callable[..., Any] | None = None
     empty_collections: str = "linux"
     verify_percent: int = 1
-    full_node_types: frozenset[str] = frozenset()
+    full_node_types: frozenset[str] = frozenset({"auto"})

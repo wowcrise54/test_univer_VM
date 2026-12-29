@@ -33,7 +33,8 @@ def test_tree_requests(test_db, monkeypatch):
                  "data": {"name": f"pkg-{i}", "version": "1", "ports": {"hasItems": i % 10 == 0},
                           "files": {"hasItems": False}}} for i in range(120)]
     expected = None
-    for workers, mode in [(4, "off"), (4, "linux"), (6, "linux"), (8, "linux")]:
+    for workers, mode, reuse in [(4, "off", False), (4, "linux", False), (6, "linux", False),
+                                 (8, "linux", False), (6, "linux", True)]:
         waits, durations = [], []
 
         def request(value, waits=waits, durations=durations):
@@ -50,13 +51,18 @@ def test_tree_requests(test_db, monkeypatch):
             items = packages if name == "software" else [443] if name == "ports" and int(_id) % 10 == 0 else []
             return request({"items": items[offset:offset+limit], "count": len(items)})
 
+        def metadata(_t, kind):
+            props = [{"name": "name"}, {"name": "version"}, {"name": "ports", "isCollection": True},
+                     {"name": "files", "isCollection": True}]
+            return request({"properties": props if kind == "Software" else []})
+
         client = SimpleNamespace(
-            get_asset_metadata=lambda *_: request({"properties": []}),
-            get_asset_tree_node=lambda _t, _kind, key, _point: request(packages[int(key)]),
+            get_asset_metadata=metadata,
+            get_asset_tree_node=lambda _t, _kind, key, _point: request(dict(packages[int(key)])),
             get_asset_tree_collection=collection, session=SimpleNamespace(close=lambda: None),
         )
         resources = AssetResources(semaphore=BoundedSemaphore(20), client_factory=lambda _, client=client: client,
-                                   empty_collections=mode)
+                                   empty_collections=mode, full_node_types=frozenset({"auto"}) if reuse else frozenset())
         monkeypatch.setattr(builder, "resources", lambda resources=resources: resources)
         executor = builder.AssetCardRequestExecutor(auth=None, token="", workers=workers)
         stats = {"nodes": 0, "collections": 0, "metadata_requests": 0, "collection_requests": 0, "node_requests": 0}
@@ -76,9 +82,14 @@ def test_tree_requests(test_db, monkeypatch):
             expected = result
         assert result == expected and not warnings
         assert executor.discovered == executor.completed == len(durations)
-        assert len(durations) + stats.get("empty_collections_skipped", 0) == 365
+        checks = stats["full_node_checks"]["Software"]
+        assert checks["compared"] == stats["node_requests"] == executor.request_counts["tree_node"]
+        assert checks["compared"] + checks["reused"] == len(packages) and not checks["different"]
+        assert checks["reused"] >= 110 if reuse else checks["reused"] == 0
+        assert len(durations) + stats.get("empty_collections_skipped", 0) + checks["reused"] == 365
         assert executor.peak_active <= workers
-        print("TREE", workers, mode, "calls", len(durations), "elapsed", round(elapsed, 3), "cpu", round(used, 3),
+        print("TREE", workers, mode, "node_calls", stats["node_requests"], "reused", checks["reused"],
+              "calls", len(durations), "elapsed", round(elapsed, 3), "cpu", round(used, 3),
               "mean_ms", round(sum(durations)/len(durations), 2), "p95_ms", round(sorted(durations)[ceil(.95*len(durations))-1], 2),
               "permit_ms", round(sum(waits)/len(waits), 2), "shape", len(nodes), len(collections), len(rows))
 
