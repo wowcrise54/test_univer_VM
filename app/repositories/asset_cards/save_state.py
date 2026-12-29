@@ -24,6 +24,16 @@ def signature(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def _document(card: Row, key: str) -> str:
+    from .cards import RAW_KEYS, strip_asset_card_raw
+
+    payload: object = card.get(key) or ({} if key == "vulnerabilities" else [])
+    document = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    if any(f'"{name}":' in document for name in RAW_KEYS):
+        return json.dumps(strip_asset_card_raw(payload), ensure_ascii=False, sort_keys=True)
+    return document
+
+
 _OUTPUTS = {
     "nodes": ("nodes",), "collections": ("collections", "items"), "table_rows": ("table_rows",),
     "vulnerabilities": ("groups", "vulnerabilities"), "search": ("search", "catalog"),
@@ -56,6 +66,7 @@ class SaveState:
     previous_seen: str | None = None
     previous: Row = field(default_factory=dict)
     current: Row = field(default_factory=dict)
+    expected_counts: Row = field(default_factory=dict)
     counts: Row = field(default_factory=dict)
     documents: dict[str, str] = field(default_factory=dict)
     reasons: dict[str, str] = field(default_factory=dict)
@@ -97,22 +108,36 @@ class SaveState:
         if not state:
             return
         self.previous = state["signatures"]
+        self.expected_counts = state["sizes"]
         self.initial_reason = "invalidated"
         self.mark("load_marker")
-        self.counts = sizes(conn, self.asset_id)
-        self.mark("counts_before")
-        for key, actual in self.counts.items():
-            if state["sizes"].get(key) != actual:
-                section = {"items": "collections", "groups": "vulnerabilities", "catalog": "search"}.get(key, key)
-                self.previous.pop(section, None)
-                self.reasons[section] = f"count_mismatch:{key}"
         if card["software_inventory_updated_at"] is None:
             self.previous.pop("inventory", None)
             self.reasons["inventory"] = "missing_timestamp"
 
-    def inputs(self, card: Row, root: Row, data: Row) -> set[str]:
-        from .cards import RAW_KEYS, strip_asset_card_raw
+    def verify_reuse(self, conn: Connection[Row], card: Row) -> None:
+        # Changed documents are always written and counted after the merge.
+        # Search and inventory may still be reused after a source edit, so
+        # validate both when their output markers are available.
+        candidates = set(_OUTPUTS).intersection(self.previous) - self.written
+        if "vulnerabilities" not in candidates:
+            candidates.discard("links")
+        if not candidates:
+            return
+        self.counts = sizes(conn, self.asset_id, candidates)
+        self.mark("counts_before")
+        for section in candidates:
+            for key in _OUTPUTS[section]:
+                if self.expected_counts.get(key) == self.counts[key]:
+                    continue
+                self.previous.pop(section, None)
+                self.reasons[section] = f"count_mismatch:{key}"
+                if section in SECTIONS:
+                    self.documents[section] = _document(card, section)
+                    self.written.add(section)
+                break
 
+    def inputs(self, card: Row, root: Row, data: Row) -> None:
         self.current["inventory_version"] = INVENTORY_VERSION
         if self.changed("inventory_version"):
             self.previous.pop("inventory", None)
@@ -120,11 +145,7 @@ class SaveState:
         # other persisted fields remain significant. Reuse the serialized
         # document on a miss, without a second full traversal on a hit.
         for key in SECTIONS:
-            payload: object = card.get(key) or ({} if key == "vulnerabilities" else [])
-            document = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-            if any(f'"{name}":' in document for name in RAW_KEYS):
-                payload = strip_asset_card_raw(payload)
-                document = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            document = _document(card, key)
             digest = hashlib.sha256(document.encode())
             if key == "vulnerabilities":
                 digest.update(json.dumps((card.get("stats") or {}).get("complete")).encode())
@@ -161,7 +182,6 @@ class SaveState:
             (card.get("stats") or {}).get("complete"),
         ))
         self.written.update(self.documents)
-        return set(self.documents)
 
     def changed(self, key: str) -> bool:
         return key not in self.previous or self.previous[key] != self.current.get(key)

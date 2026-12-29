@@ -411,29 +411,40 @@ def _match_rebound_findings(cur: psycopg.Cursor[Any], asset_id: str, prior: str,
     # Keep package, version, status and every other persisted attribute.
     # Ignore an object reference only when it points to the host or group
     # itself. A different component is not proof of the same occurrence.
+    # Keep a derived description distinct from a missing one. Normalize
+    # only the comparison key, never the incoming JSON or persisted columns.
     cur.execute("""
-        WITH candidates AS (
+        WITH candidates AS MATERIALIZED (
             SELECT false AS incoming, f.id AS old_id, NULL::tid AS new_row, f.group_id,
-                   f.vulnerability_id, f.vulnerability_json, f.object_id, %s::text AS remote
+                   f.vulnerability_id, f.vulnerability_json::jsonb AS doc, f.object_id, f.description_key,
+                   %s::text AS remote
             FROM asset_card_vulnerabilities f
             WHERE f.asset_id = %s AND f.vulnerability_instance_id IS NOT NULL AND f.vulnerability_id IS NOT NULL
               AND NOT EXISTS (SELECT FROM pg_temp.incoming_findings i WHERE i.id = f.id)
             UNION ALL
-            SELECT true, NULL, i.ctid, i.group_id, i.vulnerability_id, i.vulnerability_json, i.object_id, %s::text
+            SELECT true, NULL, i.ctid, i.group_id, i.vulnerability_id, i.vulnerability_json::jsonb,
+                   i.object_id, i.description_key, %s::text
             FROM pg_temp.incoming_findings i
             WHERE i.id IS NULL AND i.vulnerability_instance_id IS NOT NULL AND i.vulnerability_id IS NOT NULL
-        ), pairs AS (
-            SELECT min(old_id) AS old_id, min(new_row) AS new_row
+        ), keyed AS (
+            SELECT c.*, g.source_type, g.collection_type, g.name, g.collection_id,
+                   CASE WHEN c.object_id=c.remote THEN 'host'
+                        WHEN c.object_id=g.collection_id THEN 'group' ELSE 'component' END AS reference,
+                   (c.object_id IN (c.remote, g.collection_id)
+                    AND c.description_key = c.vulnerability_id || '_' || c.object_id
+                    AND c.doc->>'description_key' = c.description_key) IS TRUE AS derived
             FROM candidates c JOIN asset_card_vulnerability_groups g ON g.id=c.group_id
             WHERE g.asset_id=%s AND g.source_type IN ('os','software')
               AND NOT EXISTS (SELECT FROM pg_temp.incoming_groups i WHERE i.id=g.id)
-            GROUP BY c.vulnerability_id, g.source_type, g.collection_type, g.name,
-                     CASE WHEN nullif(trim(g.name),'') IS NULL THEN g.collection_id END,
-                     CASE WHEN c.object_id=c.remote THEN 'host'
-                          WHEN c.object_id=g.collection_id THEN 'group' ELSE 'component' END,
-                     CASE WHEN c.object_id IN (c.remote, g.collection_id)
-                          THEN c.vulnerability_json::jsonb - 'vulnerability_instance_id' - 'object_id'
-                          ELSE c.vulnerability_json::jsonb - 'vulnerability_instance_id' END
+        ), pairs AS (
+            SELECT min(old_id) AS old_id, min(new_row) AS new_row
+            FROM keyed
+            GROUP BY vulnerability_id, source_type, collection_type, name,
+                     CASE WHEN nullif(trim(name),'') IS NULL THEN collection_id END,
+                     reference, derived,
+                     CASE WHEN derived THEN doc - ARRAY['vulnerability_instance_id','object_id','description_key']
+                          WHEN reference <> 'component' THEN doc - ARRAY['vulnerability_instance_id','object_id']
+                          ELSE doc - 'vulnerability_instance_id' END
             HAVING count(*) = 2 AND count(*) FILTER (WHERE incoming) = 1
         )
         UPDATE pg_temp.incoming_findings i SET id=p.old_id FROM pairs p WHERE i.ctid=p.new_row

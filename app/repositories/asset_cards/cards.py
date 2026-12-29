@@ -141,10 +141,12 @@ def _save_card(card: dict[str, Any], cancel_event: Event | None) -> tuple[dict[s
         guard.ensure_writable(conn, [remote_asset_id, asset_id])
         state.asset_id = asset_id
         state.load(conn)
-        dirty = state.inputs(card, root, data)
-        current = datetime.now(UTC).isoformat(timespec="microseconds")
+        state.inputs(card, root, data)
         state.mark("check_inputs")
+        state.verify_reuse(conn, card)
+        current = datetime.now(UTC).isoformat(timespec="microseconds")
         documents = state.documents
+        dirty = set(documents)
         row = conn.execute(
             """
             INSERT INTO asset_cards (

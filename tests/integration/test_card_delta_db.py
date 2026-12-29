@@ -66,6 +66,7 @@ def test_normalized_documents_and_selective_counts(test_db, monkeypatch):
     assert "build_search" not in result["stats"]["save_stages_ms"]
     repeat["table_rows"].reverse()
     db.upsert_asset_card(repeat)
+    assert "table_rows" not in spy.call_args_list[-2].args[-1]
     assert spy.call_args.args[-1] == {"table_rows"}
     with db.connect() as conn:
         assert [r["value_text"] for r in conn.execute(
@@ -76,29 +77,58 @@ def test_normalized_documents_and_selective_counts(test_db, monkeypatch):
         )
 
 
-def test_recreated_host_retains_unique_finding_and_updates_search_and_link(test_db):
+def test_counts_skip_changed_findings_but_repair_missing_unchanged_rows(test_db, monkeypatch):
+    card = sample()
+    db.upsert_asset_card(card)
+    spy = Mock(wraps=save_state.sizes)
+    monkeypatch.setattr(save_state, "sizes", spy)
+    card["vulnerabilities"]["sources"][0]["groups"][0]["items"][0]["status"] = "active"
+    db.upsert_asset_card(card)
+    before, after = spy.call_args_list
+    assert before.args[-1] == {"nodes", "collections", "table_rows", "search", "inventory"}
+    assert after.args[-1] == {"vulnerabilities", "links"}
+    with db.connect() as conn:
+        conn.execute("DELETE FROM asset_card_vulnerabilities WHERE asset_id='delta-a'")
+    saved = db.upsert_asset_card(card)
+    assert saved["stats"]["section_decisions"]["vulnerabilities"] == "count_mismatch:vulnerabilities"
+    assert saved["stats"]["finding_changes"]["inserted"] == 1
+    with db.connect() as conn:
+        assert conn.execute("SELECT sizes FROM asset_card_save_state").fetchone()["sizes"] == save_state.sizes(
+            conn, "delta-a"
+        )
+    assert set(db.upsert_asset_card(card)["stats"]["section_decisions"].values()) == {"reused"}
+
+
+@pytest.mark.parametrize("source,reference", [("os", "host"), ("software", "host"), ("software", "group")])
+def test_recreated_host_retains_unique_finding_and_updates_search_and_link(test_db, source, reference):
     with db.connect() as conn:
         conn.execute("""INSERT INTO vulnerability_passports(internal_id,name,first_seen,last_seen)
                         VALUES ('P-1','demo','1','1')""")
     card = sample()
-    group = card["vulnerabilities"]["sources"][0]["groups"][0]
+    section = card["vulnerabilities"]["sources"][0]
+    section.update(source=source, collection_type="HostSoftVulnerabilities" if source == "software" else "HostOSVulnerabilities")
+    group = section["groups"][0]
     for remote in ("delta-a", "delta-b", "delta-c"):
         card["asset_id"] = card["root"]["objectId"] = card["stats"]["remote_asset_id"] = remote
         card["nodes"][0]["object_id"] = remote
         card["collections"][0]["parent_object_id"] = remote
         group["collection_id"] = f"group-{remote}"
-        group["items"][0].update(vulnerability_instance_id=f"instance-{remote}", object_id=remote)
+        obj = remote if reference == "host" else group["collection_id"]
+        description = f"P-1_{obj}" if source == "software" else "static-description"
+        group["items"][0].update(vulnerability_instance_id=f"instance-{remote}", object_id=obj,
+                                 description_key=description, package_name="lib", package_version="1")
         saved = db.upsert_asset_card(card)
         assert saved["asset_id"] == "delta-a"
         stats = saved["stats"]
         with db.connect() as conn:
             row = conn.execute("""SELECT f.id, f.vulnerability_json, f.vulnerability_instance_id,
-                                  f.object_id, l.passport_internal_id, l.linked_at
+                                  f.object_id, f.description_key, l.passport_internal_id, l.linked_at
                                   FROM asset_card_vulnerabilities f
                                   JOIN effective_passport_links l ON l.asset_vulnerability_id=f.id""").fetchone()
             assert row["passport_internal_id"] == "P-1"
             assert row["linked_at"] == saved["last_seen"]
-            assert row["object_id"] == remote
+            assert row["object_id"] == obj
+            assert row["description_key"] == json.loads(row["vulnerability_json"])["description_key"] == description
             assert json.loads(row["vulnerability_json"])["vulnerability_instance_id"] == (
                 row["vulnerability_instance_id"]
             ) == f"instance-{remote}"
@@ -121,6 +151,35 @@ def test_recreated_host_retains_unique_finding_and_updates_search_and_link(test_
     db.upsert_asset_card(card)
     assert card["stats"]["section_decisions"]["search"] == "reused"
     assert "nodes" in card["stats"]["save_stages_ms"]
+
+
+@pytest.mark.parametrize("change", ["custom", "suffix", "missing", "component", "ambiguous", "status", "docker"])
+def test_description_key_is_not_a_blanket_exemption(test_db, change):
+    card = sample()
+    section = card["vulnerabilities"]["sources"][0]
+    section["source"] = "docker" if change == "docker" else "software"
+    group = section["groups"][0]
+    for remote in ("delta-a", "delta-b"):
+        card["asset_id"] = card["root"]["objectId"] = card["stats"]["remote_asset_id"] = remote
+        group["collection_id"] = f"group-{remote}"
+        obj = f"component-{remote}" if change == "component" else remote
+        item = {"vulnerability_id": "P-1", "object_id": obj, "vulnerability_instance_id": f"instance-{remote}",
+                "description_key": f"P-1_{obj}", "status": "active"}
+        if change == "custom":
+            item["description_key"] = f"other_{obj}"
+        if change == "suffix":
+            item["description_key"] += "_extra"
+        if change == "missing" and remote == "delta-b":
+            item.pop("description_key")
+        if change == "status" and remote == "delta-b":
+            item["status"] = "resolved"
+        group["items"] = [item]
+        if change == "ambiguous":
+            group["items"].append({**item, "vulnerability_instance_id": f"other-{remote}"})
+        saved = db.upsert_asset_card(card)
+    changes = saved["stats"]["finding_changes"]
+    assert changes["rebound_matches"] == 0
+    assert changes["removed"] == changes["inserted"] == len(group["items"])
 
 
 @pytest.mark.parametrize("change", ["ambiguous", "different_package", "different_object", "same_host", "no_key", "renamed"])

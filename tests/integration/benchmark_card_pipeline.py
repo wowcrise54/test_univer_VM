@@ -65,6 +65,8 @@ def test_repeat_save(test_db, name):
 
 def _snapshot(index, scan):
     remote = f"remote-{index}-{scan}"
+    group_id = f"group-{remote}"
+    obj = remote if index % 2 else group_id
     findings = 3825 if index < 10 else 3824
     rows = 25536 if index < 9 else 25533
     return {
@@ -78,10 +80,11 @@ def _snapshot(index, scan):
         }],
         "table_rows": [{"path": f"asset.files[{i}]", "value": str(i), "raw": scan} for i in range(rows)],
         "vulnerabilities": {
-            "sources": [{"source": "os", "collection_type": "os", "groups": [{
-                "collection_id": f"group-{remote}", "name": "Linux",
+            "sources": [{"source": "software", "collection_type": "HostSoftVulnerabilities", "groups": [{
+                "collection_id": group_id, "name": "Linux",
                 "items": [{
-                    "vulnerability_id": f"p-{i}", "vulnerability_instance_id": f"{remote}-{i}", "object_id": remote,
+                    "vulnerability_id": f"p-{i}", "vulnerability_instance_id": f"{remote}-{i}", "object_id": obj,
+                    "description_key": f"p-{i}_{obj}", "fixed_version": "2", "status": "active",
                     "cve_name": f"CVE-2025-{10000+i}", "package_name": "lib", "package_version": "1",
                 } for i in range(findings)],
             }]}],
@@ -114,5 +117,10 @@ def test_recreated_host(test_db, index):
     print("REBIND", index, len(old & new), len(new), round(elapsed, 3), repeat["stats"]["save_stages_ms"])
     assert len(new) == repeat["vulnerabilities"]["stats"]["findings"]
     assert old == new
+    assert repeat["stats"]["finding_changes"]["rebound_matches"] == len(new)
+    assert repeat["stats"]["finding_changes"]["removed"] == repeat["stats"]["finding_changes"]["inserted"] == 0
     assert "table_rows" in repeat["stats"]["skipped_sections"]
     assert repeat["stats"]["section_decisions"]["search"] == "remote_id_only"
+    unchanged = cards.upsert_asset_card(_snapshot(index, 2))["stats"]
+    assert set(unchanged["section_decisions"].values()) == {"reused"}
+    assert "counts_after" not in unchanged["save_stages_ms"]
