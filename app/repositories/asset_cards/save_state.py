@@ -34,6 +34,42 @@ def _document(card: Row, key: str) -> str:
     return document
 
 
+def _structure_content(section: str, document: str) -> str | None:
+    # Mask only references we can refresh in both the SQL columns and the JSON.
+    if '"object_id":' not in document and '"parent_object_id":' not in document:
+        return None
+    rows = json.loads(document)
+    if not isinstance(rows, list):
+        return None
+    field_name = "object_id" if section == "nodes" else "parent_object_id"
+    for row in rows:
+        path = row.get("path") if isinstance(row, dict) else None
+        if not isinstance(path, str) or not path or path != path.strip():
+            return None
+        ref = row.get(field_name)
+        if ref is not None:
+            if not isinstance(ref, str) or not ref or ref != ref.strip():
+                return None
+            row[field_name] = "*"
+        if section == "collections":
+            items = row.get("items", [])
+            if not isinstance(items, list):
+                return None
+            for item in items:
+                if not isinstance(item, dict) or item.get("object_id") is None:
+                    continue
+                obj = item["object_id"]
+                if not isinstance(obj, str) or not obj or obj != obj.strip():
+                    return None
+                node = item.get("node")
+                if isinstance(node, dict) and "objectId" in node:
+                    if node["objectId"] != obj:
+                        return None
+                    node["objectId"] = "*"
+                item["object_id"] = "*"
+    return signature(rows)
+
+
 _OUTPUTS = {
     "nodes": ("nodes",), "collections": ("collections", "items"), "table_rows": ("table_rows",),
     "vulnerabilities": ("groups", "vulnerabilities"), "search": ("search", "catalog"),
@@ -74,6 +110,7 @@ class SaveState:
     prior_remote: str | None = None
     initial_reason: str = "new_card"
     written: set[str] = field(default_factory=set)
+    references: set[str] = field(default_factory=set)
     stages: dict[str, float] = field(default_factory=dict)
     _start: float = field(default_factory=perf_counter)
 
@@ -119,7 +156,7 @@ class SaveState:
         # Changed documents are always written and counted after the merge.
         # Search and inventory may still be reused after a source edit, so
         # validate both when their output markers are available.
-        candidates = set(_OUTPUTS).intersection(self.previous) - self.written
+        candidates = (set(_OUTPUTS).intersection(self.previous) - self.written) | self.references
         if "vulnerabilities" not in candidates:
             candidates.discard("links")
         if not candidates:
@@ -132,6 +169,7 @@ class SaveState:
                     continue
                 self.previous.pop(section, None)
                 self.reasons[section] = f"count_mismatch:{key}"
+                self.references.discard(section)
                 if section in SECTIONS:
                     self.documents[section] = _document(card, section)
                     self.written.add(section)
@@ -159,6 +197,17 @@ class SaveState:
                     self.reasons.setdefault(key, self.initial_reason)
             else:
                 self.reasons[key] = "reused"
+            if key != "vulnerabilities":
+                content = key + "_content"
+                if not self.changed(key) and content in self.previous:
+                    self.current[content] = self.previous[content]
+                else:
+                    self.current[content] = _structure_content(key, document)
+                if (self.reasons[key] == "content_changed" and self.current[content] and not self.changed(content)
+                        and self.prior_remote and card.get("asset_id") and self.prior_remote != card["asset_id"]
+                        and (card.get("stats") or {}).get("complete") is True):
+                    self.references.add(key)
+                    self.reasons[key] = "references_only"
         self.mark("prepare_documents")
         # Search consumes the summary and root data, nodes and collections,
         # never table_rows, scan timestamps, stats or vulnerability payloads.

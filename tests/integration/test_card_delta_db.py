@@ -34,6 +34,92 @@ def events():
         return conn.execute("SELECT count(*) n FROM runtime_outbox WHERE topic='AssetInventoryUpdated'").fetchone()["n"]
 
 
+def structure(host):
+    child = f"{host}-package"
+    return {
+        "asset_id": host, "root": {"objectId": host, "data": {"fqdn": "worker.test"}},
+        "stats": {"complete": True, "remote_asset_id": host},
+        "nodes": [{"path": "asset.packages[0]", "object_id": child, "data": {"name": "lib"}}],
+        "collections": [{"path": "asset.packages", "name": "packages", "parent_object_id": host,
+                         "items": [{"path": "asset.packages[0]", "object_id": child, "data": {"name": "lib"},
+                                    "node": {"objectId": child, "data": {"version": "1"}}}]}],
+        "table_rows": [{"path": "same", "value": "host-a", "parent_object_id": host},
+                       {"path": "same", "value": None, "parent_object_id": child}],
+    }
+
+
+def test_recreated_host_updates_only_structure_references(test_db, monkeypatch):
+    from app.repositories.asset_cards import cache
+    from scripts.compare_card_snapshots import compare
+
+    def identities(conn):
+        return [conn.execute(f"SELECT id FROM asset_card_{table} ORDER BY id").fetchall()
+                for table in ("nodes", "collections", "collection_items", "table_rows")]
+
+    decisions = compare(structure("host-a"), structure("host-b"))["normalized_sections"]
+    assert all(decisions[k] == "references_only" for k in ("nodes", "collections", "table_rows"))
+    db.upsert_asset_card(structure("host-a"))
+    with db.connect() as conn:
+        original = identities(conn)
+    monkeypatch.setattr(cache, "_merge_structure", Mock(side_effect=AssertionError("full merge")))
+    for host in ("host-b", "host-c"):
+        card = structure(host)
+        saved = db.upsert_asset_card(card)
+        assert saved["asset_id"] == "host-a"
+        with db.connect() as conn:
+            assert identities(conn) == original
+            parent = conn.execute("SELECT * FROM asset_cards").fetchone()
+            loaded = cards.load_asset_card_structure(conn, "host-a")
+            for key in ("nodes", "collections", "table_rows"):
+                assert saved["stats"]["section_decisions"][key] == "references_only"
+                assert loaded[key] == json.loads(parent[key + "_json"]) == card[key]
+            assert conn.execute("""SELECT 1 FROM asset_card_collections c JOIN asset_cards a USING(asset_id)
+                                   WHERE c.parent_object_id=a.root_json::jsonb->>'objectId'""").fetchone()
+            for table in ("nodes", "collection_items"):
+                assert conn.execute(f"SELECT object_id FROM asset_card_{table}").fetchone()["object_id"] == host + "-package"
+            assert [r["parent_object_id"] for r in conn.execute(
+                "SELECT parent_object_id FROM asset_card_table_rows ORDER BY row_order"
+            )] == [host, host + "-package"]
+        repeat = db.upsert_asset_card(structure(host))
+        assert set(repeat["stats"]["section_decisions"].values()) == {"reused"}
+
+
+def test_real_structure_changes_and_invalidated_outputs_force_merge(test_db):
+    db.upsert_asset_card(structure("host-a"))
+    card = structure("host-b")
+    card["nodes"][0]["data"]["objectId"] = "business-value"
+    card["collections"][0]["items"][0]["node"]["data"]["version"] = "2"
+    card["table_rows"].reverse()
+    decisions = db.upsert_asset_card(card)["stats"]["section_decisions"]
+    with db.connect() as conn:
+        loaded = cards.load_asset_card_structure(conn, "host-a")
+        for key in ("nodes", "collections", "table_rows"):
+            assert decisions[key] == "content_changed"
+            assert loaded[key] == card[key]
+        conn.execute("DELETE FROM asset_card_collection_items")
+        conn.execute("UPDATE asset_card_nodes SET object_id='stale'")
+        conn.execute("UPDATE asset_card_save_state SET sizes=jsonb_set(sizes,'{table_rows}','99')")
+    card["asset_id"] = card["stats"]["remote_asset_id"] = card["root"]["objectId"] = "host-c"
+    card["collections"][0]["parent_object_id"] = "host-c"
+    card["table_rows"][1]["parent_object_id"] = "host-c"
+    decisions = db.upsert_asset_card(card)["stats"]["section_decisions"]
+    assert decisions["table_rows"] == "count_mismatch:table_rows"
+    assert decisions["nodes"] == decisions["collections"] == "invalidated"
+    with db.connect() as conn:
+        assert cards.load_asset_card_structure(conn, "host-a") == {k: card[k] for k in ("nodes", "collections", "table_rows")}
+        assert conn.execute("SELECT object_id FROM asset_card_nodes").fetchone()["object_id"] == "host-b-package"
+
+
+def test_structure_refresh_rolls_back_with_the_save(test_db, monkeypatch):
+    old = structure("host-a")
+    db.upsert_asset_card(old)
+    monkeypatch.setattr(cards, "assert_owner", Mock(side_effect=RuntimeError("lease lost")))
+    with pytest.raises(RuntimeError, match="lease lost"):
+        db.upsert_asset_card(structure("host-b"))
+    with db.connect() as conn:
+        assert cards.load_asset_card_structure(conn, "host-a") == {key: old[key] for key in ("nodes", "collections", "table_rows")}
+
+
 def test_snapshot_comparison_reports_only_counts_and_known_fields():
     from scripts.compare_card_snapshots import compare
 

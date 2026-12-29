@@ -64,6 +64,49 @@ def _merge_structure(
     """, (asset_id, asset_id, asset_id))
 
 
+def _refresh_references(
+    conn: psycopg.Connection[dict[str, Any]], asset_id: str, section: str, stamp: str,
+) -> None:
+    # The locked parent already contains the new, raw-free documents.
+    params = {"asset": asset_id, "stamp": stamp}
+    if section == "table_rows":
+        conn.execute("""
+            UPDATE asset_card_table_rows t SET parent_object_id=r.doc->>'parent_object_id',
+                row_json=r.doc::text, updated_at=%(stamp)s
+            FROM asset_cards c, json_array_elements(c.table_rows_json::json) WITH ORDINALITY r(doc,pos)
+            WHERE c.asset_id=%(asset)s AND t.asset_id=c.asset_id AND t.row_order=r.pos-1
+              AND t.parent_object_id IS DISTINCT FROM r.doc->>'parent_object_id'
+        """, params)
+    elif section == "nodes":
+        conn.execute("""
+            UPDATE asset_card_nodes t SET object_id=r.doc->>'object_id',
+                node_json=r.doc::text, updated_at=%(stamp)s
+            FROM asset_cards c, json_array_elements(c.nodes_json::json) r(doc)
+            WHERE c.asset_id=%(asset)s AND t.asset_id=c.asset_id AND t.path=r.doc->>'path'
+              AND t.object_id IS DISTINCT FROM r.doc->>'object_id'
+        """, params)
+    elif section == "collections":
+        conn.execute("""
+            WITH collections AS MATERIALIZED (
+                SELECT r.doc FROM asset_cards c, jsonb_array_elements(c.collections_json::jsonb) r(doc)
+                WHERE c.asset_id=%(asset)s
+            ), parents AS (
+                UPDATE asset_card_collections t SET parent_object_id=c.doc->>'parent_object_id',
+                    collection_json=(c.doc-'items')::text, updated_at=%(stamp)s
+                FROM collections c WHERE t.asset_id=%(asset)s AND t.path=c.doc->>'path'
+                  AND t.parent_object_id IS DISTINCT FROM c.doc->>'parent_object_id'
+            ), items AS MATERIALIZED (
+                -- Expand each array once even before PostgreSQL has fresh table statistics.
+                SELECT c.doc->>'path' AS path, i.pos-1 AS idx, i.doc
+                FROM collections c, jsonb_array_elements(c.doc->'items') WITH ORDINALITY i(doc,pos)
+            )
+            UPDATE asset_card_collection_items t SET object_id=i.doc->>'object_id',
+                item_json=i.doc::text, updated_at=%(stamp)s
+            FROM items i WHERE t.asset_id=%(asset)s AND t.collection_path=i.path AND t.item_index=i.idx
+              AND t.object_id IS DISTINCT FROM i.doc->>'object_id'
+        """, params)
+
+
 def replace_asset_card_cache(
     conn: psycopg.Connection[dict[str, Any]],
     asset_id: str,
@@ -82,6 +125,11 @@ def replace_asset_card_cache(
         # Standalone cache repairs bypass the normal save transaction.
         conn.execute("DELETE FROM asset_card_save_state WHERE asset_id=%s", (asset_id,))
         dirty = {"nodes", "collections", "table_rows", "vulnerabilities"}
+    elif state and state.references:
+        for section in sorted(state.references):
+            _refresh_references(conn, asset_id, section, updated_at)
+            state.mark(section + "_references")
+        dirty = dirty - state.references
 
     if "nodes" in dirty:
         nodes = [item for item in card.get("nodes") or [] if isinstance(item, dict)]

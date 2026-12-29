@@ -57,7 +57,10 @@ def compare(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     original = SaveState("")
     root = old.get("root") or {}
     original.inputs(old, root, root.get("data") or {})
-    state = SaveState("", previous=original.current)
+    stats = old.get("stats") or {}
+    prior = stats.get("remote_asset_id") or root.get("objectId")
+    state = SaveState("", previous=original.current,
+                      prior_remote=prior if stats.get("complete") is True and not stats.get("warnings") else None)
     root = new.get("root") or {}
     state.inputs(new, root, root.get("data") or {})
     changes: Counter[str] = Counter()

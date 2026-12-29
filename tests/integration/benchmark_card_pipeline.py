@@ -78,7 +78,8 @@ def _snapshot(index, scan):
             "items": [{"data": {"name": f"editor-{i}", "version": "1"}, "object_id": f"{remote}-{i}"}
                       for i in range(1500)],
         }],
-        "table_rows": [{"path": f"asset.files[{i}]", "value": str(i), "raw": scan} for i in range(rows)],
+        "table_rows": [{"path": f"asset.files[{i}]", "value": str(i), "raw": scan,
+                        "parent_object_id": remote if index % 2 else "stable"} for i in range(rows)],
         "vulnerabilities": {
             "sources": [{"source": "software", "collection_type": "HostSoftVulnerabilities", "groups": [{
                 "collection_id": group_id, "name": "Linux",
@@ -119,7 +120,11 @@ def test_recreated_host(test_db, index):
     assert old == new
     assert repeat["stats"]["finding_changes"]["rebound_matches"] == len(new)
     assert repeat["stats"]["finding_changes"]["removed"] == repeat["stats"]["finding_changes"]["inserted"] == 0
-    assert "table_rows" in repeat["stats"]["skipped_sections"]
+    decisions = repeat["stats"]["section_decisions"]
+    assert decisions["nodes"] == decisions["collections"] == "references_only"
+    assert decisions["table_rows"] == ("references_only" if index % 2 else "reused")
+    if not index % 2:
+        assert "table_rows" in repeat["stats"]["skipped_sections"]
     assert repeat["stats"]["section_decisions"]["search"] == "remote_id_only"
     unchanged = cards.upsert_asset_card(_snapshot(index, 2))["stats"]
     assert set(unchanged["section_decisions"].values()) == {"reused"}
