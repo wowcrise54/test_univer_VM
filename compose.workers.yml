@@ -34,8 +34,8 @@ services:
       mpvm-client:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-m", "app.background", "health"]
-      interval: 10s
+      test: ["CMD", "sh", "app/background_health.sh"]
+      interval: 30s
       timeout: 8s
       retries: 3
       start_period: 30s

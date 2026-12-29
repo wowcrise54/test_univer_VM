@@ -12,6 +12,7 @@ from ...persistence import codecs, connection, locks, schema
 from ...persistence.codecs import clean_value, json_loads, safe_decimal, safe_int
 from ...persistence.sql import copy_rows
 from .passport_links import _reconcile_locked
+from .save_state import SaveState
 
 
 def _merge_structure(
@@ -68,18 +69,22 @@ def replace_asset_card_cache(
     card: dict[str, Any],
     updated_at: str,
     *,
-    skip: set[str] | None = None,
+    dirty: set[str] | None = None,
+    state: SaveState | None = None,
 ) -> None:
     from .cards import strip_asset_card_raw
-    from .vulnerabilities import deduplicate_asset_card_vulnerability_findings, iter_asset_card_vulnerability_groups
 
     locks._lock_vulnerability_passport_writes(conn, shared=True)
     conn.execute("SELECT asset_id FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,))
 
-    skip = skip or set()
-    with conn.cursor() as cur:
-        if "nodes" not in skip:
-            nodes = [item for item in card.get("nodes") or [] if isinstance(item, dict)]
+    if dirty is None:
+        # Standalone cache repairs bypass the normal save transaction.
+        conn.execute("DELETE FROM asset_card_save_state WHERE asset_id=%s", (asset_id,))
+        dirty = {"nodes", "collections", "table_rows", "vulnerabilities"}
+
+    if "nodes" in dirty:
+        nodes = [item for item in card.get("nodes") or [] if isinstance(item, dict)]
+        with conn.cursor() as cur:
             _merge_structure(
                 cur, asset_id,
                 "asset_card_nodes",
@@ -104,9 +109,12 @@ def replace_asset_card_cache(
                     if clean_value(node.get("path"))
                 ],
             )
+        if state:
+            state.mark("nodes")
 
-        if "collections" not in skip:
-            collections = [item for item in card.get("collections") or [] if isinstance(item, dict)]
+    if "collections" in dirty:
+        collections = [item for item in card.get("collections") or [] if isinstance(item, dict)]
+        with conn.cursor() as cur:
             _merge_structure(
                 cur, asset_id,
                 "asset_card_collections",
@@ -172,9 +180,12 @@ def replace_asset_card_cache(
                 ),
                 item_rows,
             )
+        if state:
+            state.mark("collections")
 
-        if "table_rows" not in skip:
-            table_rows = [item for item in card.get("table_rows") or [] if isinstance(item, dict)]
+    if "table_rows" in dirty:
+        table_rows = [item for item in card.get("table_rows") or [] if isinstance(item, dict)]
+        with conn.cursor() as cur:
             _merge_structure(
                 cur, asset_id,
                 "asset_card_table_rows",
@@ -201,6 +212,35 @@ def replace_asset_card_cache(
                     if clean_value(row.get("path"))
                 ],
             )
+        if state:
+            state.mark("table_rows")
+
+    if "vulnerabilities" in dirty:
+        _replace_findings(conn, asset_id, card, updated_at)
+        if state:
+            state.mark("findings")
+
+    if state is None or state.match_inputs(conn):
+        if conn.execute(
+            "SELECT 1 FROM asset_card_vulnerabilities WHERE asset_id=%s LIMIT 1", (asset_id,),
+        ).fetchone():
+            _reconcile_locked(conn, None, updated_at, asset_id=asset_id)
+    elif state.counts.get("links"):
+        # A successful complete poll advances freshness without rewriting
+        # individual winners or running the candidate graph again.
+        conn.execute("""
+            INSERT INTO asset_passport_refresh(asset_id,linked_at) VALUES (%s,%s)
+            ON CONFLICT(asset_id) DO UPDATE SET revision=excluded.revision,linked_at=excluded.linked_at
+        """, (asset_id, updated_at))
+    if state:
+        state.mark("passport_links")
+
+
+def _replace_findings(
+    conn: psycopg.Connection[dict[str, Any]], asset_id: str, card: dict[str, Any], updated_at: str,
+) -> None:
+    from .cards import strip_asset_card_raw
+    from .vulnerabilities import deduplicate_asset_card_vulnerability_findings, iter_asset_card_vulnerability_groups
 
     vulnerability_groups = iter_asset_card_vulnerability_groups(card.get("vulnerabilities"))
     group_rows = [
@@ -343,7 +383,6 @@ def replace_asset_card_cache(
             ).fetchone()
             if not persisted or persisted["n"] != len(finding_rows) or expected != len(finding_rows) + duplicate_finding_count:
                 raise RuntimeError("Не подтверждена полнота сохранённых уязвимостей.")
-    _reconcile_locked(conn, None, updated_at, asset_id=asset_id)
 
 
 def _merge_findings(cur: psycopg.Cursor[Any], asset_id: str) -> None:

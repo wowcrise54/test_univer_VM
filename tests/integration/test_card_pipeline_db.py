@@ -70,6 +70,7 @@ def test_skip_before_preparation_repair_after_mutation_and_collection_change(tes
         def unexpected(*args, **kwargs):
             pytest.fail("unchanged section was prepared")
         patch.setattr(cache, "_merge_structure", unexpected)
+        patch.setattr(cards, "strip_asset_card_raw", unexpected)
         patch.setattr(cards, "build_asset_card_search_rows", unexpected)
         assert cards.upsert_asset_card(card)
     assert card["stats"]["skipped_sections"] == ["collections", "inventory", "nodes", "search", "table_rows"]
@@ -90,8 +91,26 @@ def test_skip_before_preparation_repair_after_mutation_and_collection_change(tes
         assert conn.execute("SELECT table_rows_json FROM asset_cards WHERE asset_id='a'").fetchone()["table_rows_json"] != "[]"
     card["collections"] = []
     assert cards.upsert_asset_card(card)
-    assert card["stats"]["skipped_sections"] == ["nodes", "table_rows"]
+    # Removing a file collection has no effect on the software inventory.
+    assert card["stats"]["skipped_sections"] == ["inventory", "nodes", "table_rows"]
+    assert "software" not in card["stats"]["save_stages_ms"]
+    assert "collections" in card["stats"]["save_stages_ms"]
     assert not scan_card_persistence.complete_for_removal(card["stats"], "a")
+
+
+def test_reuse_can_be_disabled_and_resumed_without_losing_state(test_db, monkeypatch):
+    from app.core.config import get_settings
+
+    card = {"asset_id": "toggle", "table_rows": [{"path": "asset.id", "value": "a"}]}
+    assert cards.upsert_asset_card(card)
+    with monkeypatch.context() as patch:
+        patch.setattr(get_settings(), "asset_card_reuse_sections", False)
+        assert cards.upsert_asset_card(card)
+        assert card["stats"]["skipped_sections"] == []
+        assert "table_rows" in card["stats"]["save_stages_ms"]
+    assert cards.upsert_asset_card(card)
+    assert "table_rows" in card["stats"]["skipped_sections"]
+    assert "table_rows" not in card["stats"]["save_stages_ms"]
 
 
 def test_cancel_waiting_writer_does_not_publish(test_db):

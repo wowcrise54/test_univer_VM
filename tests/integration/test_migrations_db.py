@@ -37,12 +37,13 @@ from app import db, main
 # both in the Docker test stack and on a plain CI checkout.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-EXPECTED_HEAD = "20270112_0083"
+EXPECTED_HEAD = "20270113_0084"
 HEAD_PARENT = "20260910_0022"
 
 # Tables created by migrations that a full upgrade must materialise and a
 # downgrade to base must drop (verified: all absent at base, restored on re-upgrade).
 DROPPED_AT_BASE = {
+    "asset_card_save_state", "passport_link_progress",
     "vulnerability_docker_fields",
     "primary_native_keys", "primary_shared", "primary_cards", "primary_selectors", "primary_refs", "primary_totals",
     "vulnerability_dashboard_edits",

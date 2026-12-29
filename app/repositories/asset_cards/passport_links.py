@@ -167,6 +167,9 @@ def review_existing_links(after_id: int, *, replace: bool = False, limit: int = 
                 SELECT asset_id FROM asset_cards WHERE asset_id = ANY(%s)
                 ORDER BY asset_id FOR SHARE SKIP LOCKED
             """, (sorted({row["asset_id"] for row in page}),)).fetchall()
+            if not cards:
+                return {"after_id": page[-1]["id"], "checked": 0, "replace": 0, "review": 0,
+                        "updated": 0, "skipped": len(page)}
             scope += " AND finding.asset_id = ANY(%s)"
             params.extend(([row["asset_id"] for row in cards], codecs.now_utc()))
             changed = """
@@ -220,6 +223,8 @@ def repair_missing_links(after_id: int, limit: int = 5000) -> tuple[int, int, in
             SELECT asset_id FROM asset_cards WHERE asset_id = ANY(%s)
             ORDER BY asset_id FOR SHARE SKIP LOCKED
         """, (sorted({row["asset_id"] for row in gaps}),)).fetchall()
+        if not cards:
+            return gaps[-1]["id"], len(gaps), 0
         scope = """
             finding.id = ANY(%s) AND finding.asset_id = ANY(%s)
             AND NOT EXISTS (SELECT FROM asset_card_vulnerability_passports l

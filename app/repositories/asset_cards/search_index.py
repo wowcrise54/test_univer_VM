@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 import psycopg
@@ -136,6 +137,7 @@ def replace_asset_card_search_index(
     card: dict[str, Any],
     updated_at: str,
     search_rows: list[tuple[Any, ...]] | None = None,
+    mark: Callable[[str], None] | None = None,
 ) -> int:
     rows = search_rows if search_rows is not None else build_asset_card_search_rows(card)
     conn.execute("SELECT id FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,))
@@ -170,6 +172,8 @@ def replace_asset_card_search_index(
             INSERT INTO asset_card_search_fields (asset_id, {names}, updated_at)
             SELECT %s, {names}, %s FROM delta WHERE ids IS NULL
         """, (asset_id, asset_id, asset_id, updated_at))
+    if mark:
+        mark("write_search_fields")
     # Per-asset digest of the field catalog: listing fields would otherwise
     # aggregate the whole (tens of millions of rows) search table per request.
     catalog: dict[tuple[str, str], list[str | None]] = {}
@@ -204,6 +208,9 @@ def replace_asset_card_search_index(
             ON CONFLICT(asset_id,field_path,value_type) DO UPDATE
             SET field_name=excluded.field_name, sample_value=excluded.sample_value
         """, (asset_id, asset_id))
+    # A standalone rebuild can replace an index with an equal number of
+    # different rows. The next complete save must recheck the inputs.
+    conn.execute("DELETE FROM asset_card_save_state WHERE asset_id=%s", (asset_id,))
     return len(rows)
 
 

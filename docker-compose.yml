@@ -41,8 +41,8 @@ services:
       mpvm-client:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-m", "app.execution_worker", "health"]
-      interval: 15s
+      test: ["CMD", "python", "-S", "-m", "app.worker_health", "execution"]
+      interval: 30s
       timeout: 5s
       retries: 3
     restart: unless-stopped
@@ -140,7 +140,7 @@ services:
       - -c
       - log_min_duration_statement=500
       - -c
-      - log_duration=true
+      - log_duration=off
       - -c
       - track_io_timing=on
       # Guard against queries that hang with an open transaction (deadlocks, lost locks).

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime
+from queue import SimpleQueue
 from typing import Any
 
 from ..core.ports import provider
@@ -187,27 +188,40 @@ class AssetCardRequestExecutor:
         *,
         count_progress: bool = True,
     ) -> list[tuple[Any | None, Exception | None]]:
-        # Refill individual slots as they finish. Preserve input order even
-        # when a slow page completes after the following pages.
+        if not operations:
+            return []
+        if self.cancel_event.is_set():
+            raise AssetCardBuildCancelled("Asset card build was cancelled.")
+
+        # Refill one slot per completion. Callers zip results with the original
+        # specs, so completion order must never determine the destination.
         results: list[tuple[Any | None, Exception | None]] = [(None, None)] * len(operations)
+        completed: SimpleQueue[Future[Any]] = SimpleQueue()
         pending: dict[Future[Any], int] = {}
-        index = 0
-        while pending or index < len(operations):
-            if self.cancel_event.is_set():
-                raise AssetCardBuildCancelled("Asset card build was cancelled.")
-            while index < len(operations) and len(pending) < self.worker_count:
-                label, operation = operations[index]
-                pending[self.submit(operation, count_progress=count_progress, label=label)] = index
-                index += 1
-            done, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in done:
-                position = pending.pop(future)
-                try:
-                    results[position] = (future.result(), None)
-                except AssetCardBuildCancelled:
-                    raise
-                except Exception as exc:
-                    results[position] = (None, exc)
+
+        def schedule(index: int) -> None:
+            label, operation = operations[index]
+            future = self.submit(operation, count_progress=count_progress, label=label)
+            pending[future] = index
+            future.add_done_callback(completed.put)
+
+        next_index = min(self.worker_count, len(operations))
+        for index in range(next_index):
+            schedule(index)
+        while pending:
+            future = completed.get()
+            index = pending.pop(future)
+            try:
+                results[index] = (future.result(), None)
+            except AssetCardBuildCancelled:
+                raise
+            except Exception as exc:
+                results[index] = (None, exc)
+            if next_index < len(operations):
+                if self.cancel_event.is_set():
+                    raise AssetCardBuildCancelled("Asset card build was cancelled.")
+                schedule(next_index)
+                next_index += 1
         return results
 
     def telemetry(self) -> dict[str, Any]:
