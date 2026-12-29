@@ -23,7 +23,7 @@ from . import guard
 from .inventory import build_asset_card_software_inventory_rows, replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
 from .save_state import INVENTORY_VERSION, SECTIONS, SaveState, signature
-from .search_index import build_asset_card_search_rows, replace_asset_card_search_index
+from .search_index import build_asset_card_search_rows, replace_asset_card_search_index, update_search_identity
 from .vulnerabilities import ASSET_CARD_BASE_COLUMNS, load_asset_card_structure, load_asset_card_vulnerabilities
 
 
@@ -84,6 +84,8 @@ def upsert_asset_card(card: dict[str, Any], *, cancel_event: Event | None = None
         operation="upsert_asset_card",
         duration_ms=save_duration_ms,
         stages_ms=(card.get("stats") or {}).get("save_stages_ms", {}),
+        section_decisions=(card.get("stats") or {}).get("section_decisions", {}),
+        finding_changes=(card.get("stats") or {}).get("finding_changes", {}),
         node_count=len(card.get("nodes") or []),
         collection_count=len(card.get("collections") or []),
         table_row_count=len(card.get("table_rows") or []),
@@ -142,11 +144,7 @@ def _save_card(card: dict[str, Any], cancel_event: Event | None) -> tuple[dict[s
         dirty = state.inputs(card, root, data)
         current = datetime.now(UTC).isoformat(timespec="microseconds")
         state.mark("check_inputs")
-        documents = {
-            key: json.dumps(strip_asset_card_raw(card.get(key) or ({} if key == "vulnerabilities" else [])), ensure_ascii=False)
-            for key in dirty
-        }
-        state.mark("prepare_documents")
+        documents = state.documents
         row = conn.execute(
             """
             INSERT INTO asset_cards (
@@ -223,24 +221,42 @@ def _save_card(card: dict[str, Any], cancel_event: Event | None) -> tuple[dict[s
 
         state.mark("parent")
         replace_asset_card_cache(conn, asset_id, card, current, dirty=dirty, state=state)
-        search_changed = state.changed("search")
-        inventory_changed = state.software_changed(card, root, data)
-        if search_changed or inventory_changed:
+        projections = ("inventory", "search_body", "search_id", "single_search_id")
+        if state.changed("search") or any(key not in state.previous for key in projections):
             fields = build_asset_card_search_rows(card)
+            action = state.search_action(fields)
             state.mark("build_search")
-            if search_changed:
+            if action == "full":
                 replace_asset_card_search_index(conn, asset_id, card, current, fields, state.mark)
                 state.mark("write_search")
-            if inventory_changed:
-                software = build_asset_card_software_inventory_rows(card, fields)
+                state.reasons.setdefault("search", state.initial_reason if "search" not in state.previous
+                                         else "search_fields_changed")
+            elif action == "identity":
+                identity = next(field[4] for field in fields if field[1] == "asset.assetId")
+                assert identity is not None
+                update_search_identity(conn, asset_id, identity, current)
+                state.mark("write_search_identity")
+                state.reasons["search"] = "remote_id_only"
+            if action != "reuse":
+                state.written.add("search")
+            if state.changed("search_body") or "inventory" not in state.previous:
+                # The inventory writer always substitutes the canonical ID.
+                software = build_asset_card_software_inventory_rows({**card, "asset_id": asset_id}, fields)
                 state.current["inventory"] = signature((INVENTORY_VERSION, software))
+                state.mark("project_inventory")
                 if state.changed("inventory"):
                     replace_asset_card_software_inventory(
                         conn, asset_id, card, current, mark_updated=False, prepared=software,
                     )
-                state.mark("software")
-        if not inventory_changed:
-            state.current["inventory"] = state.previous["inventory"]
+                    state.written.add("inventory")
+                    state.reasons.setdefault("inventory", state.initial_reason if "inventory" not in state.previous
+                                             else "software_changed")
+                    state.mark("software")
+        for key in projections:
+            if key not in state.current:
+                state.current[key] = state.previous[key]
+        for key in ("search", "inventory"):
+            state.reasons.setdefault(key, "reused")
 
         # Both CTI assessment and remediation consume this outbox event.
         # An unchanged CTI inventory can reuse only a previously current result.
@@ -251,14 +267,12 @@ def _save_card(card: dict[str, Any], cancel_event: Event | None) -> tuple[dict[s
         state.save(conn, current)
         state.mark("publish")
         save_duration_ms = round((time.perf_counter() - write_started) * 1000, 2)
-        skip = {"nodes", "collections", "table_rows"} - dirty
-        if not search_changed:
-            skip.add("search")
-        if not inventory_changed:
-            skip.add("inventory")
+        skip = {"nodes", "collections", "table_rows", "search", "inventory"} - state.written
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):
             stats["skipped_sections"] = sorted(skip)
+            stats["section_decisions"] = state.reasons
+            stats["finding_changes"] = state.finding_counts
             stats["save_duration_ms"] = save_duration_ms
             stats["save_stages_ms"] = state.stages
             row["stats_json"] = json.dumps(stats, ensure_ascii=False)
@@ -478,15 +492,17 @@ def decode_asset_card(row: dict[str, Any], cache: dict[str, Any] | None = None) 
     }
 
 
+RAW_KEYS = frozenset({"raw", "raw_card", "raw_record", "raw_detail", "raw_value"})
+
+
 def strip_asset_card_raw(value: Any) -> Any:
-    raw_keys = {"raw", "raw_card", "raw_record", "raw_detail", "raw_value"}
     if isinstance(value, list):
         return [strip_asset_card_raw(item) for item in value]
     if isinstance(value, dict):
         return {
             key: strip_asset_card_raw(item)
             for key, item in value.items()
-            if key not in raw_keys
+            if key not in RAW_KEYS
         }
     return value
 

@@ -131,6 +131,23 @@ def build_asset_card_search_rows(card: dict[str, Any]) -> list[tuple[str, str, s
     return deduped
 
 
+def update_search_identity(
+    conn: psycopg.Connection[dict[str, Any]], asset_id: str, remote_id: str, updated_at: str,
+) -> None:
+    """Both projections contain exactly one text value at this path."""
+    field = conn.execute("""
+        UPDATE asset_card_search_fields
+        SET value_text=%s, value_text_normalized=%s, updated_at=%s
+        WHERE asset_id=%s AND entity_path='asset' AND field_path='asset.assetId' AND value_type='text'
+    """, (remote_id, remote_id.lower(), updated_at, asset_id))
+    catalog = conn.execute("""
+        UPDATE asset_card_search_field_catalog SET sample_value=%s
+        WHERE asset_id=%s AND field_path='asset.assetId' AND value_type='text'
+    """, (remote_id, asset_id))
+    if field.rowcount != 1 or catalog.rowcount != 1:
+        raise RuntimeError("Не удалось подтвердить обновление идентификатора в поиске.")
+
+
 def replace_asset_card_search_index(
     conn: psycopg.Connection[dict[str, Any]],
     asset_id: str,

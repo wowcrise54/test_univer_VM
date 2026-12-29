@@ -1,4 +1,5 @@
 """Cross-process save markers and projection freshness on disposable PostgreSQL."""
+import json
 from threading import Event
 from unittest.mock import Mock
 
@@ -31,6 +32,119 @@ def sample():
 def events():
     with db.connect() as conn:
         return conn.execute("SELECT count(*) n FROM runtime_outbox WHERE topic='AssetInventoryUpdated'").fetchone()["n"]
+
+
+def test_snapshot_comparison_reports_only_counts_and_known_fields():
+    from scripts.compare_card_snapshots import compare
+
+    before, after = sample(), sample()
+    before["nodes"][0]["raw"] = "private-content"
+    after["nodes"][0]["data"]["private-field"] = "private-value"
+    after["vulnerabilities"]["sources"][0]["groups"][0]["items"][0]["vulnerability_instance_id"] = "private-id"
+    result = compare(before, after)
+    assert result["distinct_instance_ids"] == {"before": 1, "after": 1, "shared": 0}
+    assert result["positional_changes"]["nodes[].raw"] == 1
+    assert result["normalized_sections"]["vulnerabilities"] == "content_changed"
+    assert "private" not in json.dumps(result)
+    assert compare(before, sample())["normalized_sections"]["nodes"] == "reused"
+
+
+def test_normalized_documents_and_selective_counts(test_db, monkeypatch):
+    card = sample()
+    card["nodes"][0]["data"].update(size=1, raw_record={"id": 123})
+    card["collections"][0]["items"][0]["raw"] = 1
+    card["table_rows"][0]["raw_value"] = 1
+    card["vulnerabilities"]["sources"][0]["groups"][0]["items"][0]["raw_detail"] = 1
+    db.upsert_asset_card(card)
+    repeat = sample()
+    repeat["nodes"][0]["data"] = {"size": 1, "name": "ssd"}
+    spy = Mock(wraps=save_state.sizes)
+    monkeypatch.setattr(save_state, "sizes", spy)
+    result = db.upsert_asset_card(repeat)
+    assert set(result["stats"]["section_decisions"].values()) == {"reused"}
+    assert spy.call_count == 1
+    assert "build_search" not in result["stats"]["save_stages_ms"]
+    repeat["table_rows"].reverse()
+    db.upsert_asset_card(repeat)
+    assert spy.call_args.args[-1] == {"table_rows"}
+    with db.connect() as conn:
+        assert [r["value_text"] for r in conn.execute(
+            "SELECT value_text FROM asset_card_table_rows ORDER BY row_order"
+        )] == ["b", "a"]
+        assert conn.execute("SELECT sizes FROM asset_card_save_state").fetchone()["sizes"] == save_state.sizes(
+            conn, "delta-a"
+        )
+
+
+def test_recreated_host_retains_unique_finding_and_updates_search_and_link(test_db):
+    with db.connect() as conn:
+        conn.execute("""INSERT INTO vulnerability_passports(internal_id,name,first_seen,last_seen)
+                        VALUES ('P-1','demo','1','1')""")
+    card = sample()
+    group = card["vulnerabilities"]["sources"][0]["groups"][0]
+    for remote in ("delta-a", "delta-b", "delta-c"):
+        card["asset_id"] = card["root"]["objectId"] = card["stats"]["remote_asset_id"] = remote
+        card["nodes"][0]["object_id"] = remote
+        card["collections"][0]["parent_object_id"] = remote
+        group["collection_id"] = f"group-{remote}"
+        group["items"][0].update(vulnerability_instance_id=f"instance-{remote}", object_id=remote)
+        saved = db.upsert_asset_card(card)
+        assert saved["asset_id"] == "delta-a"
+        stats = saved["stats"]
+        with db.connect() as conn:
+            row = conn.execute("""SELECT f.id, f.vulnerability_json, f.vulnerability_instance_id,
+                                  f.object_id, l.passport_internal_id, l.linked_at
+                                  FROM asset_card_vulnerabilities f
+                                  JOIN effective_passport_links l ON l.asset_vulnerability_id=f.id""").fetchone()
+            assert row["passport_internal_id"] == "P-1"
+            assert row["linked_at"] == saved["last_seen"]
+            assert row["object_id"] == remote
+            assert json.loads(row["vulnerability_json"])["vulnerability_instance_id"] == (
+                row["vulnerability_instance_id"]
+            ) == f"instance-{remote}"
+            assert conn.execute("""SELECT value_text FROM asset_card_search_fields
+                                   WHERE field_path='asset.assetId'""").fetchall() == [{"value_text": remote}]
+            assert conn.execute("""SELECT sample_value FROM asset_card_search_field_catalog
+                                   WHERE field_path='asset.assetId'""").fetchall() == [{"sample_value": remote}]
+        if remote == "delta-a":
+            first = row["id"]
+        else:
+            assert row["id"] == first
+            assert stats["finding_changes"] == {
+                "instance_matches": 0, "rebound_matches": 1, "anonymous_matches": 0,
+                "updated": 1, "removed": 0, "inserted": 0,
+            }
+            assert stats["section_decisions"]["search"] == "remote_id_only"
+            assert "write_search_fields" not in stats["save_stages_ms"]
+            assert "software" not in stats["save_stages_ms"]
+    card["nodes"][0]["object_id"] = "new-component"
+    db.upsert_asset_card(card)
+    assert card["stats"]["section_decisions"]["search"] == "reused"
+    assert "nodes" in card["stats"]["save_stages_ms"]
+
+
+@pytest.mark.parametrize("change", ["ambiguous", "different_package", "different_object", "same_host", "no_key", "renamed"])
+def test_unsafe_rebinding_does_not_inherit_ids(test_db, change):
+    card = sample()
+    items = card["vulnerabilities"]["sources"][0]["groups"][0]["items"]
+    if change == "ambiguous":
+        items.append({**items[0], "vulnerability_instance_id": "second"})
+    if change == "no_key":
+        items[0].pop("vulnerability_id")
+    db.upsert_asset_card(card)
+    if change != "same_host":
+        card["asset_id"] = card["root"]["objectId"] = card["stats"]["remote_asset_id"] = "new"
+    if change == "different_package":
+        items[0]["package_version"] = "2"
+    if change == "different_object":
+        items[0]["object_id"] = "other-component"
+    if change == "renamed":
+        card["vulnerabilities"]["sources"][0]["groups"][0]["name"] = "Different group"
+    for item in items:
+        item["vulnerability_instance_id"] += "-new"
+    stats = db.upsert_asset_card(card)["stats"]
+    assert stats["finding_changes"]["rebound_matches"] == 0
+    assert stats["finding_changes"]["removed"] == stats["finding_changes"]["inserted"] == len(items)
 
 
 def test_repeat_and_independent_changes(test_db):

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
@@ -11,10 +10,12 @@ from typing import Any
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
+from ...persistence.codecs import json_loads
+
 Row = dict[str, Any]
 SECTIONS = ("nodes", "collections", "table_rows", "vulnerabilities")
-CACHE_VERSION = 2
-SEARCH_VERSION = 1
+CACHE_VERSION = 3
+SEARCH_VERSION = 2
 INVENTORY_VERSION = 1
 MATCH_VERSION = 1
 
@@ -23,22 +24,28 @@ def signature(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def sizes(conn: Connection[Row], asset_id: str) -> Row:
+_OUTPUTS = {
+    "nodes": ("nodes",), "collections": ("collections", "items"), "table_rows": ("table_rows",),
+    "vulnerabilities": ("groups", "vulnerabilities"), "search": ("search", "catalog"),
+    "inventory": ("inventory",), "links": ("links",),
+}
+_TABLES = {
+    "nodes": "nodes", "collections": "collections", "items": "collection_items",
+    "table_rows": "table_rows", "groups": "vulnerability_groups", "vulnerabilities": "vulnerabilities",
+    "search": "search_fields", "catalog": "search_field_catalog", "inventory": "software_inventory",
+}
+
+
+def sizes(conn: Connection[Row], asset_id: str, sections: set[str] | None = None) -> Row:
     # Count the actual outputs, including both halves of the search index.
     # A missing row must force a repair even when the input hash matches.
-    row = conn.execute("""
-        SELECT (SELECT count(*) FROM asset_card_nodes WHERE asset_id=%(id)s) nodes,
-               (SELECT count(*) FROM asset_card_collections WHERE asset_id=%(id)s) collections,
-               (SELECT count(*) FROM asset_card_collection_items WHERE asset_id=%(id)s) items,
-               (SELECT count(*) FROM asset_card_table_rows WHERE asset_id=%(id)s) table_rows,
-               (SELECT count(*) FROM asset_card_vulnerability_groups WHERE asset_id=%(id)s) groups,
-               (SELECT count(*) FROM asset_card_vulnerabilities WHERE asset_id=%(id)s) vulnerabilities,
-               (SELECT count(*) FROM asset_card_search_fields WHERE asset_id=%(id)s) search,
-               (SELECT count(*) FROM asset_card_search_field_catalog WHERE asset_id=%(id)s) catalog,
-               (SELECT count(*) FROM asset_card_software_inventory WHERE asset_id=%(id)s) inventory,
-               (SELECT count(*) FROM asset_card_vulnerability_passports l
-                  JOIN asset_card_vulnerabilities f ON f.id=l.asset_vulnerability_id WHERE f.asset_id=%(id)s) links
-    """, {"id": asset_id}).fetchone()
+    wanted = {k for section, keys in _OUTPUTS.items() if sections is None or section in sections for k in keys}
+    queries = [f"(SELECT count(*) FROM asset_card_{table} WHERE asset_id=%(id)s) AS {key}"
+               for key, table in _TABLES.items() if key in wanted]
+    if "links" in wanted:
+        queries.append("""(SELECT count(*) FROM asset_card_vulnerability_passports l
+            JOIN asset_card_vulnerabilities f ON f.id=l.asset_vulnerability_id WHERE f.asset_id=%(id)s) AS links""")
+    row = conn.execute("SELECT " + ", ".join(queries), {"id": asset_id}).fetchone()
     assert row is not None
     return row
 
@@ -50,6 +57,12 @@ class SaveState:
     previous: Row = field(default_factory=dict)
     current: Row = field(default_factory=dict)
     counts: Row = field(default_factory=dict)
+    documents: dict[str, str] = field(default_factory=dict)
+    reasons: dict[str, str] = field(default_factory=dict)
+    finding_counts: dict[str, int] = field(default_factory=dict)
+    prior_remote: str | None = None
+    initial_reason: str = "new_card"
+    written: set[str] = field(default_factory=set)
     stages: dict[str, float] = field(default_factory=dict)
     _start: float = field(default_factory=perf_counter)
 
@@ -61,42 +74,71 @@ class SaveState:
     def load(self, conn: Connection[Row]) -> None:
         from ...core.config import get_settings
 
-        if not get_settings().asset_card_reuse_sections:
-            return
         # Read the marker only after acquiring the parent lock. A competing
         # writer can commit a newer marker while this transaction waits.
         card = conn.execute("""
-            SELECT last_seen,software_inventory_updated_at FROM asset_cards WHERE asset_id=%s FOR UPDATE
+            SELECT last_seen,software_inventory_updated_at,stats_json,root_json
+            FROM asset_cards WHERE asset_id=%s FOR UPDATE
         """, (self.asset_id,)).fetchone()
         if not card:
             return
+        stats = json_loads(card["stats_json"], {})
+        if isinstance(stats, dict) and stats.get("complete") is True and not stats.get("warnings"):
+            root = json_loads(card["root_json"], {})
+            self.prior_remote = stats.get("remote_asset_id") or (root.get("objectId") if isinstance(root, dict) else None)
+        if not get_settings().asset_card_reuse_sections:
+            self.initial_reason = "disabled"
+            return
         self.previous_seen = card["last_seen"]
+        self.initial_reason = "missing_or_stale_marker"
         state = conn.execute("""
             SELECT signatures,sizes FROM asset_card_save_state WHERE asset_id=%s AND saved_at=%s
         """, (self.asset_id, self.previous_seen)).fetchone()
         if not state:
             return
         self.previous = state["signatures"]
+        self.initial_reason = "invalidated"
+        self.mark("load_marker")
         self.counts = sizes(conn, self.asset_id)
+        self.mark("counts_before")
         for key, actual in self.counts.items():
             if state["sizes"].get(key) != actual:
                 section = {"items": "collections", "groups": "vulnerabilities", "catalog": "search"}.get(key, key)
                 self.previous.pop(section, None)
+                self.reasons[section] = f"count_mismatch:{key}"
         if card["software_inventory_updated_at"] is None:
             self.previous.pop("inventory", None)
+            self.reasons["inventory"] = "missing_timestamp"
 
     def inputs(self, card: Row, root: Row, data: Row) -> set[str]:
+        from .cards import RAW_KEYS, strip_asset_card_raw
+
         self.current["inventory_version"] = INVENTORY_VERSION
         if self.changed("inventory_version"):
             self.previous.pop("inventory", None)
-        # Fingerprint source data before stripping raw records or preparing
-        # SQL documents. Only changed sections need the recursive conversion.
+        # Object keys are unordered. Array positions, object IDs and all
+        # other persisted fields remain significant. Reuse the serialized
+        # document on a miss, without a second full traversal on a hit.
         for key in SECTIONS:
             payload: object = card.get(key) or ({} if key == "vulnerabilities" else [])
+            document = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            if any(f'"{name}":' in document for name in RAW_KEYS):
+                payload = strip_asset_card_raw(payload)
+                document = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            digest = hashlib.sha256(document.encode())
             if key == "vulnerabilities":
-                payload = [payload, (card.get("stats") or {}).get("complete")]
-            document = json.dumps(payload, ensure_ascii=False)
-            self.current[key] = f"{CACHE_VERSION}:" + hashlib.sha256(document.encode()).hexdigest()
+                digest.update(json.dumps((card.get("stats") or {}).get("complete")).encode())
+            self.current[key] = f"{CACHE_VERSION}:" + digest.hexdigest()
+            if self.changed(key):
+                self.documents[key] = document
+                if key in self.previous:
+                    self.reasons[key] = ("content_changed" if str(self.previous[key]).startswith(f"{CACHE_VERSION}:")
+                                         else "version_changed")
+                else:
+                    self.reasons.setdefault(key, self.initial_reason)
+            else:
+                self.reasons[key] = "reused"
+        self.mark("prepare_documents")
         # Search consumes the summary and root data, nodes and collections,
         # never table_rows, scan timestamps, stats or vulnerability payloads.
         summary = {k: card.get(k) for k in (
@@ -118,37 +160,28 @@ class SaveState:
             INVENTORY_VERSION, self.current["platform"], root.get("objectId"), data if windows else None, packages,
             (card.get("stats") or {}).get("complete"),
         ))
-        return {key for key in SECTIONS if self.changed(key)}
+        self.written.update(self.documents)
+        return set(self.documents)
 
     def changed(self, key: str) -> bool:
         return key not in self.previous or self.previous[key] != self.current.get(key)
 
-    def software_changed(self, card: Row, root: Row, data: Row) -> bool:
-        # Only direct software entities can enter the preset inventory. A
-        # device edit should not cause a second pass over every search leaf.
-        from .inventory import SOFTWARE_ENTITY_PATTERN
-
-        if not self.changed("search") and "software_input" in self.previous:
-            self.current["software_input"] = self.previous["software_input"]
-        else:
-            entities = []
-            for node in card.get("nodes") or []:
-                if isinstance(node, dict) and re.search(SOFTWARE_ENTITY_PATTERN, str(node.get("path")).strip(), re.I):
-                    entities.append(node)
-            for collection in card.get("collections") or []:
-                if not isinstance(collection, dict):
-                    continue
-                path = str(collection.get("path")).strip()
-                if re.search(SOFTWARE_ENTITY_PATTERN, path + "[0]", re.I) or any(
-                    isinstance(item, dict) and re.search(SOFTWARE_ENTITY_PATTERN, str(item.get("path")).strip(), re.I)
-                    for item in collection.get("items") or []
-                ):
-                    entities.append(collection)
-            self.current["software_input"] = signature((
-                INVENTORY_VERSION, SEARCH_VERSION, card.get("asset_id"), card.get("asset_type"),
-                root.get("type"), card.get("os_name"), data.get("osName"), entities,
-            ))
-        return self.changed("software_input") or "inventory" not in self.previous
+    def search_action(self, fields: list[tuple[Any, ...]]) -> str:
+        # A rebuilt projection may differ only by the remote summary ID.
+        # A missing marker (including a repair) must force the full write.
+        identity = [r for r in fields if r[1] == "asset.assetId"]
+        self.current["search_body"] = signature((SEARCH_VERSION, [r for r in fields if r[1] != "asset.assetId"]))
+        self.current["search_id"] = signature(identity)
+        self.current["single_search_id"] = (
+            len(identity) == 1 and identity[0][:4] == ("asset", "asset.assetId", "assetId", "text")
+        )
+        if "search" not in self.previous or self.changed("search_body"):
+            return "full"
+        if not self.changed("search_id"):
+            return "reuse"
+        if self.current["single_search_id"] and self.previous.get("single_search_id"):
+            return "identity"
+        return "full"
 
     def match_inputs(self, conn: Connection[Row]) -> bool:
         # Only unnamed software findings can infer a CVE from another host.
@@ -168,7 +201,13 @@ class SaveState:
         return self.changed("links") or self.changed("vulnerabilities")
 
     def save(self, conn: Connection[Row], stamp: str) -> None:
-        counts = sizes(conn, self.asset_id) if self.previous != self.current else self.counts
+        # The parent is locked. Only outputs written since load need a
+        # second count. Keep the independent completeness check for findings.
+        counts = self.counts.copy()
+        self.mark("publish_events")
+        if self.written:
+            counts.update(sizes(conn, self.asset_id, self.written))
+            self.mark("counts_after")
         conn.execute("""
             INSERT INTO asset_card_save_state(asset_id,saved_at,signatures,sizes) VALUES (%s,%s,%s,%s)
             ON CONFLICT(asset_id) DO UPDATE SET saved_at=excluded.saved_at,
