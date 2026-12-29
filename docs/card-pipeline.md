@@ -37,7 +37,9 @@
 
 При сопоставлении допускается смена `description_key`, если в обоих снимках он в точности равен `vulnerability_id + "_" + object_id` и объект указывает на сам хост либо свою группу в обоих снимках. Смена типа ссылки, пропажа ключа, иной префикс или дополнительный суффикс не проходят эту проверку. В столбец и в JSON находки записывается актуальное значение без преобразований. Правило относится только к сравнению находок. Оно не меняет подписи версии 3 и не требует миграции.
 
-Для контейнерных находок с ID или именем контейнера в вычисление ID экземпляра входит удалённый ID хоста. При его смене ID экземпляра может поменяться даже для неизменного образа. Сопоставление по содержимому для Docker отключено. Одного совпадения образа и пакета недостаточно, поскольку они могут использоваться разными контейнерами.
+Для Docker в вычисление ID экземпляра входит удалённый ID хоста. При пересоздании актива локальная строка может сохраниться, если два полных снимка одного локального актива содержат ровно по одной соответствующей находке. В каждом снимке ID хоста в находке должен совпадать с удалённым ID этого снимка, ID контейнера — с ID группы `DockerContainerVulnerabilities`, ID образа — с `object_id`. Обязательны ID уязвимости, имя и версия пакета. Имя контейнера не заменяет его ID. При замене контейнера, даже на том же образе, перенос локального ID по содержимому запрещён.
+
+Для сравнения Docker-находок исключаются только `asset_id`, `vulnerability_instance_id` и `source_vulnerability_instance_id`. Остальные поля, включая ID контейнера и образа, пакет, версию и статус, должны совпадать. В базе сохраняется новый документ с актуальными идентификаторами. Совпадения учитываются в `finding_changes.rebound_matches`. Правило не меняет формат ID экземпляров, схему БД и версию кэша.
 
 В статистике сохранения и событии `db.write.completed` доступны следующие показатели.
 
@@ -58,7 +60,7 @@ docker compose -f compose.test.yml run --rm --no-deps -T tests python -m scripts
 Запускать только на отдельной тестовой PostgreSQL. Фикстура test_db очищает таблицы.
 
 ```powershell
-docker compose -p mpvm-card-check -f compose.test.yml run --rm -T tests python -m pytest -p no:cacheprovider -q tests/integration/test_card_pipeline_db.py tests/integration/test_card_completeness_db.py tests/integration/test_risk_projection_db.py
+docker compose -p mpvm-card-check -f compose.test.yml run --rm -T tests python -m pytest -p no:cacheprovider -q tests/integration/test_card_pipeline_db.py tests/integration/test_card_completeness_db.py tests/integration/test_card_delta_db.py tests/integration/test_card_docker_identity_db.py tests/integration/test_risk_projection_db.py
 docker compose -p mpvm-card-check -f compose.test.yml run --rm -T tests python -m pytest -p no:cacheprovider -qs tests/integration/benchmark_card_pipeline.py
 ```
 

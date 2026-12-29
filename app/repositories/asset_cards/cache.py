@@ -428,21 +428,35 @@ def _match_rebound_findings(cur: psycopg.Cursor[Any], asset_id: str, prior: str,
             WHERE i.id IS NULL AND i.vulnerability_instance_id IS NOT NULL AND i.vulnerability_id IS NOT NULL
         ), keyed AS (
             SELECT c.*, g.source_type, g.collection_type, g.name, g.collection_id,
-                   CASE WHEN c.object_id=c.remote THEN 'host'
+                   CASE WHEN g.source_type='docker' THEN 'container'
+                        WHEN c.object_id=c.remote THEN 'host'
                         WHEN c.object_id=g.collection_id THEN 'group' ELSE 'component' END AS reference,
                    (c.object_id IN (c.remote, g.collection_id)
                     AND c.description_key = c.vulnerability_id || '_' || c.object_id
                     AND c.doc->>'description_key' = c.description_key) IS TRUE AS derived
             FROM candidates c JOIN asset_card_vulnerability_groups g ON g.id=c.group_id
-            WHERE g.asset_id=%s AND g.source_type IN ('os','software')
+            WHERE g.asset_id=%s
               AND NOT EXISTS (SELECT FROM pg_temp.incoming_groups i WHERE i.id=g.id)
+              AND (g.source_type IN ('os','software') OR (
+                  -- The Docker instance UUID includes the remote host. Only
+                  -- a concrete container and image can anchor its replacement.
+                  g.source_type='docker' AND g.collection_type='DockerContainerVulnerabilities'
+                  AND c.doc->>'asset_id'=c.remote
+                  AND c.doc->>'container_id'=g.collection_id
+                  AND c.doc->>'image_id'=c.object_id
+                  AND c.doc->>'vulnerability_id'=c.vulnerability_id
+                  AND nullif(trim(c.doc->>'package_name'),'') IS NOT NULL
+                  AND nullif(trim(c.doc->>'package_version'),'') IS NOT NULL
+              ))
         ), pairs AS (
             SELECT min(old_id) AS old_id, min(new_row) AS new_row
             FROM keyed
             GROUP BY vulnerability_id, source_type, collection_type, name,
                      CASE WHEN nullif(trim(name),'') IS NULL THEN collection_id END,
                      reference, derived,
-                     CASE WHEN derived THEN doc - ARRAY['vulnerability_instance_id','object_id','description_key']
+                     CASE WHEN reference='container'
+                          THEN doc - ARRAY['asset_id','vulnerability_instance_id','source_vulnerability_instance_id']
+                          WHEN derived THEN doc - ARRAY['vulnerability_instance_id','object_id','description_key']
                           WHEN reference <> 'component' THEN doc - ARRAY['vulnerability_instance_id','object_id']
                           ELSE doc - 'vulnerability_instance_id' END
             HAVING count(*) = 2 AND count(*) FILTER (WHERE incoming) = 1
