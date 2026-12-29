@@ -40,7 +40,7 @@ def build_scanned_asset_card(
     token: str,
     parent_operation_id: str,
 ) -> str:
-    request = {
+    request: dict[str, Any] = {
         "asset_id": asset_id,
         "timeline_timestamp": None,
         "limit_per_collection": 5000,
@@ -48,25 +48,9 @@ def build_scanned_asset_card(
         "max_depth": ASSET_CARD_MAX_DEPTH,
         "parent_operation_id": parent_operation_id,
     }
-    logged_active_job_id: str | None = None
+    waiting = time.perf_counter()
     while True:
         raise_if_scan_postprocess_cancelled(parent_operation_id)
-        active = build_jobs_repo.get_active_asset_card_build_job()
-        if active:
-            active_job_id = str(active.get("job_id") or "")
-            if logged_active_job_id != active_job_id:
-                logged_active_job_id = active_job_id
-                scan_log(
-                    logging.INFO,
-                    "asset_card_waiting_for_slot",
-                    item_id=item_id,
-                    asset_id=asset_id,
-                    active_build_job_id=active_job_id,
-                    active_asset_id=active.get("asset_id"),
-                    active_status=active.get("status"),
-                )
-            time.sleep(2)
-            continue
         build_job_id = str(uuid.uuid4())
         build_trace_id = new_trace_id()
         try:
@@ -109,6 +93,7 @@ def build_scanned_asset_card(
         build_job_id=build_job_id,
         started_at=codecs.now_utc(),
     )
+    request["slot_wait_ms"] = round((time.perf_counter() - waiting) * 1000, 2)
     cancel_event = deps.register_asset_card_build_job(build_job_id)
     deps.run_asset_card_build_job(
         job_id=build_job_id,

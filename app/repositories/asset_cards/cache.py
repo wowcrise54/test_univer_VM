@@ -67,6 +67,8 @@ def replace_asset_card_cache(
     asset_id: str,
     card: dict[str, Any],
     updated_at: str,
+    *,
+    skip: set[str] | None = None,
 ) -> None:
     from .cards import strip_asset_card_raw
     from .vulnerabilities import deduplicate_asset_card_vulnerability_findings, iter_asset_card_vulnerability_groups
@@ -74,128 +76,131 @@ def replace_asset_card_cache(
     locks._lock_vulnerability_passport_writes(conn, shared=True)
     conn.execute("SELECT asset_id FROM asset_cards WHERE asset_id=%s FOR UPDATE", (asset_id,))
 
-    nodes = [item for item in card.get("nodes") or [] if isinstance(item, dict)]
-    collections = [item for item in card.get("collections") or [] if isinstance(item, dict)]
-    table_rows = [item for item in card.get("table_rows") or [] if isinstance(item, dict)]
-
+    skip = skip or set()
     with conn.cursor() as cur:
-        _merge_structure(
-            cur, asset_id,
-            "asset_card_nodes",
-            (
-                "asset_id", "path", "title", "display_name", "object_id", "object_type",
-                "vulnerability_level", "data_json", "node_json", "updated_at",
-            ),
-            [
+        if "nodes" not in skip:
+            nodes = [item for item in card.get("nodes") or [] if isinstance(item, dict)]
+            _merge_structure(
+                cur, asset_id,
+                "asset_card_nodes",
                 (
-                    asset_id,
-                    clean_value(node.get("path")) or "",
-                    clean_value(node.get("title")),
-                    clean_value(node.get("display_name")),
-                    clean_value(node.get("object_id")),
-                    clean_value(node.get("type")),
-                    clean_value(node.get("vulnerability_level")),
-                    json.dumps(strip_asset_card_raw(node.get("data") or {}), ensure_ascii=False),
-                    json.dumps(strip_asset_card_raw(node), ensure_ascii=False),
-                    updated_at,
-                )
-                for node in nodes
-                if clean_value(node.get("path"))
-            ],
-        )
-
-        _merge_structure(
-            cur, asset_id,
-            "asset_card_collections",
-            (
-                "asset_id", "path", "name", "title", "value_type", "kind", "parent_type",
-                "parent_object_id", "reported_count", "fetched_count", "truncated",
-                "collection_json", "updated_at",
-            ),
-            [
-                (
-                    asset_id,
-                    clean_value(collection.get("path")) or "",
-                    clean_value(collection.get("name")),
-                    clean_value(collection.get("title")),
-                    clean_value(collection.get("type")),
-                    clean_value(collection.get("kind")),
-                    clean_value(collection.get("parent_type")),
-                    clean_value(collection.get("parent_object_id")),
-                    safe_int(collection.get("count")),
-                    safe_int(collection.get("fetched_count")),
-                    bool(collection.get("truncated")),
-                    json.dumps(strip_asset_card_raw({k: v for k, v in collection.items() if k != "items"}), ensure_ascii=False),
-                    updated_at,
-                )
-                for collection in collections
-                if clean_value(collection.get("path"))
-            ],
-        )
-
-        item_rows: list[tuple[Any, ...]] = []
-        for collection in collections:
-            collection_path = clean_value(collection.get("path"))
-            if not collection_path:
-                continue
-            items = collection.get("items")
-            if not isinstance(items, list):
-                items = []
-            for index, item in enumerate(items):
-                item_doc = item if isinstance(item, dict) else {"path": f"{collection_path}[{index}]", "value": item}
-                data = item_doc.get("data") if isinstance(item_doc.get("data"), dict) else {}
-                item_rows.append(
+                    "asset_id", "path", "title", "display_name", "object_id", "object_type",
+                    "vulnerability_level", "data_json", "node_json", "updated_at",
+                ),
+                [
                     (
                         asset_id,
-                        collection_path,
-                        index,
-                        clean_value(item_doc.get("path")) or f"{collection_path}[{index}]",
-                        clean_value(item_doc.get("display_name")),
-                        clean_value(item_doc.get("object_id")),
-                        clean_value(item_doc.get("type")),
-                        clean_value(item_doc.get("vulnerability_level")),
-                        json.dumps(strip_asset_card_raw(data), ensure_ascii=False),
-                        json.dumps(strip_asset_card_raw(item_doc), ensure_ascii=False),
+                        clean_value(node.get("path")) or "",
+                        clean_value(node.get("title")),
+                        clean_value(node.get("display_name")),
+                        clean_value(node.get("object_id")),
+                        clean_value(node.get("type")),
+                        clean_value(node.get("vulnerability_level")),
+                        json.dumps(strip_asset_card_raw(node.get("data") or {}), ensure_ascii=False),
+                        json.dumps(strip_asset_card_raw(node), ensure_ascii=False),
                         updated_at,
                     )
-                )
-        _merge_structure(
-            cur, asset_id,
-            "asset_card_collection_items",
-            (
-                "asset_id", "collection_path", "item_index", "item_path", "display_name",
-                "object_id", "object_type", "vulnerability_level", "data_json", "item_json",
-                "updated_at",
-            ),
-            item_rows,
-        )
+                    for node in nodes
+                    if clean_value(node.get("path"))
+                ],
+            )
 
-        _merge_structure(
-            cur, asset_id,
-            "asset_card_table_rows",
-            (
-                "asset_id", "row_order", "path", "name", "title", "value_text", "value_type",
-                "kind", "parent_type", "parent_object_id", "row_json", "updated_at",
-            ),
-            [
+        if "collections" not in skip:
+            collections = [item for item in card.get("collections") or [] if isinstance(item, dict)]
+            _merge_structure(
+                cur, asset_id,
+                "asset_card_collections",
                 (
-                    asset_id,
-                    index,
-                    clean_value(row.get("path")) or "",
-                    clean_value(row.get("name")),
-                    clean_value(row.get("title")),
-                    clean_value(row.get("value")),
-                    clean_value(row.get("type")),
-                    clean_value(row.get("kind")),
-                    clean_value(row.get("parent_type")),
-                    clean_value(row.get("parent_object_id")),
-                    json.dumps(strip_asset_card_raw(row), ensure_ascii=False),
-                    updated_at,
-                )
-                for index, row in enumerate(table_rows)
-                if clean_value(row.get("path"))
-            ],
-        )
+                    "asset_id", "path", "name", "title", "value_type", "kind", "parent_type",
+                    "parent_object_id", "reported_count", "fetched_count", "truncated",
+                    "collection_json", "updated_at",
+                ),
+                [
+                    (
+                        asset_id,
+                        clean_value(collection.get("path")) or "",
+                        clean_value(collection.get("name")),
+                        clean_value(collection.get("title")),
+                        clean_value(collection.get("type")),
+                        clean_value(collection.get("kind")),
+                        clean_value(collection.get("parent_type")),
+                        clean_value(collection.get("parent_object_id")),
+                        safe_int(collection.get("count")),
+                        safe_int(collection.get("fetched_count")),
+                        bool(collection.get("truncated")),
+                        json.dumps(strip_asset_card_raw({k: v for k, v in collection.items() if k != "items"}), ensure_ascii=False),
+                        updated_at,
+                    )
+                    for collection in collections
+                    if clean_value(collection.get("path"))
+                ],
+            )
+
+            item_rows: list[tuple[Any, ...]] = []
+            for collection in collections:
+                collection_path = clean_value(collection.get("path"))
+                if not collection_path:
+                    continue
+                items = collection.get("items")
+                if not isinstance(items, list):
+                    items = []
+                for index, item in enumerate(items):
+                    item_doc = item if isinstance(item, dict) else {"path": f"{collection_path}[{index}]", "value": item}
+                    data = item_doc.get("data") if isinstance(item_doc.get("data"), dict) else {}
+                    item_rows.append(
+                        (
+                            asset_id,
+                            collection_path,
+                            index,
+                            clean_value(item_doc.get("path")) or f"{collection_path}[{index}]",
+                            clean_value(item_doc.get("display_name")),
+                            clean_value(item_doc.get("object_id")),
+                            clean_value(item_doc.get("type")),
+                            clean_value(item_doc.get("vulnerability_level")),
+                            json.dumps(strip_asset_card_raw(data), ensure_ascii=False),
+                            json.dumps(strip_asset_card_raw(item_doc), ensure_ascii=False),
+                            updated_at,
+                        )
+                    )
+            _merge_structure(
+                cur, asset_id,
+                "asset_card_collection_items",
+                (
+                    "asset_id", "collection_path", "item_index", "item_path", "display_name",
+                    "object_id", "object_type", "vulnerability_level", "data_json", "item_json",
+                    "updated_at",
+                ),
+                item_rows,
+            )
+
+        if "table_rows" not in skip:
+            table_rows = [item for item in card.get("table_rows") or [] if isinstance(item, dict)]
+            _merge_structure(
+                cur, asset_id,
+                "asset_card_table_rows",
+                (
+                    "asset_id", "row_order", "path", "name", "title", "value_text", "value_type",
+                    "kind", "parent_type", "parent_object_id", "row_json", "updated_at",
+                ),
+                [
+                    (
+                        asset_id,
+                        index,
+                        clean_value(row.get("path")) or "",
+                        clean_value(row.get("name")),
+                        clean_value(row.get("title")),
+                        clean_value(row.get("value")),
+                        clean_value(row.get("type")),
+                        clean_value(row.get("kind")),
+                        clean_value(row.get("parent_type")),
+                        clean_value(row.get("parent_object_id")),
+                        json.dumps(strip_asset_card_raw(row), ensure_ascii=False),
+                        updated_at,
+                    )
+                    for index, row in enumerate(table_rows)
+                    if clean_value(row.get("path"))
+                ],
+            )
 
     vulnerability_groups = iter_asset_card_vulnerability_groups(card.get("vulnerabilities"))
     group_rows = [
@@ -330,6 +335,14 @@ def replace_asset_card_cache(
                             WHERE (i.source_type, i.collection_id) = (g.source_type, g.collection_id))
         """, (asset_id,))
 
+    if (card.get("stats") or {}).get("complete") is True:
+        expected = (card.get("vulnerabilities") or {}).get("stats", {}).get("findings")
+        if expected is not None:
+            persisted = conn.execute(
+                "SELECT count(*) AS n FROM asset_card_vulnerabilities WHERE asset_id=%s", (asset_id,),
+            ).fetchone()
+            if not persisted or persisted["n"] != len(finding_rows) or expected != len(finding_rows) + duplicate_finding_count:
+                raise RuntimeError("Не подтверждена полнота сохранённых уязвимостей.")
     _reconcile_locked(conn, None, updated_at, asset_id=asset_id)
 
 

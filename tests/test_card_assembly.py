@@ -120,3 +120,34 @@ def test_cutoff_produces_warnings_for_explicit_and_metadata_only_collections():
         "max depth reached before node asset.device",
     ]
     assert adapter.stats["node_requests"] == adapter.stats["collection_requests"] == 0
+
+
+def test_window_refills_before_slow_request_and_retains_order(monkeypatch):
+    from app.services import asset_card_builder as builder
+
+    ready = threading.Event()
+    resources = AssetResources(
+        semaphore=threading.BoundedSemaphore(2),
+        client_factory=lambda _: SimpleNamespace(session=SimpleNamespace(close=lambda: None)),
+    )
+    monkeypatch.setattr(builder, "resources", lambda: resources)
+    executor = builder.AssetCardRequestExecutor(auth=None, token="", workers=2)
+
+    def slow(_):
+        assert ready.wait(3)
+        return "first"
+
+    def fail(_):
+        raise ValueError("middle")
+
+    try:
+        results = executor.map_labeled_settled([
+            ("one", slow), ("two", fail), ("three", lambda _: ready.set() or "third"),
+        ])
+        assert results[0] == ("first", None)
+        assert isinstance(results[1][1], ValueError)
+        assert results[2] == ("third", None)
+        assert executor.discovered == executor.completed == 3
+        assert executor.peak_active <= 2
+    finally:
+        executor.close()

@@ -11,6 +11,7 @@ from ...persistence.locks import _ASSET_CARD_BUILD_ADMISSION_LOCK, _AssetCardBui
 from ..operations import register_operation
 from ..scan_tasks.postprocess import decode_scan_postprocess_run
 from ..scan_tasks.tasks import _decode_scan_task
+from . import guard
 
 ASSET_CARD_BUILD_JOB_LIMIT = 2
 
@@ -135,6 +136,8 @@ def create_asset_card_build_jobs(
                 "SELECT pg_advisory_xact_lock(%s, %s)",
                 _ASSET_CARD_BUILD_ADMISSION_LOCK,
             )
+            if not guard.available(conn, asset_ids):
+                return None
             capacity = conn.execute(
                 """
                 SELECT
@@ -147,7 +150,12 @@ def create_asset_card_build_jobs(
             ).fetchone()
             active_count = int((capacity or {}).get("active_count") or 0)
             duplicate_asset_count = int((capacity or {}).get("duplicate_asset_count") or 0)
-            if duplicate_asset_count or active_count + len(normalized) > ASSET_CARD_BUILD_JOB_LIMIT:
+            capacity_limit = ASSET_CARD_BUILD_JOB_LIMIT
+            if any(item["request"].get("parent_operation_id") for item in normalized):
+                from ...core.config import get_settings
+
+                capacity_limit = get_settings().scan_card_build_slots
+            if duplicate_asset_count or active_count + len(normalized) > capacity_limit:
                 return None
 
             for item in normalized:

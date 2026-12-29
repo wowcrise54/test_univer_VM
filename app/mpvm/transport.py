@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import warnings
 from contextlib import ExitStack
 from typing import Any
@@ -56,6 +57,14 @@ def build_retry_adapter() -> HTTPAdapter:
 
 
 class LimitedSession(DiagnosticSession):
+    def __init__(self) -> None:
+        super().__init__()
+        self._permit_wait_us = 0
+        self._http_us = 0
+
+    def telemetry(self) -> dict[str, int]:
+        return {**super().telemetry(), "permit_wait_us": self._permit_wait_us, "http_us": self._http_us}
+
     def _send_request(self, method: str, url: str, **kwargs: Any) -> Response:
         from ..services.personal_sessions import ReconnectRequired, invalidate, refresh
 
@@ -81,10 +90,18 @@ class LimitedSession(DiagnosticSession):
         from ..services.personal_sessions import check_request
 
         with ExitStack() as stack:
-            results = stack.enter_context(permit(url))
+            waiting = time.perf_counter_ns()
+            try:
+                results = stack.enter_context(permit(url))
+            finally:
+                self._permit_wait_us += (time.perf_counter_ns() - waiting) // 1000
             token = check_request(url, kwargs.get("headers"))
             before_mutation(method)
-            response = super()._send_request(method, url, **kwargs)
+            started = time.perf_counter_ns()
+            try:
+                response = super()._send_request(method, url, **kwargs)
+            finally:
+                self._http_us += (time.perf_counter_ns() - started) // 1000
             results.append(response)
             if kwargs.get("stream"):
                 held = stack.pop_all()

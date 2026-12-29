@@ -24,7 +24,7 @@ class ExecutionLimits:
         scans = min(10, settings.scan_postprocess_workers)
         return cls(
             requests=requests,
-            card_requests=min(requests, 20, settings.asset_card_request_workers),
+            card_requests=min(requests, 8, settings.asset_card_request_workers),
             scans=scans,
             card_refresh=min(scans, settings.asset_card_refresh_workers),
             scan_assets=min(4, settings.scan_asset_process_workers),

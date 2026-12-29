@@ -36,6 +36,27 @@ def test_background_build_matches_live_query_and_catches_cross_host_spread(risk_
     assert risk_projection.read() == repository.compute_summary()
 
 
+def test_metadata_is_current_and_repeated_case_events_are_incremental(risk_data):
+    risk_projection.refresh(Event(), force=True)
+    with connect() as conn:
+        conn.execute("UPDATE asset_cards SET last_seen=last_seen, stats_json='{}' WHERE asset_id='asset-a'")
+    assert risk_projection.refresh(Event()) == "current"
+    with connect() as conn:
+        conn.execute("UPDATE remediation_cases SET status='resolved' WHERE case_id='case-low'")
+        conn.execute("""
+            INSERT INTO runtime_outbox(topic,asset_id,changed_keys)
+            SELECT 'RiskCasesChanged','',ARRAY['low-key'] FROM generate_series(1,270)
+        """)
+    assert risk_projection.refresh(Event()) == "incremental"
+    incremental = risk_projection.read()
+    assert risk_projection.refresh(Event(), force=True) == "full"
+    assert incremental == risk_projection.read() == RiskRepository().compute_summary()
+    with connect() as conn:
+        conn.execute("DELETE FROM asset_cards WHERE asset_id='asset-a'")
+    assert risk_projection.refresh(Event()) == "full"
+    assert risk_projection.read() == RiskRepository().compute_summary()
+
+
 def test_projection_cancellation_is_atomic_and_does_not_consume_a_write(risk_data, monkeypatch):
     risk_projection.refresh(Event())
     stop = Event()

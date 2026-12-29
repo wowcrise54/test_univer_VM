@@ -13,8 +13,8 @@ from .risk_model import MODEL_VERSION, RISK_COUNTS, _risk_sql, queue_source
 _LOCK = 530_951_729_318_349
 _CHANGE_LIMIT = 256
 _REVISION = """
-    SELECT coalesce(sum(coverage + remediation + passports + context),0)::bigint AS source_revision,
-           coalesce(sum(coverage + passports + context),0)::bigint AS dimensions
+    SELECT coalesce(sum(card_membership + remediation + passports + context),0)::bigint AS source_revision,
+           coalesce(sum(card_membership + passports + context),0)::bigint AS dimensions
     FROM snapshot_revisions
 """
 _SOURCE = f"""
@@ -53,12 +53,15 @@ def schedule(conn: Connection[jobs.Row]) -> None:
 
 
 def _changes(conn: Connection[jobs.Row]) -> list[str] | None:
+    # Repeated changes to the same few cases count once, even in a long burst.
     events = conn.execute(f"""
-        SELECT changed_keys FROM runtime_outbox WHERE {_PENDING} ORDER BY id LIMIT %s
+        SELECT DISTINCT changed.key FROM runtime_outbox e
+        CROSS JOIN LATERAL unnest(coalesce(e.changed_keys, ARRAY[NULL]::text[])) changed(key)
+        WHERE {_PENDING} LIMIT %s
     """, (_CHANGE_LIMIT + 1,)).fetchall()
-    if len(events) > _CHANGE_LIMIT or any(event["changed_keys"] is None for event in events):
+    if len(events) > _CHANGE_LIMIT or any(event["key"] is None for event in events):
         return None
-    keys = {key for event in events for key in event["changed_keys"]}
+    keys = {event["key"] for event in events}
     keys.update(row["vulnerability_key"] for row in conn.execute("""
         SELECT vulnerability_key FROM risk_projection_keys WHERE valid_until<=now() LIMIT %s
     """, (_CHANGE_LIMIT + 1,)))

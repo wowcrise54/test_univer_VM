@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import ExitStack
 from typing import Any
 
 from ..contracts import ASSET_CARD_MAX_DEPTH
@@ -22,6 +23,7 @@ from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from ..mpvm_lanes import background_call
 from ..repositories.asset_cards import build_jobs as build_jobs_repo
 from ..repositories.asset_cards import cards as cards_repo
+from ..repositories.asset_cards import guard
 from ..repositories.scan_tasks import postprocess as postprocess_repo
 from ..services.asset_card_builder import AssetCardBuildCancelled, AssetCardRequestExecutor
 
@@ -47,12 +49,14 @@ def run_asset_card_build_job(
     trace_id: str | None = None,
 ) -> None:
     deps = ports()
+    waiting = time.perf_counter()
     acquired = False
     try:
         while not cancel_event.is_set():
             acquired = deps.ASSET_CARD_BUILD_SEMAPHORE.acquire(timeout=0.25)
             if acquired:
                 break
+        request = {**request, "slot_wait_ms": round(float(request.get("slot_wait_ms", 0)) + (time.perf_counter() - waiting) * 1000, 2)}
         with diagnostic_context(
             trace_id=trace_id or new_trace_id(),
             job_id=job_id,
@@ -118,6 +122,7 @@ def _run_asset_card_build_job(
     cancel_event: threading.Event,
 ) -> None:
     deps = ports()
+    ownership = ExitStack()
     executor: AssetCardRequestExecutor | None = None
     stage = "starting"
     progress_percent = ASSET_CARD_STAGE_PROGRESS[stage]
@@ -130,7 +135,7 @@ def _run_asset_card_build_job(
         nonlocal last_progress_write
         with progress_lock:
             now = time.monotonic()
-            if not force and completed < discovered and now - last_progress_write < 1.0:
+            if not force and now - last_progress_write < 1.0:
                 return
             last_progress_write = now
             card_stats: Any = card.get("stats") if isinstance(card, dict) else {}
@@ -212,6 +217,13 @@ def _run_asset_card_build_job(
             log_event("asset-card-build", "build.cancelled", reason="cancelled_before_start")
             return
 
+        ownership.enter_context(guard.hold([str(request["asset_id"])]))
+        waiting = time.perf_counter()
+        try:
+            ownership.enter_context(guard.build_slot(cancel_event))
+        except guard.SaveCancelled as exc:
+            raise AssetCardBuildCancelled("Cancelled while waiting for build slot.") from exc
+        slot_wait_ms = round(request.get("slot_wait_ms", 0) + (time.perf_counter() - waiting) * 1000, 2)
         executor = AssetCardRequestExecutor(
             auth=auth,
             token=token,
@@ -238,8 +250,12 @@ def _run_asset_card_build_job(
             raise AssetCardBuildCancelled("Cancelled before saving.")
         stats = card.setdefault("stats", {})
         stats["build_job_id"] = job_id
+        stats["slot_wait_ms"] = slot_wait_ms
         set_stage("saving", card=card)
-        saved = cards_repo.upsert_asset_card(card)
+        try:
+            saved = cards_repo.upsert_asset_card(card, cancel_event=cancel_event)
+        except guard.SaveCancelled as exc:
+            raise AssetCardBuildCancelled("Cancelled while saving.") from exc
         if not saved:
             if stats.get("complete") is False:
                 raise RuntimeError("Неполная сборка. Сохранена прежняя карточка, удаление из MP VM запрещено.")
@@ -293,6 +309,11 @@ def _run_asset_card_build_job(
             duration_ms=round((time.perf_counter() - build_started_at) * 1000, 2),
         )
     finally:
-        if executor:
-            executor.close()
-        unregister_asset_card_build_job(job_id)
+        try:
+            if executor:
+                executor.close()
+        finally:
+            try:
+                ownership.close()
+            finally:
+                unregister_asset_card_build_job(job_id)

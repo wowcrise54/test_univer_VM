@@ -231,16 +231,19 @@ def test_docker_missing_last_page_blocks_removal(remote, monkeypatch):
     assert db.get_asset_card_summary("asset-1")["stats"]["complete"] is False
 
 
-@pytest.mark.parametrize("scenario", ["complete", "missing", "legacy", "warning", "new_failure"])
+@pytest.mark.parametrize("scenario", ["complete", "already_removed", "missing", "legacy", "warning", "new_failure"])
 def test_export_cannot_bypass_card_check(remote, scenario):
     process()
     remote.remove_assets.assert_called_once()
     remote.reset_mock()
     ids = ["asset-1"]
-    if scenario == "new_failure":
+    if scenario == "complete":
+        # A newly committed snapshot is eligible. The already consumed one is not.
+        db.upsert_asset_card(db.get_asset_card("asset-1"))
+    elif scenario == "new_failure":
         remote.get_asset_tree_collection.side_effect = MpVmApiError("timeout")
         process()
-    elif scenario != "complete":
+    elif scenario != "already_removed":
         ids.append("asset-2")
         if scenario != "missing":
             stats = {} if scenario == "legacy" else {
@@ -278,3 +281,54 @@ def test_vulnerability_pages_are_not_limited_to_5000(remote):
     ]
     with db.connect() as conn:
         assert conn.execute("SELECT count(*) AS n FROM asset_card_vulnerabilities").fetchone()["n"] == 5001
+
+
+def test_large_drop_requires_consistent_header_but_accepts_confirmed_change(remote):
+    def collect(count, header):
+        remote.get_asset_vulnerabilities_header.return_value = {"osSoftVulnerabilitiesCount": header}
+        remote.get_asset_vulnerability_groups.side_effect = lambda _, kind, __: (
+            {"items": [{"id": "g", "vulnerabilitiesCount": count}], "vulnerabilitiesCount": count}
+            if kind == "HostOSVulnerabilities" else {"items": [], "vulnerabilitiesCount": 0}
+        )
+        remote.get_asset_vulnerability_collection.side_effect = lambda *args, limit, offset: [
+            {"id": str(i), "name": f"test-{i}"} for i in range(offset, min(offset + limit, count))
+        ]
+        return asset_card_builder.build_asset_card(
+            client=remote, token="test", asset_id="asset-1", timeline_timestamp=None,
+            limit_per_collection=1000, max_items_per_collection=5000, max_depth=5,
+        )
+
+    full = collect(2168, 2168)
+    assert full["stats"]["complete"] and db.upsert_asset_card(full)
+    for header in (2168, None, False, 0):
+        partial = collect(32, header)
+        assert not partial["stats"]["complete"]
+        assert db.upsert_asset_card(partial) is None
+        with db.connect() as conn:
+            assert conn.execute("SELECT count(*) AS n FROM asset_card_vulnerabilities").fetchone()["n"] == 2168
+    fixed = collect(32, 32)
+    assert fixed["stats"]["complete"] and db.upsert_asset_card(fixed)
+    with db.connect() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM asset_card_vulnerabilities").fetchone()["n"] == 32
+    remote.remove_assets.assert_not_called()
+
+
+def test_guard_held_until_remote_poll_finishes(remote):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.repositories.asset_cards import build_jobs
+
+    def try_other_worker():
+        return build_jobs.create_asset_card_build_job(
+            "other", trace_id=None, operation="refresh", asset_id="asset-1", request={"asset_id": "asset-1"},
+        )
+
+    def poll(*args, **kwargs):
+        with ThreadPoolExecutor(1) as other:
+            assert other.submit(try_other_worker).result(timeout=10) is None
+        return True, "done", {}
+
+    remote.wait_for_asset_removal.side_effect = poll
+    process()
+    assert postprocess.update_scan_postprocess_item.call_args.kwargs["status"] == "completed"
+    assert try_other_worker()

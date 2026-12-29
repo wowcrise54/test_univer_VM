@@ -4,6 +4,7 @@ from typing import Any
 from ..mpvm.client import MpVmClient
 from ..mpvm.task_status import parse_asset_removal_operation
 from ..repositories import external_operations as journal
+from ..repositories.asset_cards import guard
 from .mpvm_capacity import origin
 
 
@@ -14,6 +15,7 @@ def start(client: MpVmClient, token: str, assets: list[str], key: str, *, resume
     if existing:
         return existing
     try:
+        guard.verify()
         operation = client.remove_assets(token, assets)
         journal.submitted(key, operation)
     except Exception as exc:

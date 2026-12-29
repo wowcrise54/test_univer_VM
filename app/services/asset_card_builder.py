@@ -177,24 +177,9 @@ class AssetCardRequestExecutor:
         count_progress: bool = True,
         label: str = "request",
     ) -> list[tuple[Any | None, Exception | None]]:
-        results: list[tuple[Any | None, Exception | None]] = []
-        for start in range(0, len(operations), self.worker_count):
-            if self.cancel_event.is_set():
-                raise AssetCardBuildCancelled("Asset card build was cancelled.")
-            # Keep the executor queue bounded. This also means cancellation stops
-            # the coordinator before it schedules another batch of requests.
-            futures = [
-                self.submit(operation, count_progress=count_progress, label=label)
-                for operation in operations[start : start + self.worker_count]
-            ]
-            for future in futures:
-                try:
-                    results.append((future.result(), None))
-                except AssetCardBuildCancelled:
-                    raise
-                except Exception as exc:
-                    results.append((None, exc))
-        return results
+        return self.map_labeled_settled(
+            [(label, operation) for operation in operations], count_progress=count_progress,
+        )
 
     def map_labeled_settled(
         self,
@@ -202,26 +187,32 @@ class AssetCardRequestExecutor:
         *,
         count_progress: bool = True,
     ) -> list[tuple[Any | None, Exception | None]]:
-        results: list[tuple[Any | None, Exception | None]] = []
-        for start in range(0, len(operations), self.worker_count):
+        # Refill individual slots as they finish. Preserve input order even
+        # when a slow page completes after the following pages.
+        results: list[tuple[Any | None, Exception | None]] = [(None, None)] * len(operations)
+        pending: dict[Future[Any], int] = {}
+        index = 0
+        while pending or index < len(operations):
             if self.cancel_event.is_set():
                 raise AssetCardBuildCancelled("Asset card build was cancelled.")
-            futures = [
-                self.submit(operation, count_progress=count_progress, label=label)
-                for label, operation in operations[start : start + self.worker_count]
-            ]
-            for future in futures:
+            while index < len(operations) and len(pending) < self.worker_count:
+                label, operation = operations[index]
+                pending[self.submit(operation, count_progress=count_progress, label=label)] = index
+                index += 1
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                position = pending.pop(future)
                 try:
-                    results.append((future.result(), None))
+                    results[position] = (future.result(), None)
                 except AssetCardBuildCancelled:
                     raise
                 except Exception as exc:
-                    results.append((None, exc))
+                    results[position] = (None, exc)
         return results
 
     def telemetry(self) -> dict[str, Any]:
         with self._progress_lock, self._telemetry_lock:
-            http = {"requests": 0, "retries": 0, "errors": 0, "rate_limited": 0}
+            http = {"requests": 0, "retries": 0, "errors": 0, "rate_limited": 0, "permit_wait_us": 0, "http_us": 0}
             for client in self._clients:
                 telemetry = getattr(client.session, "telemetry", None)
                 snapshot = telemetry() if callable(telemetry) else {}
@@ -234,6 +225,8 @@ class AssetCardRequestExecutor:
                 "request_duration_ms": {
                     key: round(value, 2) for key, value in sorted(self.request_duration_ms.items())
                 },
+                "permit_wait_ms": round(http.pop("permit_wait_us") / 1000, 2),
+                "http_duration_ms": round(http.pop("http_us") / 1000, 2),
                 "http": http,
             }
 
@@ -347,7 +340,7 @@ def build_asset_card(
         "asset_type": clean_text(root.get("type")),
         "docker_vulnerability_pdql": docker_vulnerability_pdql,
     }
-    phase_duration_ms: dict[str, float] = {}
+    phase_duration_ms = {"preparation": round((time.perf_counter() - build_started) * 1000, 2)}
 
     def timed_tree() -> None:
         started = time.perf_counter()

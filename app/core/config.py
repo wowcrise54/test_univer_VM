@@ -36,7 +36,9 @@ class Settings(BaseSettings):
     # Keep aggregate MP VM concurrency below the remote connection-pool default
     # (25), including when several asset-card builds run concurrently.
     background_request_limit: int = 12
-    asset_card_request_workers: int = 12
+    asset_card_request_workers: int = 4
+    scan_card_build_slots: int = Field(default=2, ge=1, le=2)
+    asset_card_reuse_sections: bool = True
     asset_card_refresh_workers: int = 10
     scan_postprocess_workers: int = 10
     scan_asset_process_workers: int = 4

@@ -299,6 +299,8 @@ def semantic_card(card):
         "stage_duration_ms",
         "peak_active_requests",
         "queue_wait_ms",
+        "permit_wait_ms",
+        "http_duration_ms",
         "request_counts",
         "request_duration_ms",
         "http",

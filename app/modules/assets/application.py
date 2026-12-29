@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +25,8 @@ from ...mpvm_identity import binding
 from ...repositories import operations as operations_repo
 from ...repositories.asset_cards import build_jobs as build_jobs_repo
 from ...repositories.asset_cards import cards as cards_repo
+from ...repositories.asset_cards import guard
+from ...repositories.external_operations import ReviewRequired
 from ...services.asset_card_build_jobs import register_asset_card_build_job
 from ...services.execution_mode import external, forward, invoke
 from .contracts import (
@@ -32,6 +36,15 @@ from .contracts import (
     AssetCardBuildRequest,
     AssetCardUpdateRequest,
 )
+
+
+@contextmanager
+def _exclusive_card(asset_id: str) -> Iterator[None]:
+    try:
+        with guard.hold([asset_id]), guard.build_slot():
+            yield
+    except (guard.AssetBusy, ReviewRequired) as exc:
+        raise ServiceError(status_code=409, detail=str(exc)) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,33 +94,34 @@ class AssetCommands:
             raise ServiceError(status_code=422, detail="asset_id is required")
         docker_pdql = validate_docker_vulnerability_pdql(payload.docker_vulnerability_pdql)
 
-        try:
-            card = deps.build_asset_card(
-                client=client,
-                token=token,
-                asset_id=asset_id,
-                timeline_timestamp=payload.timeline_timestamp,
-                limit_per_collection=payload.limit_per_collection,
-                max_items_per_collection=payload.max_items_per_collection,
-                max_depth=payload.max_depth,
-                docker_vulnerability_pdql=docker_pdql,
-            )
-        except (MpVmApiError, requests.RequestException) as exc:
-            raise request_error(exc) from exc
+        with _exclusive_card(asset_id):
+            try:
+                card = deps.build_asset_card(
+                    client=client,
+                    token=token,
+                    asset_id=asset_id,
+                    timeline_timestamp=payload.timeline_timestamp,
+                    limit_per_collection=payload.limit_per_collection,
+                    max_items_per_collection=payload.max_items_per_collection,
+                    max_depth=payload.max_depth,
+                    docker_vulnerability_pdql=docker_pdql,
+                )
+            except (MpVmApiError, requests.RequestException) as exc:
+                raise request_error(exc) from exc
 
-        saved_card = cards_repo.upsert_asset_card(card) if payload.save_to_db else None
-        if saved_card is not None and (card.get("stats") or {}).get("complete") is not False:
-            deps.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))
-            deps.capture_vulnerability_snapshot(
-                "asset_card_build",
-                deps.current_trace_id() or str(uuid.uuid4()),
-            )
-        return {
-            "asset_id": asset_id,
-            "card": sanitize_asset_card_for_response(card),
-            "saved_card": saved_card,
-            "saved": saved_card is not None,
-        }
+            saved_card = cards_repo.upsert_asset_card(card) if payload.save_to_db else None
+            if saved_card is not None and (card.get("stats") or {}).get("complete") is not False:
+                deps.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))
+                deps.capture_vulnerability_snapshot(
+                    "asset_card_build",
+                    deps.current_trace_id() or str(uuid.uuid4()),
+                )
+            return {
+                "asset_id": asset_id,
+                "card": sanitize_asset_card_for_response(card),
+                "saved_card": saved_card,
+                "saved": saved_card is not None,
+            }
 
     def create_asset_card_build_job(
         self,
@@ -305,40 +319,45 @@ class AssetCommands:
 
         client, token = deps.require_mpvm()
         docker_pdql = validate_docker_vulnerability_pdql(payload.docker_vulnerability_pdql)
-        try:
-            card = deps.build_asset_card(
-                client=client,
-                token=token,
-                asset_id=asset_id,
-                timeline_timestamp=payload.timeline_timestamp,
-                limit_per_collection=payload.limit_per_collection,
-                max_items_per_collection=payload.max_items_per_collection,
-                max_depth=payload.max_depth,
-                docker_vulnerability_pdql=docker_pdql,
-            )
-        except (MpVmApiError, requests.RequestException) as exc:
-            raise request_error(exc) from exc
+        with _exclusive_card(asset_id):
+            try:
+                card = deps.build_asset_card(
+                    client=client,
+                    token=token,
+                    asset_id=asset_id,
+                    timeline_timestamp=payload.timeline_timestamp,
+                    limit_per_collection=payload.limit_per_collection,
+                    max_items_per_collection=payload.max_items_per_collection,
+                    max_depth=payload.max_depth,
+                    docker_vulnerability_pdql=docker_pdql,
+                )
+            except (MpVmApiError, requests.RequestException) as exc:
+                raise request_error(exc) from exc
 
-        saved_card = cards_repo.upsert_asset_card(card)
-        if (card.get("stats") or {}).get("complete") is False:
-            raise ServiceError(status_code=409, detail="Неполная сборка. Предыдущая карточка не заменена.")
-        if not saved_card:
-            raise ServiceError(status_code=500, detail="Updated asset card could not be saved.")
-        deps.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))
-        deps.capture_vulnerability_snapshot(
-            "asset_card_update",
-            deps.current_trace_id() or str(uuid.uuid4()),
-        )
-        return {
-            "asset_id": asset_id,
-            "card": sanitize_asset_card_for_response(card),
-            "saved_card": saved_card,
-            "updated": True,
-        }
+            saved_card = cards_repo.upsert_asset_card(card)
+            if (card.get("stats") or {}).get("complete") is False:
+                raise ServiceError(status_code=409, detail="Неполная сборка. Предыдущая карточка не заменена.")
+            if not saved_card:
+                raise ServiceError(status_code=500, detail="Updated asset card could not be saved.")
+            deps.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))
+            deps.capture_vulnerability_snapshot(
+                "asset_card_update",
+                deps.current_trace_id() or str(uuid.uuid4()),
+            )
+            return {
+                "asset_id": asset_id,
+                "card": sanitize_asset_card_for_response(card),
+                "saved_card": saved_card,
+                "updated": True,
+            }
 
     def delete_local_asset_card(self, asset_id: str) -> dict[str, Any]:
         deps = self.deps
-        if not cards_repo.delete_asset_card(asset_id):
+        try:
+            deleted = cards_repo.delete_asset_card(asset_id)
+        except (guard.AssetBusy, ReviewRequired) as exc:
+            raise ServiceError(status_code=409, detail=str(exc)) from exc
+        if not deleted:
             raise ServiceError(status_code=404, detail="Asset card not found in local DB.")
         deps.capture_vulnerability_snapshot(
             "asset_card_delete",

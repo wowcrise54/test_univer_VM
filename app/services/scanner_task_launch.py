@@ -23,6 +23,7 @@ from ..mpvm.scanner_task_rows import build_precheck_task_name, remote_scanner_ta
 from ..persistence import codecs
 from ..repositories import assets as assets_repo
 from ..repositories import operations as operations_repo
+from ..repositories.asset_cards import guard
 from ..repositories.asset_cards.cards import saved_card_stats_for_removal
 from ..repositories.scan_tasks import postprocess as postprocess_repo
 from ..repositories.scan_tasks import tasks as tasks_repo
@@ -700,42 +701,43 @@ def remove_assets_after_export(
         )
         return {"status": "skipped", "message": "No asset IDs found.", "asset_count": 0}
 
-    saved = saved_card_stats_for_removal(resolved_asset_ids)
-    if not all(complete_for_removal(saved.get(asset_id), asset_id) for asset_id in resolved_asset_ids):
-        message = "Удаление пропущено. Полнота локальных карточек подтверждена не для всех активов."
-        assets_repo.record_asset_removal(
-            import_run_id=import_run_id, operation_id=None, asset_ids=resolved_asset_ids,
-            status="skipped", message=message,
+    with guard.hold(resolved_asset_ids):
+        saved = saved_card_stats_for_removal(resolved_asset_ids)
+        if not all(complete_for_removal(saved.get(asset_id), asset_id) for asset_id in resolved_asset_ids):
+            message = "Удаление пропущено. Полнота локальных карточек подтверждена не для всех активов."
+            assets_repo.record_asset_removal(
+                import_run_id=import_run_id, operation_id=None, asset_ids=resolved_asset_ids,
+                status="skipped", message=message,
+            )
+            return {"status": "skipped", "message": message, "asset_count": 0, "resolution_source": resolution_source}
+
+        from uuid import uuid4
+
+        key = f"export:{import_run_id if import_run_id is not None else uuid4()}"
+        operation_id = asset_removal.start(client, token, resolved_asset_ids, key)
+        ok, message, raw_response = client.wait_for_asset_removal(
+            token,
+            operation_id,
+            timeout_seconds=timeout_minutes * 60,
+            poll_seconds=poll_seconds,
         )
-        return {"status": "skipped", "message": message, "asset_count": 0, "resolution_source": resolution_source}
-
-    from uuid import uuid4
-
-    key = f"export:{import_run_id if import_run_id is not None else uuid4()}"
-    operation_id = asset_removal.start(client, token, resolved_asset_ids, key)
-    ok, message, raw_response = client.wait_for_asset_removal(
-        token,
-        operation_id,
-        timeout_seconds=timeout_minutes * 60,
-        poll_seconds=poll_seconds,
-    )
-    asset_removal.record_result(key, operation_id, ok, raw_response)
-    status = "completed" if ok else "failed"
-    assets_repo.record_asset_removal(
-        import_run_id=import_run_id,
-        operation_id=operation_id,
-        asset_ids=resolved_asset_ids,
-        status=status,
-        message=message,
-        raw_response=raw_response,
-    )
-    return {
-        "status": status,
-        "operation_id": operation_id,
-        "asset_count": len(resolved_asset_ids),
-        "resolution_source": resolution_source,
-        "message": message,
-    }
+        asset_removal.record_result(key, operation_id, ok, raw_response)
+        status = "completed" if ok else "failed"
+        assets_repo.record_asset_removal(
+            import_run_id=import_run_id,
+            operation_id=operation_id,
+            asset_ids=resolved_asset_ids,
+            status=status,
+            message=message,
+            raw_response=raw_response,
+        )
+        return {
+            "status": status,
+            "operation_id": operation_id,
+            "asset_count": len(resolved_asset_ids),
+            "resolution_source": resolution_source,
+            "message": message,
+        }
 
 
 def resolve_asset_ids_by_ips(

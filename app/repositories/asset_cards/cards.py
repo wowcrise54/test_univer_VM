@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from threading import Event
 from typing import Any
 
 from psycopg import Connection
@@ -17,6 +19,7 @@ from ...persistence.sql import validated_sort_sql
 from ..jobs import inventory_updated
 from ..scan_tasks.postprocess import assert_owner
 from ..search_patterns import contains_literal
+from . import guard, sections
 from .inventory import replace_asset_card_software_inventory
 from .queries import canonical_asset_card_id
 from .search_index import build_asset_card_search_rows, replace_asset_card_search_index
@@ -38,6 +41,11 @@ def saved_card_stats_for_removal(asset_ids: list[str]) -> dict[str, dict[str, An
             SELECT c.asset_id, c.stats_json FROM asset_cards c
             WHERE c.asset_id = ANY(%s::text[])
               AND NOT EXISTS (
+                  SELECT FROM external_operations e
+                  WHERE e.asset_ids @> ARRAY[c.asset_id]::text[] AND e.state='completed'
+                    AND e.created_at >= c.last_seen::timestamptz
+              )
+              AND NOT EXISTS (
                   SELECT FROM asset_card_build_jobs j WHERE j.asset_id = c.asset_id
                   -- Jobs store whole seconds. A different job in the same
                   -- second may be a failed refresh after this snapshot.
@@ -53,14 +61,13 @@ def saved_card_stats_for_removal(asset_ids: list[str]) -> dict[str, dict[str, An
     return {row["asset_id"]: json_loads(row["stats_json"], {}) for row in rows}
 
 
-def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
+def upsert_asset_card(card: dict[str, Any], *, cancel_event: Event | None = None) -> dict[str, Any] | None:
     schema.init_db()
-    write_started = datetime.now(UTC)
     # Separate merge statements can encounter shared selectors in opposite
     # orders. The entire unit of work, including history, rolls back together.
     for attempt in range(3):
         try:
-            saved = _save_card(card, write_started)
+            saved = _save_card(card, cancel_event)
             break
         except DeadlockDetected:
             if attempt == 2:
@@ -82,7 +89,7 @@ def upsert_asset_card(card: dict[str, Any]) -> dict[str, Any] | None:
     return result
 
 
-def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str, Any] | None, str, float] | None:
+def _save_card(card: dict[str, Any], cancel_event: Event | None) -> tuple[dict[str, Any] | None, str, float] | None:
     root = card.get("root")
     if not isinstance(root, dict):
         root = {}
@@ -98,9 +105,26 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
     ip_address = clean_value(data.get("ipAddress"))
     # A partial first snapshot is useful for diagnostics, but must never
     # replace an archived card, including a card rebound to a canonical id.
-    incomplete = (card.get("stats") or {}).get("complete") is False
+    stats = card.get("stats") or {}
+    incomplete = stats.get("complete") is False or bool(stats.get("warnings"))
+    if stats.get("remote_asset_id") and stats["remote_asset_id"] != remote_asset_id:
+        return None
 
     with connection.connect() as conn:
+        waiting = time.perf_counter()
+        if cancel_event is None:
+            conn.execute("SELECT pg_advisory_xact_lock(1297106512, 1)")
+        else:
+            while not cancel_event.is_set():
+                locked = conn.execute("SELECT pg_try_advisory_xact_lock(1297106512, 1) AS ok").fetchone()
+                if locked and locked["ok"]:
+                    break
+                cancel_event.wait(0.25)
+            if cancel_event.is_set():
+                raise guard.SaveCancelled()
+        write_started = time.perf_counter()
+        if isinstance(card.setdefault("stats", {}), dict):
+            card["stats"]["save_wait_ms"] = round((write_started - waiting) * 1000, 2)
         locks._lock_vulnerability_passport_writes(conn, shared=True)
         current = datetime.now(UTC).isoformat(timespec="microseconds")
         asset_id = canonical_asset_card_id(
@@ -110,6 +134,15 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
             hostname=hostname,
             ip_address=ip_address,
         )
+        guard.ensure_writable(conn, [remote_asset_id, asset_id])
+        inputs, skip = sections.plan(conn, asset_id, card)
+
+        def structure_json(section: str) -> str:
+            # ON CONFLICT retains the existing TOAST document on a proven hit.
+            if section in skip:
+                return "[]"
+            return json.dumps(strip_asset_card_raw(card.get(section) or []), ensure_ascii=False)
+
         row = conn.execute(
             """
             INSERT INTO asset_cards (
@@ -135,11 +168,11 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                     THEN asset_cards.root_json ELSE EXCLUDED.root_json END,
                 metadata_json = CASE WHEN asset_cards.metadata_json = EXCLUDED.metadata_json
                     THEN asset_cards.metadata_json ELSE EXCLUDED.metadata_json END,
-                nodes_json = CASE WHEN asset_cards.nodes_json = EXCLUDED.nodes_json
+                nodes_json = CASE WHEN %s OR asset_cards.nodes_json = EXCLUDED.nodes_json
                     THEN asset_cards.nodes_json ELSE EXCLUDED.nodes_json END,
-                collections_json = CASE WHEN asset_cards.collections_json = EXCLUDED.collections_json
+                collections_json = CASE WHEN %s OR asset_cards.collections_json = EXCLUDED.collections_json
                     THEN asset_cards.collections_json ELSE EXCLUDED.collections_json END,
-                table_rows_json = CASE WHEN asset_cards.table_rows_json = EXCLUDED.table_rows_json
+                table_rows_json = CASE WHEN %s OR asset_cards.table_rows_json = EXCLUDED.table_rows_json
                     THEN asset_cards.table_rows_json ELSE EXCLUDED.table_rows_json END,
                 vulnerabilities_json = CASE WHEN asset_cards.vulnerabilities_json = EXCLUDED.vulnerabilities_json
                     THEN asset_cards.vulnerabilities_json ELSE EXCLUDED.vulnerabilities_json END,
@@ -167,15 +200,18 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
                 clean_value(card.get("timeline_token")),
                 json.dumps(root, ensure_ascii=False),
                 json.dumps(card.get("metadata") or {}, ensure_ascii=False),
-                json.dumps(strip_asset_card_raw(card.get("nodes") or []), ensure_ascii=False),
-                json.dumps(strip_asset_card_raw(card.get("collections") or []), ensure_ascii=False),
-                json.dumps(strip_asset_card_raw(card.get("table_rows") or []), ensure_ascii=False),
+                structure_json("nodes"),
+                structure_json("collections"),
+                structure_json("table_rows"),
                 json.dumps(strip_asset_card_raw(card.get("vulnerabilities") or {}), ensure_ascii=False),
                 json.dumps(card.get("stats") or {}, ensure_ascii=False),
                 "{}",
                 current,
                 current,
                 current,
+                "nodes" in skip,
+                "collections" in skip,
+                "table_rows" in skip,
                 incomplete,
             ),
         ).fetchone()
@@ -183,21 +219,32 @@ def _save_card(card: dict[str, Any], write_started: datetime) -> tuple[dict[str,
             return None
         from .cache import replace_asset_card_cache
 
-        replace_asset_card_cache(conn, asset_id, card, current)
-        fields = build_asset_card_search_rows(card)
-        replace_asset_card_search_index(conn, asset_id, card, current, fields)
-        replace_asset_card_software_inventory(conn, asset_id, card, current, fields, mark_updated=False)
+        replace_asset_card_cache(conn, asset_id, card, current, skip=skip)
+        if not {"search", "inventory"} <= skip:
+            fields = build_asset_card_search_rows(card)
+            if "search" not in skip:
+                replace_asset_card_search_index(conn, asset_id, card, current, fields)
+            if "inventory" not in skip:
+                replace_asset_card_software_inventory(conn, asset_id, card, current, fields, mark_updated=False)
+        # last_seen is also the assessment revision. Always publish the durable
+        # remediation/assessment event even when no index needed rebuilding.
         inventory_updated(conn, asset_id)
-        save_duration_ms = round((datetime.now(UTC) - write_started).total_seconds() * 1000, 2)
+        sections.publish(conn, asset_id, inputs, skip)
+        save_duration_ms = round((time.perf_counter() - write_started) * 1000, 2)
         stats = card.setdefault("stats", {})
         if isinstance(stats, dict):
+            stats["skipped_sections"] = sorted(skip)
             stats["save_duration_ms"] = save_duration_ms
+            row["stats_json"] = json.dumps(stats, ensure_ascii=False)
             conn.execute(
                 "UPDATE asset_cards SET stats_json = %s WHERE asset_id = %s",
-                (json.dumps(stats, ensure_ascii=False), asset_id),
+                (row["stats_json"], asset_id),
             )
         record_asset_card_history(decode_asset_card_summary(dict(row)), card, transaction=conn)
         # Check at commit so a long inventory build cannot overwrite a newer scan.
+        if cancel_event is not None and cancel_event.is_set():
+            raise guard.SaveCancelled()
+        guard.verify()
         assert_owner(conn)
     return row, asset_id, save_duration_ms
 
@@ -244,6 +291,7 @@ def delete_asset_card(asset_id: str) -> bool:
     schema.init_db()
     with connection.connect() as conn:
         locks._lock_vulnerability_passport_writes(conn, shared=True)
+        guard.ensure_writable(conn, [asset_id])
         row = conn.execute(
             "DELETE FROM asset_cards WHERE asset_id = %s RETURNING asset_id",
             (asset_id,),
