@@ -2,20 +2,15 @@
 from __future__ import annotations
 
 import json
-import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from zlib import crc32
 
-from ...mpvm.asset_metadata import (
-    filter_windows_asset_metadata,
-    is_object_ref,
-    metadata_collection_name,
-    metadata_collection_properties,
-    metadata_properties_by_name,
-)
+from ...mpvm.asset_metadata import AssetMetadata, is_object_ref
 from ...mpvm.client import MpVmClient
 from ...mpvm.collection_limits import collection_total, valid_collection_response
 from ...mpvm.collection_pages import CollectionPages
@@ -25,6 +20,7 @@ from ...mpvm.common import (
     extract_collection_items,
 )
 from ...mpvm_identity import binding
+from ...services.asset_vulnerability_snapshot import AssetCardBuildCancelled
 from .resources import AssetResources
 
 if TYPE_CHECKING:
@@ -73,6 +69,7 @@ class AssetTreeSource:
     stats: dict[str, Any]
     warn: Callable[[str], None]
     metadata_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
+    schemas: dict[str, AssetMetadata] = field(default_factory=dict)
     node_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     inline: set[str] = field(default_factory=set)
     rejected_types: set[str] = field(default_factory=set)
@@ -82,80 +79,77 @@ class AssetTreeSource:
     def _sample(self, key: str) -> bool:
         return crc32(f"{self.timeline_token}|{key}".encode()) % 100 < self.resources.verify_percent
 
-    def _metadata(self, value: dict[str, Any]) -> dict[str, Any]:
-        return filter_windows_asset_metadata(value) if self.windows_asset else value
-
     def metadata_for_types(self, asset_types: list[str]) -> None:
-        ordered_types = list(dict.fromkeys(item for item in asset_types if item and item not in self.metadata_cache))
-        owned: list[tuple[str, tuple[str, str], threading.Event]] = []
-        waiting: list[tuple[str, tuple[str, str], threading.Event]] = []
-        now = time.monotonic()
+        ordered_types = list(dict.fromkeys(item for item in asset_types if item and item not in self.schemas))
+        if not ordered_types:
+            return
+
+        owned: dict[str, Future[AssetMetadata | None]] = {}
+        waiting: dict[str, Future[AssetMetadata | None]] = {}
+        ready: dict[str, AssetMetadata] = {}
         namespace = f"{binding()}:{self.api_url}"
-        with self.resources.lock:
-            for asset_type in ordered_types:
-                cache_key = (namespace, asset_type)
-                cached = self.resources.cache.get(cache_key)
-                if self.resources.ttl and cached and now - cached[0] <= self.resources.ttl:
-                    self.metadata_cache[asset_type] = self._metadata(cached[1])
-                    continue
-                self.resources.cache.pop(cache_key, None)
-                event = self.resources.inflight.get(cache_key)
-                if event is None:
-                    event = threading.Event()
-                    self.resources.inflight[cache_key] = event
-                    owned.append((asset_type, cache_key, event))
+        resources = self.resources
+        with resources.lock:
+            now = time.monotonic()
+            for kind in ordered_types:
+                key = (namespace, kind)
+                cached = resources.cache.pop(key, None)
+                if resources.ttl and cached and now - cached[0] < resources.ttl:
+                    # Refresh recency without extending the lifetime of a schema.
+                    resources.cache[key] = cached
+                    ready[kind] = cached[1]
+                elif key in resources.inflight:
+                    waiting[kind] = resources.inflight[key]
                 else:
-                    waiting.append((asset_type, cache_key, event))
-
-        operations = [
-            (
-                "metadata",
-                lambda remote, asset_type=asset_type: remote.get_asset_metadata(self.token, asset_type),
-            )
-            for asset_type, _cache_key, _event in owned
-        ]
+                    owned[kind] = resources.inflight[key] = Future()
         try:
-            if self.request_executor and operations:
-                settled = self.request_executor.map_labeled_settled(operations)
-            else:
-                settled = []
-                for _label, operation in operations:
-                    try:
-                        if self.client is None:
-                            raise RuntimeError("A direct MP VM client is required for metadata loading.")
-                        settled.append((operation(self.client), None))
-                    except Exception as exc:
-                        settled.append((None, exc))
-        except BaseException:
-            with self.resources.lock:
-                for _asset_type, cache_key, event in owned:
-                    self.resources.inflight.pop(cache_key, None)
-                    event.set()
-            raise
-
-        for (asset_type, cache_key, event), (value, error) in zip(owned, settled, strict=False):
-            metadata = value if isinstance(value, dict) else {}
-            if error is not None or not isinstance(value, dict) or not value:
-                self.warn(f"metadata {asset_type}: {error or 'invalid response'}")
-            else:
+            self.stats["metadata_cache_hits"] = self.stats.get("metadata_cache_hits", 0) + len(ready)
+            operations = [
+                ("metadata", lambda remote, kind=kind: remote.get_asset_metadata(self.token, kind))
+                for kind in owned
+            ]
+            settled = self.run_operations(operations) if operations else []
+            for (kind, future), (value, error) in zip(owned.items(), settled, strict=True):
+                if (error is not None or not isinstance(value, dict) or not value
+                        or value.get("truncated") or value.get("hasMore")
+                        or ("properties" in value and not isinstance(value["properties"], list))):
+                    self.warn(f"metadata {kind}: {error or 'invalid response'}")
+                    continue
                 self.stats["metadata_requests"] += 1
-            self.metadata_cache[asset_type] = self._metadata(metadata)
-            with self.resources.lock:
-                if error is None and metadata and self.resources.ttl:
-                    self.resources.cache[cache_key] = (time.monotonic(), metadata)
-                    if len(self.resources.cache) > 128:
-                        oldest_key = min(self.resources.cache, key=lambda key: self.resources.cache[key][0])
-                        self.resources.cache.pop(oldest_key, None)
-                self.resources.inflight.pop(cache_key, None)
-                event.set()
+                schema = ready[kind] = AssetMetadata(value)
+                if resources.ttl:
+                    with resources.lock:
+                        resources.cache[namespace, kind] = (time.monotonic(), schema)
+                        if len(resources.cache) > 128:
+                            resources.cache.pop(next(iter(resources.cache)))
+                future.set_result(schema)
+        finally:
+            with resources.lock:
+                for kind in owned:
+                    resources.inflight.pop((namespace, kind), None)
+            for future in owned.values():
+                if not future.done():
+                    future.set_result(None)
 
-        for asset_type, cache_key, event in waiting:
-            event.wait()
-            with self.resources.lock:
-                cached = self.resources.cache.get(cache_key)
-            self.metadata_cache[asset_type] = self._metadata(cached[1]) if cached else {}
-            if not cached:
-                self.warn(f"metadata {asset_type}: unavailable after concurrent load")
+        for kind, future in waiting.items():
+            while True:
+                if self.request_executor and self.request_executor.cancel_event.is_set():
+                    raise AssetCardBuildCancelled("Asset card build was cancelled.")
+                try:
+                    shared = future.result(timeout=0.25)
+                    break
+                except TimeoutError:
+                    continue
+            if shared is None:
+                self.warn(f"metadata {kind}: unavailable after concurrent load")
+            else:
+                ready[kind] = shared
+                self.stats["metadata_shared_loads"] = self.stats.get("metadata_shared_loads", 0) + 1
+
+        for kind in ordered_types:
+            schema = ready.get(kind) or AssetMetadata({})
+            self.schemas[kind] = schema.windows if self.windows_asset else schema
+            self.metadata_cache[kind] = deepcopy(self.schemas[kind].document)
 
     def run_operations(
         self,
@@ -225,13 +219,9 @@ class AssetTreeSource:
                 self.warn(f"node {ref['path']}: full collection item differs from node")
 
     def _covers_metadata(self, kind: str, data: dict[str, Any]) -> bool:
-        self.metadata_for_types([kind])
-        metadata = self.metadata_cache[kind]
-        fields = set(metadata_properties_by_name(metadata))
-        groups = {metadata_collection_name(prop) for prop in metadata_collection_properties(metadata)}
-        return data.keys() == fields | groups and all(
-            isinstance(as_dict(data[name]).get("hasItems"), bool) for name in groups
-        )
+        if kind not in self.schemas:
+            self.metadata_for_types([kind])
+        return self.schemas[kind].covers(data)
 
     def fetch_ready(
         self, direct: list[dict[str, Any]], collections: list[dict[str, Any]], *, skip_empty: bool, max_depth: int,

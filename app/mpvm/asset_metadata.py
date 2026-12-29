@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from functools import cached_property
 from typing import Any
 
 from .common import (
@@ -277,6 +278,35 @@ def metadata_data_has_property(data: dict[str, Any], name: Any) -> bool:
     return any(normalize_asset_metadata_key(key) == normalized_name for key in data)
 
 
+class AssetMetadata:
+    """Read-only type description shared by traversal and full-item verification."""
+
+    def __init__(self, document: dict[str, Any]) -> None:
+        self.document = document
+        self.properties = metadata_properties_by_name(document)
+        self.collection_fields = {name for name, prop in self.properties.items() if metadata_property_is_collection(prop)}
+        self.aliases: dict[str, dict[str, Any]] = {}
+        for name, prop in self.properties.items():
+            # Exact spellings win. For normalized aliases preserve the original first match.
+            self.aliases.setdefault(normalize_asset_metadata_key(name), prop)
+        self.collections = {metadata_collection_name(prop): prop for prop in metadata_collection_properties(document)}
+        self.fields = self.properties.keys() | self.collections.keys()
+
+    @cached_property
+    def windows(self) -> AssetMetadata:
+        return AssetMetadata(filter_windows_asset_metadata(self.document))
+
+    def property_for(self, name: str) -> dict[str, Any]:
+        if name in self.properties:
+            return self.properties[name]
+        return self.aliases.get(normalize_asset_metadata_key(name), {})
+
+    def covers(self, data: dict[str, Any]) -> bool:
+        return data.keys() == self.fields and all(
+            isinstance(as_dict(data[name]).get("hasItems"), bool) for name in self.collections
+        )
+
+
 def is_windows_asset_card_root(root: dict[str, Any]) -> bool:
     """Return whether an MP VM asset tree represents a Windows host."""
     if not isinstance(root, dict):
@@ -349,10 +379,12 @@ def filter_windows_asset_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     return filtered
 
 
-def should_fetch_collection(prop: dict[str, Any], value: Any) -> bool:
+def should_fetch_collection(prop: dict[str, Any], value: Any, *, collection_fields: set[str] | None = None) -> bool:
     """Classify a collection even when its empty contents need no request."""
     if isinstance(value, dict) and "hasItems" in value:
         return True
+    if collection_fields is not None:
+        return str(prop.get("name") or "") in collection_fields
     return metadata_property_is_collection(prop)
 
 

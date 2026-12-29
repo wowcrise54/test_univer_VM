@@ -4,19 +4,17 @@ from __future__ import annotations
 from typing import Any
 
 from ...mpvm.asset_metadata import (
+    AssetMetadata,
     is_excluded_windows_asset_card_branch,
     is_linux_asset_card_root,
     is_object_ref,
     metadata_collection_name,
-    metadata_collection_properties,
-    metadata_data_has_property,
-    metadata_properties_by_name,
-    metadata_property_for_name,
     should_fetch_collection,
 )
 from ...mpvm.common import (
     clean_text,
     first_present,
+    normalize_asset_metadata_key,
 )
 from .rows import CardRows
 from .source import AssetTreeSource
@@ -28,13 +26,11 @@ def traverse_tree(
 ) -> None:
     seen_nodes: set[str] = set()
     seen_collections: set[str] = set()
-    node_cache, metadata_cache = source.node_cache, source.metadata_cache
+    node_cache = source.node_cache
     stats, warn = source.stats, source.warn
     windows_asset = source.windows_asset
     mode = source.resources.empty_collections
     skip_empty = mode == "all" or (mode == "linux" and not windows_asset and is_linux_asset_card_root(root))
-    properties_by_type: dict[str, dict[str, dict[str, Any]]] = {}
-    collections_by_type: dict[str, list[dict[str, Any]]] = {}
     metadata_for_types = source.metadata_for_types
     rows = CardRows(table_rows)
     add_table_row = rows.add_table_row
@@ -54,18 +50,14 @@ def traverse_tree(
         object_id = entry["id"]
         depth = int(entry["depth"])
         path = entry["path"]
-        if node_type and node_type not in metadata_cache:
+        if node_type and node_type not in source.schemas:
             metadata_for_types([node_type])
-        metadata = metadata_cache.get(node_type) or {}
-        if node_type not in properties_by_type:
-            properties_by_type[node_type] = metadata_properties_by_name(metadata)
-            collections_by_type[node_type] = metadata_collection_properties(metadata)
-        properties = properties_by_type[node_type]
+        schema = source.schemas.get(node_type) or AssetMetadata({})
         data = node.get("data")
         if not isinstance(data, dict):
             data = {}
         for name, value in data.items():
-            prop = metadata_property_for_name(properties, name)
+            prop = schema.property_for(name)
             title = clean_text(first_present(prop.get("title"), name))
             value_type = clean_text(
                 first_present(prop.get("type"), value.get("type") if isinstance(value, dict) else None)
@@ -76,7 +68,7 @@ def traverse_tree(
                 name, prop.get("collectionName"), prop.get("collection_name"), title,
             ):
                 continue
-            if should_fetch_collection(prop, value):
+            if should_fetch_collection(prop, value, collection_fields=schema.collection_fields):
                 add_table_row(
                     path=current_path, name=name, title=title, value=value,
                     value_type=value_type, kind=kind or "collection",
@@ -123,9 +115,13 @@ def traverse_tree(
                 parent_type=node_type, parent_object_id=object_id,
             )
 
-        for prop in collections_by_type[node_type]:
-            name = metadata_collection_name(prop)
-            if not name or metadata_data_has_property(data, name):
+        normalized_names = None
+        for name, prop in schema.collections.items():
+            if name in data:
+                continue
+            if normalized_names is None:
+                normalized_names = {normalize_asset_metadata_key(key) for key in data}
+            if normalize_asset_metadata_key(name) in normalized_names:
                 continue
             current_path = f"{path}.{name}"
             if windows_asset and is_excluded_windows_asset_card_branch(

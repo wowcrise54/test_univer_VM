@@ -1,6 +1,7 @@
 """Card module contracts shared by direct and background collection."""
 import threading
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -122,18 +123,50 @@ def test_missing_metadata_and_interrupted_owner_release_all_waiters():
     with pytest.raises(RuntimeError, match="interrupted"):
         adapter.metadata_for_types(["Host", "File"])
     assert not resources.inflight
-    assert len(executor.waiters) == 2 and all(waiter.is_set() for waiter in executor.waiters)
+    assert len(executor.waiters) == 2 and all(waiter.result(timeout=0) is None for waiter in executor.waiters)
 
 
 def test_failed_shared_load_is_visible_to_a_waiting_collector():
     adapter, warnings = source()
     key = (f"{binding()}:{adapter.api_url}", "Host")
-    finished = threading.Event()
-    finished.set()
+    finished = Future()
+    finished.set_result(None)
     adapter.resources.inflight[key] = finished
     adapter.metadata_for_types(["Host"])
     assert adapter.metadata_cache["Host"] == {}
     assert warnings == ["metadata Host: unavailable after concurrent load"]
+
+
+def test_cancelled_metadata_waiter_does_not_cancel_the_shared_load():
+    from app.services.asset_card_builder import AssetCardBuildCancelled
+
+    cancel = threading.Event()
+    cancel.set()
+    adapter, _ = source(executor=SimpleNamespace(cancel_event=cancel))
+    pending = Future()
+    key = (f"{binding()}:{adapter.api_url}", "Host")
+    adapter.resources.inflight[key] = pending
+    with pytest.raises(AssetCardBuildCancelled):
+        adapter.metadata_for_types(["Host"])
+    assert adapter.resources.inflight[key] is pending and not pending.done()
+
+
+def test_cached_schema_is_scoped_to_api_and_binding():
+    from app.mpvm_identity import Principal, current
+
+    resources = AssetResources()
+    for api, account, expected in [("one", "a", 1), ("one", "b", 1), ("two", "a", 1), ("one", "a", 0)]:
+        identity = current.set(Principal(1, account))
+        try:
+            label = f"{api}-{account}"
+            client = SimpleNamespace(get_asset_metadata=lambda *_, label=label: {"label": label})
+            adapter, warnings = source(client, resources=resources)
+            adapter.api_url = f"https://{api}.invalid"
+            adapter.metadata_for_types(["Host"])
+            assert not warnings and adapter.stats["metadata_requests"] == expected
+            assert adapter.metadata_cache["Host"]["label"] == label
+        finally:
+            current.reset(identity)
 
 
 def test_metadata_cache_evicts_oldest_and_honors_disabled_storage():
@@ -146,6 +179,97 @@ def test_metadata_cache_evicts_oldest_and_honors_disabled_storage():
     other, _ = source(client, resources=AssetResources(ttl=0))
     other.metadata_for_types(["Host"])
     assert not other.resources.cache and other.metadata_cache["Host"]["name"] == "Host"
+
+
+@pytest.mark.parametrize("invalid", [{}, {"properties": "invalid"}, {"truncated": True}, {"hasMore": True}])
+def test_incomplete_metadata_is_not_cached(invalid):
+    resources = AssetResources()
+    responses = iter([invalid, {"properties": []}])
+    client = SimpleNamespace(get_asset_metadata=lambda *_: next(responses))
+    failed, warnings = source(client, resources=resources)
+    failed.metadata_for_types(["Host"])
+    assert warnings and not resources.cache and not resources.inflight
+    recovered, warnings = source(client, resources=resources)
+    recovered.metadata_for_types(["Host"])
+    assert not warnings and recovered.metadata_cache["Host"] == {"properties": []}
+
+
+def test_frequent_metadata_survives_eviction_but_hits_do_not_extend_ttl(monkeypatch):
+    from app.modules.assets import source as source_module
+
+    now = 100
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=lambda: now))
+    client = SimpleNamespace(get_asset_metadata=lambda *_: {"properties": [{"name": f"v{now}"}]})
+    resources = AssetResources(ttl=10)
+
+    def collect(*kinds):
+        adapter, warnings = source(client, resources=resources)
+        adapter.metadata_for_types(list(kinds))
+        assert not warnings
+        return adapter
+
+    first = collect("Host", *map(str, range(127)))
+    now += 5
+    collect("Host")
+    collect("New")
+    hot = collect("Host")
+    assert hot.stats["metadata_cache_hits"] == 1 and not hot.stats["metadata_requests"]
+    assert hot.metadata_cache["Host"] == first.metadata_cache["Host"]
+    now += 6
+    fresh = collect("Host")
+    assert fresh.stats["metadata_requests"] == 1
+    assert fresh._covers_metadata("Host", {"v111": 1})
+    assert not fresh._covers_metadata("Host", {"v100": 1})
+
+
+@pytest.mark.parametrize("ttl", [0, 3600])
+def test_concurrent_metadata_result_is_independent_of_storage(ttl):
+    started = threading.Event()
+    waiting = threading.Event()
+    resources = AssetResources(ttl=ttl)
+
+    def load(_token, kind):
+        if kind == "Host":
+            started.set()
+            assert waiting.wait(3)
+        else:
+            waiting.set()
+        return {"properties": [{"name": kind}]}
+
+    client = SimpleNamespace(get_asset_metadata=load)
+    owner, errors = source(client, resources=resources)
+    peer, warnings = source(client, resources=resources)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(owner.metadata_for_types, ["Host"])
+        assert started.wait(3)
+        peer.metadata_for_types(["Host", "File"])
+        pending.result(timeout=3)
+    assert not errors and not warnings and not resources.inflight
+    assert owner.metadata_cache["Host"] == peer.metadata_cache["Host"]
+    assert owner.stats["metadata_requests"] == peer.stats["metadata_requests"] == 1
+    assert peer.stats["metadata_shared_loads"] == 1
+    assert bool(resources.cache) == bool(ttl)
+
+
+def test_index_reuse_preserves_alias_precedence_and_isolates_returned_documents():
+    resources = AssetResources()
+    client = SimpleNamespace(get_asset_metadata=lambda *_: {"properties": [
+        {"name": "a_b", "title": "first"}, {"name": "a-b", "title": "exact"},
+        {"name": "empty_group", "isCollection": True},
+    ]})
+    root = {"type": "Host", "objectId": "h", "data": {"osName": "Linux", "a-b": 1, "AB": 2,
+                                                     "emptyGroup": {"hasItems": False}}}
+    for iteration in range(2):
+        adapter, warnings = source(client, resources=resources)
+        collections, rows = [], []
+        traverse_tree(adapter, root, "h", 3, [], collections, rows)
+        assert not warnings and len(collections) == 1
+        assert {row["name"]: row["title"] for row in rows if row["name"] in ("AB", "a-b")} == {
+            "AB": "first", "a-b": "exact",
+        }
+        assert adapter.stats["metadata_requests"] == 1 - iteration
+        assert adapter.metadata_cache["Host"]["properties"][0]["title"] == "first"
+        adapter.metadata_cache["Host"]["properties"][0]["title"] = "modified"
 
 
 def test_repeated_references_fetch_one_node_and_do_not_follow_cycles():
@@ -222,9 +346,19 @@ def test_only_literal_false_can_skip_a_collection(monkeypatch, os_name, mode, sk
     assert any(r["path"] == "asset.empty" for r in rows)
 
 
-def test_metadata_cache_does_not_cross_apply_windows_filter():
+def test_metadata_cache_does_not_cross_apply_windows_filter(monkeypatch):
+    from app.mpvm import asset_metadata
+
     resources = AssetResources()
     calls = []
+    parsed = []
+    original = asset_metadata.metadata_properties_by_name
+
+    def parse(document):
+        parsed.append(len(document["properties"]))
+        return original(document)
+
+    monkeypatch.setattr(asset_metadata, "metadata_properties_by_name", parse)
 
     def metadata(*_args):
         calls.append(1)
@@ -236,7 +370,9 @@ def test_metadata_cache_does_not_cross_apply_windows_filter():
         adapter.metadata_for_types(["Host"])
         assert not warnings
         assert len(adapter.metadata_cache["Host"]["properties"]) == (1 if windows else 2)
-    assert len(calls) == 1
+        for _ in range(3):
+            assert adapter._covers_metadata("Host", {"files": 1}) is windows
+    assert len(calls) == 1 and parsed == [2, 1]
 
 
 @pytest.mark.parametrize("trusted,different", [(False, True), (True, False), (True, True)])

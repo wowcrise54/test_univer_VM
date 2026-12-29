@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 
+from ..mpvm.asset_metadata import AssetMetadata
 from ..mpvm.client import MpVmClient
 from ..mpvm.client_base import AuthConfig
 from ..repositories import RepositoryBundle, execution
@@ -56,8 +58,8 @@ class AppContainer:
         self.background_request_semaphore = threading.BoundedSemaphore(self.limits.requests)
         self.asset_card_refresh_semaphore = threading.BoundedSemaphore(self.limits.card_refresh)
         self.asset_card_build_semaphore = threading.BoundedSemaphore(self.limits.card_builds)
-        self.asset_metadata_cache: dict[tuple[str, str], tuple[float, dict]] = {}
-        self.asset_metadata_inflight: dict[tuple[str, str], threading.Event] = {}
+        self.asset_metadata_cache: dict[tuple[str, str], tuple[float, AssetMetadata]] = {}
+        self.asset_metadata_inflight: dict[tuple[str, str], Future[AssetMetadata | None]] = {}
         self.asset_metadata_cache_lock = threading.Lock()
 
     def start(self) -> None:

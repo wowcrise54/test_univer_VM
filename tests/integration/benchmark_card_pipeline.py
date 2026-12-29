@@ -1,5 +1,8 @@
 """Opt-in synthetic comparison. Only run on disposable test-postgres."""
+import json
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from math import ceil
 from os import getenv
 from threading import BoundedSemaphore
@@ -24,6 +27,48 @@ SAMPLES = {
     "srv-ptsandbox02": (121196, None),
     "srv-edrsiem01": (67732, 389377),
 }
+
+
+def test_metadata_reuse():
+    """Measure local traversal of identical schemas without network or database latency."""
+    root = {"type": "Host", "objectId": "h", "data": {"osName": "Linux", "software": {"hasItems": True}}}
+    fields = {f"field{i}": str(i) for i in range(12)}
+    groups = {f"group{i}": {"hasItems": False} for i in range(6)}
+    props = [{"name": name, "isCollection": name in groups} for name in (*fields, *groups)]
+    items = [{"objectId": str(i), "type": "Package", "data": {**fields, **groups}} for i in range(200)]
+
+    def page(_t, _kind, _obj, name, _point, *, limit, offset, full):
+        batch = items if name == "software" else []
+        return {"items": batch[offset:offset + limit], "count": len(batch)}
+
+    client = SimpleNamespace(
+        get_asset_metadata=lambda _t, kind: {"properties": props if kind == "Package" else []},
+        get_asset_tree_collection=page,
+        get_asset_tree_node=lambda _t, _kind, key, _point: dict(items[int(key)]),
+    )
+    resources = AssetResources()
+    elapsed = cpu = 0.0
+    calls = hits = 0
+    expected = None
+    for _ in range(12):
+        stats, warnings = Counter(), []
+        source = AssetTreeSource(resources, client, None, "", "https://benchmark.invalid", "point",
+                                 False, 20, None, stats, warnings.append)
+        nodes, collections, rows = [], [], []
+        start, started_cpu = perf_counter(), process_time()
+        traverse_tree(source, root, "h", 5, nodes, collections, rows)
+        cpu += process_time() - started_cpu
+        elapsed += perf_counter() - start
+        calls += stats["metadata_requests"]
+        hits += stats["metadata_cache_hits"]
+        assert not warnings and len(nodes) == len(items) and stats["full_node_checks"]["Package"]["reused"]
+        result = (source.metadata_cache, nodes, collections, rows)
+        if expected is None:
+            expected = result
+        assert result == expected
+    assert calls == 2
+    print("METADATA", calls, "hits", hits, "seconds", round(elapsed, 3), "cpu", round(cpu, 3),
+          "digest", sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest())
 
 
 def test_tree_requests(test_db, monkeypatch):
