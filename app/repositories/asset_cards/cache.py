@@ -17,6 +17,7 @@ from .save_state import SaveState
 
 def _merge_structure(
     cur: psycopg.Cursor[Any], asset_id: str, table: str, columns: tuple[str, ...], rows: list[tuple[Any, ...]],
+    *, row_changes: dict[str, int] | None = None,
 ) -> None:
     """Preserve unchanged paths. Table rows use their position because paths can repeat."""
     key = {
@@ -28,6 +29,8 @@ def _merge_structure(
     }[table]
     if not rows:
         cur.execute(f"DELETE FROM {table} WHERE asset_id = %s", (asset_id,))
+        if row_changes is not None:
+            row_changes.update(removed=cur.rowcount, inserted=0, updated=0)
         return
     stage = f"incoming_{table}"
     # Keep only the schema between pool checkouts. TRUNCATE also isolates
@@ -42,26 +45,57 @@ def _merge_structure(
     updates = ", ".join(f"{c} = i.{c}" for c in values)
     old = ", ".join(f"t.{c}" for c in values)
     new = ", ".join(f"i.{c}" for c in values)
-    # Only row_order lacks a database uniqueness constraint. Retain one old
-    # row per position even when hydrating a legacy cache with duplicates.
-    # Resolve incoming IDs once. Inlining this join into the anti-join can
-    # rescan every staged row for each old ID after a change in statistics.
-    # Restrict every target scan to this asset as well.
+    insert = f"INSERT INTO {table} ({names}) SELECT {names} FROM incoming WHERE id IS NULL"
+    # Only row_order lacks a uniqueness constraint. Retain the lowest old
+    # ID per position, including when hydrating a legacy cache with duplicates.
+    previous = f"SELECT {key}, min(id) AS id FROM {table} WHERE asset_id = %s GROUP BY {key}"
+    compare = removed = changed = ""
+    if row_changes is not None:
+        # Carry the flags through UPDATE RETURNING. Joining changed IDs back
+        # to a materialized input can cause a full rescan per changed row.
+        previous = """
+            SELECT DISTINCT ON (row_order) id, row_order, path, parent_object_id,
+                   value_text, name, title, value_type, kind, parent_type
+            FROM asset_card_table_rows WHERE asset_id = %s ORDER BY row_order, id
+        """
+        compare = """,
+            p.path IS DISTINCT FROM s.path AS path_changed,
+            p.parent_object_id IS DISTINCT FROM s.parent_object_id AS parent_changed,
+            p.value_text IS DISTINCT FROM s.value_text AS value_changed,
+            (p.name,p.title,p.value_type,p.kind,p.parent_type)
+                IS DISTINCT FROM (s.name,s.title,s.value_type,s.kind,s.parent_type) AS metadata_changed
+        """
+        removed = "RETURNING 1"
+        changed = "RETURNING i.path_changed, i.parent_changed, i.value_changed, i.metadata_changed"
+        insert = f""", added AS ({insert} RETURNING 1)
+            SELECT (SELECT count(*) FROM added) AS inserted, (SELECT count(*) FROM removed) AS removed,
+                   count(*) AS updated, count(*) FILTER (WHERE path_changed) AS path,
+                   count(*) FILTER (WHERE parent_changed) AS parent_id,
+                   count(*) FILTER (WHERE value_changed) AS value,
+                   count(*) FILTER (WHERE metadata_changed) AS metadata,
+                   count(*) FILTER (WHERE NOT (path_changed OR parent_changed OR value_changed OR metadata_changed))
+                       AS json_only
+            FROM changed"""
+    # Resolve incoming IDs once. Keep every scan restricted to this asset.
     cur.execute(f"""
-        WITH previous AS MATERIALIZED (
-            SELECT {key}, min(id) AS id FROM {table} WHERE asset_id = %s GROUP BY {key}
-        ), incoming AS MATERIALIZED (
-            SELECT p.id, {", ".join(f"s.{c}" for c in columns)}
+        WITH previous AS MATERIALIZED ({previous}), incoming AS MATERIALIZED (
+            SELECT p.id, {", ".join(f"s.{c}" for c in columns)} {compare}
             FROM pg_temp.{stage} s LEFT JOIN previous p USING ({key})
         ), removed AS (
             DELETE FROM {table} t WHERE t.asset_id = %s
             AND NOT EXISTS (SELECT FROM incoming i WHERE i.id = t.id)
+            {removed}
         ), changed AS (
             UPDATE {table} t SET {updates}, updated_at = i.updated_at
             FROM incoming i WHERE t.asset_id = %s AND t.id = i.id AND ({old}) IS DISTINCT FROM ({new})
+            {changed}
         )
-        INSERT INTO {table} ({names}) SELECT {names} FROM incoming WHERE id IS NULL
+        {insert}
     """, (asset_id, asset_id, asset_id))
+    if row_changes is not None:
+        counts = cur.fetchone()
+        assert counts is not None
+        row_changes.update(counts)
 
 
 def _refresh_references(
@@ -260,6 +294,7 @@ def replace_asset_card_cache(
                     for index, row in enumerate(map(strip_asset_card_raw, table_rows))
                     if clean_value(row.get("path"))
                 ],
+                row_changes=state.row_changes if state and state.reasons.get("table_rows") == "content_changed" else None,
             )
         if state:
             state.mark("table_rows")
@@ -321,7 +356,7 @@ def _replace_findings(
     with conn.cursor() as cur:
         cur.execute("""
             CREATE TEMP TABLE IF NOT EXISTS incoming_groups ON COMMIT DELETE ROWS AS
-            SELECT * FROM asset_card_vulnerability_groups WITH NO DATA
+            SELECT *, NULL::text AS prior_collection FROM asset_card_vulnerability_groups WITH NO DATA
         """)
         cur.execute("TRUNCATE pg_temp.incoming_groups")
         copy_rows(
@@ -334,6 +369,34 @@ def _replace_findings(
             group_rows,
         )
         if prior and remote and prior != remote:
+            # Keep the local group stable only for a unique named counterpart.
+            # Never repurpose an existing key or move anonymous instances.
+            cur.execute("""
+                WITH names AS (
+                    SELECT source_type, collection_type, name, min(collection_id) AS old_key
+                    FROM asset_card_vulnerability_groups WHERE asset_id=%s
+                      AND source_type IN ('os','software') AND nullif(trim(name),'') IS NOT NULL
+                    GROUP BY source_type, collection_type, name HAVING count(*)=1
+                ), pairs AS (
+                    SELECT source_type, collection_type, name, old_key, min(collection_id) AS new_key
+                    FROM names JOIN pg_temp.incoming_groups USING(source_type,collection_type,name)
+                    GROUP BY source_type, collection_type, name, old_key HAVING count(*)=1
+                ), moved AS (
+                    UPDATE asset_card_vulnerability_groups g SET collection_id=p.new_key
+                    FROM pairs p WHERE g.asset_id=%s AND g.source_type=p.source_type
+                      AND g.collection_id=p.old_key AND p.old_key<>p.new_key
+                      AND NOT EXISTS (SELECT FROM pg_temp.incoming_groups i
+                                      WHERE i.source_type=p.source_type AND i.collection_id=p.old_key)
+                      AND NOT EXISTS (SELECT FROM asset_card_vulnerability_groups other
+                                      WHERE other.asset_id=g.asset_id AND other.source_type=p.source_type
+                                        AND other.collection_id=p.new_key)
+                      AND NOT EXISTS (SELECT FROM asset_card_vulnerabilities f
+                                      WHERE f.group_id=g.id AND f.vulnerability_instance_id IS NULL)
+                    RETURNING g.source_type, g.collection_id, p.old_key
+                )
+                UPDATE pg_temp.incoming_groups i SET prior_collection=m.old_key
+                FROM moved m WHERE i.source_type=m.source_type AND i.collection_id=m.collection_id
+            """, (asset_id, asset_id))
             # Remember renamed groups before the upsert overwrites their
             # old names. Such groups cannot establish fallback identity.
             cur.execute("""
@@ -474,23 +537,29 @@ def _match_rebound_findings(cur: psycopg.Cursor[Any], asset_id: str, prior: str,
                    i.object_id, i.description_key, %s::text
             FROM pg_temp.incoming_findings i
             WHERE i.id IS NULL AND i.vulnerability_instance_id IS NOT NULL AND i.vulnerability_id IS NOT NULL
+        ), anchored AS (
+            SELECT c.*, g.source_type, g.collection_type, g.name,
+                   coalesce(i.prior_collection, g.collection_id) AS collection_id
+            FROM candidates c JOIN asset_card_vulnerability_groups g ON g.id=c.group_id
+            LEFT JOIN pg_temp.incoming_groups i ON NOT c.incoming
+              AND i.source_type=g.source_type AND i.collection_id=g.collection_id
+            WHERE g.asset_id=%s
+              AND NOT EXISTS (SELECT FROM pg_temp.incoming_groups bad WHERE bad.id=g.id)
         ), keyed AS (
-            SELECT c.*, g.source_type, g.collection_type, g.name, g.collection_id,
-                   CASE WHEN g.source_type='docker' THEN 'container'
+            SELECT c.*,
+                   CASE WHEN c.source_type='docker' THEN 'container'
                         WHEN c.object_id=c.remote THEN 'host'
-                        WHEN c.object_id=g.collection_id THEN 'group' ELSE 'component' END AS reference,
-                   (c.object_id IN (c.remote, g.collection_id)
+                        WHEN c.object_id=c.collection_id THEN 'group' ELSE 'component' END AS reference,
+                   (c.object_id IN (c.remote, c.collection_id)
                     AND c.description_key = c.vulnerability_id || '_' || c.object_id
                     AND c.doc->>'description_key' = c.description_key) IS TRUE AS derived
-            FROM candidates c JOIN asset_card_vulnerability_groups g ON g.id=c.group_id
-            WHERE g.asset_id=%s
-              AND NOT EXISTS (SELECT FROM pg_temp.incoming_groups i WHERE i.id=g.id)
-              AND (g.source_type IN ('os','software') OR (
+            FROM anchored c
+            WHERE (c.source_type IN ('os','software') OR (
                   -- The Docker instance UUID includes the remote host. Only
                   -- a concrete container and image can anchor its replacement.
-                  g.source_type='docker' AND g.collection_type='DockerContainerVulnerabilities'
+                  c.source_type='docker' AND c.collection_type='DockerContainerVulnerabilities'
                   AND c.doc->>'asset_id'=c.remote
-                  AND c.doc->>'container_id'=g.collection_id
+                  AND c.doc->>'container_id'=c.collection_id
                   AND c.doc->>'image_id'=c.object_id
                   AND c.doc->>'vulnerability_id'=c.vulnerability_id
                   AND nullif(trim(c.doc->>'package_name'),'') IS NOT NULL
@@ -546,11 +615,25 @@ def _merge_findings(
         AND NOT EXISTS (SELECT FROM pg_temp.incoming_findings i WHERE i.id = f.id)
     """, (asset_id,))
     counts["removed"] = cur.rowcount
-    cur.execute("""
-        UPDATE asset_card_vulnerabilities f SET
-            group_id = i.group_id, vulnerability_instance_id = i.vulnerability_instance_id,
-            vulnerability_id = i.vulnerability_id, object_id = i.object_id,
+    # A pure rebind still needs the latest external identifiers and JSON.
+    # Check the stored scalar columns too, so a repair can never skip a drifted value.
+    references_only = counts["rebound_matches"] > 0 and not counts["instance_matches"] and not counts["anonymous_matches"]
+    if references_only:
+        cur.execute("""
+            SELECT FROM pg_temp.incoming_findings i JOIN asset_card_vulnerabilities f ON f.id=i.id
+            WHERE (f.group_id,f.vulnerability_id,f.cve_name,f.name,f.severity,f.cvss_score)
+              IS DISTINCT FROM (i.group_id,i.vulnerability_id,i.cve_name,i.name,i.severity,i.cvss_score)
+            LIMIT 1
+        """)
+        references_only = cur.fetchone() is None
+    content = "" if references_only else """
+            group_id = i.group_id, vulnerability_id = i.vulnerability_id,
             cve_name = i.cve_name, name = i.name, severity = i.severity, cvss_score = i.cvss_score,
+    """
+    cur.execute(f"""
+        UPDATE asset_card_vulnerabilities f SET
+            {content}
+            vulnerability_instance_id = i.vulnerability_instance_id, object_id = i.object_id,
             description_key = i.description_key, vulnerability_json = i.vulnerability_json,
             updated_at = i.updated_at
         FROM pg_temp.incoming_findings i
@@ -561,6 +644,7 @@ def _merge_findings(
                             i.cvss_score, i.description_key, i.vulnerability_json)
     """, (asset_id,))
     counts["updated"] = cur.rowcount
+    counts["reference_updates"] = cur.rowcount if references_only else 0
     cur.execute("""
         INSERT INTO asset_card_vulnerabilities
             (asset_id, group_id, vulnerability_instance_id, vulnerability_id, object_id, cve_name,

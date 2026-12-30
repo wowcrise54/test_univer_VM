@@ -1,11 +1,13 @@
 """Read the host package collection and matching local passport rules."""
 
 from datetime import datetime
+from time import perf_counter
 from typing import Any
 
 import psycopg
 from psycopg.types.json import Jsonb
 
+from ...diagnostics import log_event
 from ...persistence import connection, locks
 
 
@@ -169,7 +171,8 @@ def read_osv_rules(
         return []
     # Keep index probes correlated. A single overlap against the entire inventory
     # can force scans of every package array and every TOASTed CVE document.
-    return conn.execute("""
+    started = perf_counter()
+    rows = conn.execute("""
         SELECT 'circl:' || r.cve AS passport_id, i.name AS package_name, r.advisory_id,
                'unaffected' AS default_status, r.versions
         FROM unnest(%s::text[]) i(name)
@@ -186,6 +189,9 @@ def read_osv_rules(
         ) published
         ORDER BY i.name, r.cve, r.advisory_id
     """, (packages, source, release), prepare=False).fetchall()
+    log_event("database", "circl.osv_rules", source=source, packages=len(packages),
+              rows=len(rows), duration_ms=round((perf_counter() - started) * 1000, 2))
+    return rows
 
 
 def due_asset_ids(after: str, cutoff: datetime, limit: int) -> list[str]:

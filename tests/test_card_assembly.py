@@ -551,6 +551,31 @@ def test_auto_full_items_fall_back_to_node_reads(monkeypatch, case):
     }
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_full_page_requires_independent_controls_for_multiple_shapes(monkeypatch, mismatch):
+    items = [{"type": "Package", "objectId": str(i), "data": {"version": v}}
+             for i, v in enumerate([None, "1", None, "2", None, "3"])]
+    calls = []
+
+    def node(_t, _kind, obj, _point):
+        calls.append(obj)
+        item = items[int(obj)]
+        return {**item, "data": {"version": "extra"}} if mismatch and obj == "1" else dict(item)
+
+    client = SimpleNamespace(get_asset_metadata=lambda *_: {"properties": [{"name": "version"}]},
+                             get_asset_tree_node=node,
+                             get_asset_tree_collection=lambda *_a, **_kw: {"items": items, "count": len(items)})
+    adapter, warnings = source(client)
+    adapter.limit_per_collection = len(items)
+    monkeypatch.setattr(AssetTreeSource, "_sample", lambda *_: False)
+    nodes = []
+    root = {"type": "Host", "objectId": "h", "data": {"packages": {"hasItems": True}}}
+    traverse_tree(adapter, root, "h", 4, nodes, [], [])
+    assert not warnings and len(nodes) == len(items)
+    assert calls == (list("012345") if mismatch else ["0", "1"])
+    assert adapter.stats["full_node_checks"]["Package"]["reused"] == (0 if mismatch else 4)
+
+
 def test_false_hint_with_count_is_verified_even_outside_sample(monkeypatch):
     client = SimpleNamespace(get_asset_metadata=lambda *_: {"properties": []},
                              get_asset_tree_collection=lambda *_a, **_kw: {"items": [1], "count": 1})

@@ -63,7 +63,10 @@ def response(session):
     return reply
 
 
-def test_osv_binary_rules_replay_and_withdrawal(test_db):
+def test_osv_binary_rules_replay_and_withdrawal(test_db, monkeypatch):
+    events = []
+    monkeypatch.setattr("app.repositories.asset_cards.wazuh_match.log_event",
+                        lambda channel, event, **fields: events.append((event, fields)))
     session = MagicMock()
     reply = response(session)
     reply.headers = {}
@@ -88,6 +91,9 @@ def test_osv_binary_rules_replay_and_withdrawal(test_db):
 
     sync.sync_source(session, "osv_ubuntu", Event())
     result = assess()
+    event, fields = events[0]
+    assert event == "circl.osv_rules" and fields["source"] == "osv_ubuntu"
+    assert fields["packages"] > 0 and fields["rows"] > 0 and fields["duration_ms"] >= 0
     assert result["evaluated_packages"] == 2
     match, = result["matches"]
     assert match["version"] == "1:1" and match["osv_advisories"] == [notice["id"]]

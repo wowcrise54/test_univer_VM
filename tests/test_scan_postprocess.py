@@ -474,7 +474,23 @@ class ScanPostprocessClientTests(unittest.TestCase):
         self.assertIsNone(operation)
         client.get_asset_removal_operation.assert_not_called()
         client.session.close()
-        client.session.close()
+
+    def test_removal_polling_backs_off_and_respects_remaining_budget(self):
+        client = MagicMock()
+        client.get_asset_removal_operation.return_value = {"status": "processing"}
+        waits = []
+        cancel = threading.Event()
+        with (
+            patch("app.mpvm.asset_removal_api.time.monotonic", side_effect=lambda: sum(waits)),
+            patch.object(cancel, "wait", side_effect=lambda seconds: waits.append(seconds)),
+        ):
+            ok, message, _ = mpvm_client.MpVmClient.wait_for_asset_removal(
+                client, "token", "op", timeout_seconds=26, poll_seconds=10, cancel_event=cancel,
+            )
+        self.assertFalse(ok)
+        self.assertIn("timeout", message)
+        self.assertEqual(waits, [1, 2, 4, 3, 10, 6])
+        self.assertEqual(client.get_asset_removal_operation.call_count, len(waits))
 
     def test_resolution_pdql_supports_ip_subnet_and_fqdn(self):
         self.assertIn("contains 10.0.0.1", mpvm_client.build_asset_resolution_pdql("10.0.0.1"))
@@ -1706,6 +1722,89 @@ class AssetCardRefreshScanTests(unittest.TestCase):
 
 
 class ScanJobLiveMonitoringTests(unittest.TestCase):
+    def test_second_target_cannot_resubmit_rebound_remote_asset_after_restart(self):
+        client = MagicMock()
+        client.get_task_runs.return_value = [{
+            "id": "run", "status": "finished", "startedAt": "2026-01-01T00:00:00+00:00",
+            "finishedAt": "2026-01-01T00:01:00+00:00",
+        }]
+        job = {"id": "job", "status": "finished", "errorStatus": "success",
+               "runMode": "default", "targets": ["10.0.0.2"]}
+        client.split_successful_run_jobs.return_value = ([job], [job])
+        item = {"id": 1, "asset_id": "archive", "item_key": "asset:remote", "status": "completed",
+                "mp_job_id": "job", "target": "10.0.0.1"}
+        with (
+            patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=[item]),
+            patch("app.repositories.scan_tasks.postprocess.upsert_scan_postprocess_item") as upsert,
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_run"),
+            patch.object(scan_postprocess, "resolve_scanned_target_once",
+                         return_value=([{"asset_id": "remote"}], "")) as resolve,
+            patch.object(scan_postprocess, "process_scanned_asset_item_with_progress") as process,
+        ):
+            result = main.monitor_successful_scan_jobs(
+                client=client, auth=SimpleNamespace(), token="test", task_id="task",
+                started_from="2026-01-01T00:00:00+00:00", timeout_seconds=2, poll_seconds=1,
+                postprocess_run_id="post", require_clean_jobs=False,
+            )
+        self.assertEqual(result["asset_count"], 1)
+        resolve.assert_called_once()
+        upsert.assert_not_called()
+        process.assert_not_called()
+
+    def test_only_docker_probe_overlaps_previous_wave(self):
+        client = MagicMock()
+        client.get_task_runs.return_value = [{
+            "id": "run", "status": "finished", "startedAt": "2026-01-01T00:00:00+00:00",
+            "finishedAt": "2026-01-01T00:01:00+00:00",
+        }]
+        client.split_successful_run_jobs.return_value = ([], [])
+        items = [{"id": i, "postprocess_run_id": "post", "status": "queued", "asset_id": key}
+                 for i, key in enumerate(("a", "b", "c"), 1)]
+        building = threading.Event()
+        ready = threading.Event()
+        events = []
+
+        def probe(*, asset_id, **_):
+            if asset_id == "b":
+                assert building.wait(3)
+                events.append("probe b")
+                ready.set()
+            elif asset_id == "c":
+                raise RuntimeError("no response")
+            else:
+                events.append("probe a")
+
+        def build(*, asset_id, **_):
+            events.append("build " + asset_id)
+            if asset_id == "a":
+                building.set()
+                assert ready.wait(3)
+            return "job"
+
+        remote = MagicMock()
+        remote.wait_for_asset_removal.return_value = (True, "done", {"status": "completed"})
+        with (
+            patch.object(main.runtime, "SCAN_ASSET_PROCESS_WORKERS", 1),
+            patch("app.mpvm_client.MpVmClient", return_value=remote),
+            patch("app.repositories.asset_cards.guard.hold"),
+            patch("app.repositories.scan_tasks.postprocess.list_scan_postprocess_items", return_value=items),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_run"),
+            patch("app.repositories.scan_tasks.postprocess.update_scan_postprocess_item", return_value=None) as update,
+            patch("app.repositories.scan_tasks.postprocess.refresh_scan_postprocess_counts"),
+            patch.object(scan_postprocess, "refresh_docker_containers_for_scanned_asset", side_effect=probe),
+            patch.object(scan_postprocess, "build_scanned_asset_card", side_effect=build),
+            patch("app.services.asset_removal.start", side_effect=lambda _, _t, ids, _k: events.append("remove " + ids[0]) or "op"),
+            patch("app.services.asset_removal.record_result"),
+        ):
+            main.monitor_successful_scan_jobs(
+                client=client, auth=SimpleNamespace(), token="test", task_id="task",
+                started_from="2026-01-01T00:00:00+00:00", timeout_seconds=2, poll_seconds=1,
+                postprocess_run_id="post", require_clean_jobs=False,
+            )
+        self.assertEqual(events, ["probe a", "build a", "probe b", "remove a", "build b", "remove b"])
+        self.assertEqual(update.call_args.kwargs["status"], "build_failed")
+        self.assertEqual(remote.wait_for_asset_removal.call_count, 2)
+
     def test_finished_host_job_schedules_card_before_whole_run_finishes(self):
         running = {"id": "run-1", "status": "running", "startedAt": "2026-01-01T00:00:00+00:00"}
         finished = {**running, "status": "finished", "finishedAt": "2026-01-01T00:01:00+00:00"}

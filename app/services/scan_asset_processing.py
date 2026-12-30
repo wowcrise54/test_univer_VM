@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from typing import Any
 
 from ..core.ports import ServicesScanPostprocessPorts
@@ -29,6 +30,7 @@ def process_scanned_asset_item(
     item: dict[str, Any],
     auth: AuthConfig,
     token: str,
+    preparation: Future[str | None] | None = None,
 ) -> None:
     item_id = int(item["id"])
     asset_id = str(item["asset_id"])
@@ -50,6 +52,7 @@ def process_scanned_asset_item(
         resumed_removal_operation_id=removal_operation_id,
     )
     try:
+        prepared_id = preparation.result() if preparation is not None else None
         local_id = asset_id
         if item.get("build_job_id"):
             previous = build_jobs.get_asset_card_build_job(str(item["build_job_id"]))
@@ -64,14 +67,16 @@ def process_scanned_asset_item(
             if card_saved and not removal_operation_id:
                 removal_operation_id = asset_removal.start(client, token, [asset_id], key, resume_only=True)
             if not removal_operation_id:
-                refresh_docker_containers_for_scanned_asset(
-                    client=client,
-                    token=token,
-                    asset_id=asset_id,
-                    item_id=item_id,
-                    parent_operation_id=str(item.get("postprocess_run_id") or ""),
-                )
-                scan_log(logging.INFO, "asset_card_build_starting", **context)
+                if prepared_id != asset_id:
+                    refresh_docker_containers_for_scanned_asset(
+                        client=client,
+                        token=token,
+                        asset_id=asset_id,
+                        item_id=item_id,
+                        parent_operation_id=str(item.get("postprocess_run_id") or ""),
+                    )
+                raise_if_scan_postprocess_cancelled(str(item.get("postprocess_run_id") or ""))
+                scan_log(logging.INFO, "asset_card_build_starting", **context, docker_prepared=prepared_id == asset_id)
                 build_job_id = build_scanned_asset_card(
                     item_id=item_id,
                     asset_id=asset_id,

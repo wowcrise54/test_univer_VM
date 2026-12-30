@@ -39,6 +39,7 @@ def monitor_successful_scan_jobs(
     *,
     deps: ServicesScanPostprocessPorts,
     resolve_scanned_target_once: Callable[..., Any],
+    prepare_docker: Callable[..., str | None],
     process_scanned_asset_item_with_progress: Callable[..., Any],
     client: MpVmClient,
     auth: AuthConfig,
@@ -60,7 +61,14 @@ def monitor_successful_scan_jobs(
     pending_targets: dict[str, str | None] = {}
     target_errors: dict[str, str] = {}
     existing_items = postprocess_repo.list_scan_postprocess_items(postprocess_run_id)
-    seen_asset_ids = {str(item["asset_id"]) for item in existing_items if item.get("asset_id")}
+    # A saved item's asset_id can be the local archive ID. The immutable
+    # item key still identifies the MP VM host when another IP resolves on resume.
+    seen_asset_ids = set()
+    for item in existing_items:
+        if item.get("asset_id"):
+            key = str(item.get("item_key") or "")
+            remote = key.removeprefix("asset:") if key.startswith("asset:") else ""
+            seen_asset_ids.add(remote or str(item["asset_id"]))
     resolved_job_targets = {
         (str(item.get("mp_job_id") or ""), str(item.get("target") or ""))
         for item in existing_items
@@ -134,14 +142,18 @@ def monitor_successful_scan_jobs(
         executor: ThreadPoolExecutor,
         item: dict[str, Any],
     ) -> None:
-        # Scanner-task assets are built in discrete waves. Do not queue the next
-        # wave until every card in the current group has reached a terminal
-        # state; this keeps task processing predictable and bounds DB/MP VM load.
+        # Only a readiness probe can cross the wave boundary. A resumed item
+        # may already have a durable removal operation or a rebound identity.
+        preparation = None
         if len(asset_futures) >= deps.SCAN_ASSET_PROCESS_WORKERS:
+            if (item.get("status") == "queued" and not item.get("build_job_id")
+                    and not item.get("removal_operation_id")):
+                preparation = executor.submit(prepare_docker, item=item, auth=auth, token=token)
             drain_asset_batch()
         asset_futures.add(
             executor.submit(
                 process_scanned_asset_item_with_progress,
+                preparation=preparation,
                 item=item,
                 auth=auth,
                 token=token,
@@ -150,7 +162,7 @@ def monitor_successful_scan_jobs(
         )
 
     with ThreadPoolExecutor(
-        max_workers=deps.SCAN_ASSET_PROCESS_WORKERS,
+        max_workers=deps.SCAN_ASSET_PROCESS_WORKERS + 1,
         thread_name_prefix="scan-asset-process",
     ) as asset_executor, ThreadPoolExecutor(
         max_workers=deps.SCAN_TARGET_RESOLUTION_WORKERS,

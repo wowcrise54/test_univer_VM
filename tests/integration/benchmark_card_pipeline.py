@@ -3,11 +3,12 @@ import json
 import multiprocessing
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from math import ceil
 from os import getenv
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Event, Thread
 from time import perf_counter, process_time, sleep
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -146,7 +147,7 @@ def test_tree_requests(test_db, monkeypatch):
 def _serve_tree(pipe):
     """Keep simulated server CPU separate from the application process."""
     packages = [{"objectId": str(i), "type": "Software", "displayName": f"pkg-{i}",
-                 "data": {"version": str(i), "ports": {"hasItems": i % 10 == 0},
+                 "data": {"version": str(i) if i % 2 else None, "ports": {"hasItems": i % 10 == 0},
                           "files": {"hasItems": False}}} for i in range(60)]
 
     class Handler(BaseHTTPRequestHandler):
@@ -255,6 +256,8 @@ def test_http_tree_matrix(test_db, monkeypatch, tree_server):
             skipped = stats["empty_collections_skipped"]
             assert n + skipped + reused == 185
             assert bool(reused) == reuse
+            if reuse:
+                assert reused >= 50  # Mixed nullable/populated shape on every page.
             assert bool(skipped) == (mode == "all" or (mode == "linux" and os_name == "Linux"))
             print("HTTP_TREE", os_name, workers, mode, reuse, n, "seconds", round(elapsed, 3),
                   "cpu", round(used, 3), "server_cpu", round(remote, 3),
@@ -344,6 +347,47 @@ def _finding_ids(asset_id):
         )}
 
 
+def test_changed_rows_and_background_queries(test_db, monkeypatch):
+    """Measure separate stages on the same host without concurrent publishers."""
+    from app.repositories import circl_osv
+    from app.repositories import vulnerability_dashboard as dashboard
+    from app.repositories.asset_cards import wazuh_match
+    from app.services import circl_sync
+
+    def report(_channel, event, **fields):
+        print(event, fields)
+
+    monkeypatch.setattr(dashboard, "log_event", report)
+    monkeypatch.setattr(wazuh_match, "log_event", report)
+    stamp = datetime.now(UTC)
+    packages = [f"editor-{i}" for i in range(1500)]
+    with db.connect() as conn:
+        cve = "CVE-2099-1111"
+        circl_sync.save_records(conn, [(cve, stamp, {"state": "PUBLISHED"})], Event())
+        circl_osv.stage(conn)
+        circl_osv.append(conn, [
+            ("osv_ubuntu", f"sample-{i}", stamp, [cve], {},
+             [{"release": "24.04", "packages": [package], "versions": []}])
+            for i, package in enumerate(packages)
+        ])
+        circl_osv.publish(conn, "osv_ubuntu", stamp, stamp, full=True)
+        conn.execute("ANALYZE circl_osv_rules")
+    cards.upsert_asset_card(_snapshot(1, 1))
+    assert dashboard.refresh_dashboard()
+    card = _snapshot(1, 2)
+    card["table_rows"][200]["value"] = "changed"
+    stats = cards.upsert_asset_card(card)["stats"]
+    changes = stats["table_row_changes"]
+    assert changes["updated"] == changes["parent_id"] == len(card["table_rows"])
+    assert changes["value"] == 1 and not changes["inserted"] and not changes["removed"]
+    print("TABLE_ROWS", changes, "ms", stats["save_stages_ms"]["table_rows"])
+    assert dashboard.refresh_dashboard()
+    assert not dashboard.refresh_dashboard()
+    with db.connect() as conn:
+        rules = wazuh_match.read_osv_rules(conn, "canonical", "24.04", packages)
+        assert sorted(row["package_name"] for row in rules) == sorted(packages)
+
+
 @pytest.mark.parametrize("index", range(12))
 def test_recreated_host(test_db, index):
     """12 independent pairs, 45,898 findings and 306,423 table rows per pass."""
@@ -361,6 +405,7 @@ def test_recreated_host(test_db, index):
     assert len(new) == repeat["vulnerabilities"]["stats"]["findings"]
     assert old == new
     assert repeat["stats"]["finding_changes"]["rebound_matches"] == len(new)
+    assert repeat["stats"]["finding_changes"]["reference_updates"] == len(new)
     assert repeat["stats"]["finding_changes"]["removed"] == repeat["stats"]["finding_changes"]["inserted"] == 0
     decisions = repeat["stats"]["section_decisions"]
     assert decisions["nodes"] == decisions["collections"] == "references_only"

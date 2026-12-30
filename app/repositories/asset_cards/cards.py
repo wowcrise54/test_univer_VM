@@ -86,6 +86,7 @@ def upsert_asset_card(card: dict[str, Any], *, cancel_event: Event | None = None
         stages_ms=(card.get("stats") or {}).get("save_stages_ms", {}),
         section_decisions=(card.get("stats") or {}).get("section_decisions", {}),
         finding_changes=(card.get("stats") or {}).get("finding_changes", {}),
+        table_row_changes=(card.get("stats") or {}).get("table_row_changes", {}),
         node_count=len(card.get("nodes") or []),
         collection_count=len(card.get("collections") or []),
         table_row_count=len(card.get("table_rows") or []),
@@ -275,6 +276,7 @@ def _save_card(card: dict[str, Any], cancel_event: Event | None) -> tuple[dict[s
             stats["skipped_sections"] = sorted(skip)
             stats["section_decisions"] = state.reasons
             stats["finding_changes"] = state.finding_counts
+            stats["table_row_changes"] = state.row_changes
             stats["save_duration_ms"] = save_duration_ms
             stats["save_stages_ms"] = state.stages
             row["stats_json"] = json.dumps(stats, ensure_ascii=False)

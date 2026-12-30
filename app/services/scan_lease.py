@@ -20,6 +20,7 @@ class Lease:
         self.wake = wake
         self.draining = Event()
         self.done = Event()
+        self.renewing = Lock()
 
     def interrupt(self) -> None:
         self.draining.set()
@@ -27,14 +28,17 @@ class Lease:
 
     def heartbeat(self) -> None:
         while not self.done.wait(TIMING.heartbeat):
-            try:
-                if postprocess.renew_scan(self.run_id, self.worker_id):
-                    self.wake.set()
-            except Exception:
-                if not self.done.is_set():
-                    self.interrupt()
-                    log_exception("scan", "scan.renew.failed", run_id=self.run_id)
-                return
+            with self.renewing:
+                if self.done.is_set():
+                    return
+                try:
+                    if postprocess.renew_scan(self.run_id, self.worker_id):
+                        self.wake.set()
+                except Exception:
+                    if not self.done.is_set():
+                        self.interrupt()
+                        log_exception("scan", "scan.renew.failed", run_id=self.run_id)
+                    return
 
 
 _active: set[Lease] = set()
@@ -52,6 +56,14 @@ def check() -> None:
     lease = _current.get()
     if lease is not None and lease.draining.is_set():
         raise Interrupted("The scan will resume from its last checkpoint")
+
+
+def stop_heartbeat() -> None:
+    """Drain any in-flight renewal before the owner clears its database claim."""
+    lease = _current.get()
+    if lease is not None:
+        with lease.renewing:
+            lease.done.set()
 
 
 @contextmanager

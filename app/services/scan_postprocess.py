@@ -251,6 +251,7 @@ def _process_claimed(
                 options=options,
                 scan_finished_at=scan_finished_at,
             )
+            scan_lease.stop_heartbeat()
             postprocess_repo.finish_scan_postprocess_run(
                 run_id,
                 status="completed_with_errors",
@@ -295,6 +296,7 @@ def _process_claimed(
             options=options,
             scan_finished_at=scan_finished_at,
         )
+        scan_lease.stop_heartbeat()
         postprocess_repo.finish_scan_postprocess_run(run_id, status=final_status, stage=final_status, message=message)
         if completed_count or removed_count:
             deps.capture_vulnerability_snapshot("scan_postprocess", run_id)
@@ -309,6 +311,7 @@ def _process_claimed(
         )
     except (scan_lease.Interrupted, postprocess_repo.OwnershipLost):
         paused = True
+        scan_lease.stop_heartbeat()
         postprocess_repo.checkpoint(run_id, worker_id)
         return
     except ScanPostprocessCancelled:
@@ -333,6 +336,7 @@ def _process_claimed(
             options=options,
             scan_finished_at=scan_finished_at or codecs.now_utc(),
         )
+        scan_lease.stop_heartbeat()
         postprocess_repo.finish_scan_postprocess_run(
             run_id,
             status="cancelled",
@@ -342,6 +346,7 @@ def _process_claimed(
         scan_log(logging.INFO, "run_cancelled", postprocess_run_id=run_id, task_id=task_id)
     except ReconnectRequired:
         paused = True
+        scan_lease.stop_heartbeat()
         pause_scan(run_id, worker_id)
         return
     except Exception as exc:
@@ -373,6 +378,7 @@ def _process_claimed(
             options=options,
             scan_finished_at=scan_finished_at or codecs.now_utc(),
         )
+        scan_lease.stop_heartbeat()
         postprocess_repo.finish_scan_postprocess_run(
             run_id,
             status=final_status,
@@ -418,6 +424,7 @@ def monitor_successful_scan_jobs(
     return scan_monitoring.monitor_successful_scan_jobs(
         deps=ports(),
         resolve_scanned_target_once=resolve_scanned_target_once,
+        prepare_docker=_prepare_docker,
         process_scanned_asset_item_with_progress=process_scanned_asset_item_with_progress,
         client=client,
         auth=auth,
@@ -476,9 +483,32 @@ def refresh_docker_containers_for_scanned_asset(
     )
 
 
-def process_scanned_asset_item(*, item: dict[str, Any], auth: AuthConfig, token: str) -> None:
+def _prepare_docker(*, item: dict[str, Any], auth: AuthConfig, token: str) -> str | None:
+    from ..repositories.asset_cards import guard
+
+    asset_id = str(item["asset_id"])
+    try:
+        with guard.hold([asset_id]):
+            client = ports().MpVmClient(auth)
+            try:
+                refresh_docker_containers_for_scanned_asset(
+                    client=client, token=token, asset_id=asset_id, item_id=int(item["id"]),
+                    parent_operation_id=str(item["postprocess_run_id"]),
+                )
+                return asset_id
+            finally:
+                client.session.close()
+    except guard.AssetBusy:
+        # Retry in the normal processing slot after the previous wave releases its locks.
+        return None
+
+
+def process_scanned_asset_item(
+    *, item: dict[str, Any], auth: AuthConfig, token: str, preparation: Future[str | None] | None = None,
+) -> None:
     return scan_asset_processing.process_scanned_asset_item(
         deps=ports(),
+        preparation=preparation,
         refresh_docker_containers_for_scanned_asset=refresh_docker_containers_for_scanned_asset,
         build_scanned_asset_card=build_scanned_asset_card,
         item=item,
@@ -511,6 +541,7 @@ def process_scanned_asset_item_with_progress(
     auth: AuthConfig,
     token: str,
     postprocess_run_id: str,
+    preparation: Future[str | None] | None = None,
 ) -> None:
-    process_scanned_asset_item(item=item, auth=auth, token=token)
+    process_scanned_asset_item(item=item, auth=auth, token=token, preparation=preparation)
     postprocess_repo.refresh_scan_postprocess_counts(postprocess_run_id)

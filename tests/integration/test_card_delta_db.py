@@ -207,10 +207,12 @@ def test_recreated_host_retains_unique_finding_and_updates_search_and_link(test_
         assert saved["asset_id"] == "delta-a"
         stats = saved["stats"]
         with db.connect() as conn:
-            row = conn.execute("""SELECT f.id, f.vulnerability_json, f.vulnerability_instance_id,
+            row = conn.execute("""SELECT f.id, f.group_id, g.collection_id, f.vulnerability_json, f.vulnerability_instance_id,
                                   f.object_id, f.description_key, l.passport_internal_id, l.linked_at
                                   FROM asset_card_vulnerabilities f
+                                  JOIN asset_card_vulnerability_groups g ON g.id=f.group_id
                                   JOIN effective_passport_links l ON l.asset_vulnerability_id=f.id""").fetchone()
+            assert row["collection_id"] == group["collection_id"]
             assert row["passport_internal_id"] == "P-1"
             assert row["linked_at"] == saved["last_seen"]
             assert row["object_id"] == obj
@@ -224,11 +226,13 @@ def test_recreated_host_retains_unique_finding_and_updates_search_and_link(test_
                                    WHERE field_path='asset.assetId'""").fetchall() == [{"sample_value": remote}]
         if remote == "delta-a":
             first = row["id"]
+            original_group = row["group_id"]
         else:
             assert row["id"] == first
+            assert row["group_id"] == original_group
             assert stats["finding_changes"] == {
                 "instance_matches": 0, "rebound_matches": 1, "anonymous_matches": 0,
-                "updated": 1, "removed": 0, "inserted": 0,
+                "updated": 1, "removed": 0, "inserted": 0, "reference_updates": 1,
             }
             assert stats["section_decisions"]["search"] == "remote_id_only"
             assert "write_search_fields" not in stats["save_stages_ms"]
@@ -292,6 +296,50 @@ def test_unsafe_rebinding_does_not_inherit_ids(test_db, change):
     assert stats["finding_changes"]["removed"] == stats["finding_changes"]["inserted"] == len(items)
 
 
+@pytest.mark.parametrize("reason", ["anonymous", "duplicate_name", "existing_key"])
+def test_recreated_groups_do_not_steal_another_group_identity(test_db, reason):
+    card = sample()
+    groups = card["vulnerabilities"]["sources"][0]["groups"]
+    if reason == "anonymous":
+        groups[0]["items"][0].pop("vulnerability_instance_id")
+    else:
+        groups.append({"collection_id": "os-2", "name": "Linux" if reason == "duplicate_name" else "Other",
+                       "items": []})
+    db.upsert_asset_card(card)
+    with db.connect() as conn:
+        old = {r["collection_id"]: r["id"] for r in conn.execute(
+            "SELECT id,collection_id FROM asset_card_vulnerability_groups")}
+    card["asset_id"] = card["root"]["objectId"] = "delta-b"
+    groups[0]["collection_id"] = "os-2" if reason == "existing_key" else "os-3"
+    del groups[1:]
+    db.upsert_asset_card(card)
+    with db.connect() as conn:
+        group, = conn.execute("SELECT id,collection_id FROM asset_card_vulnerability_groups")
+        assert group["collection_id"] == groups[0]["collection_id"]
+        assert group["id"] != old["os-1"]
+        if reason == "existing_key":
+            assert group["id"] == old["os-2"]
+
+
+def test_row_diagnostics_distinguish_references_order_and_json(test_db):
+    card = sample()
+    card["table_rows"] = [{"path": f"p{i}", "value": "same", "parent_object_id": "a"} for i in range(5)]
+    db.upsert_asset_card(card)
+    rows = card["table_rows"]
+    rows[0], rows[1] = rows[1], rows[0]
+    rows[2]["parent_object_id"] = "b"
+    rows[3]["timestamp"] = "technical"
+    rows[4]["title"] = "changed"
+    rows.append({"path": "extra"})
+    assert db.upsert_asset_card(card)["stats"]["table_row_changes"] == {
+        "updated": 5, "inserted": 1, "removed": 0, "value": 0,
+        "path": 2, "parent_id": 1, "metadata": 1, "json_only": 1,
+    }
+    assert not db.upsert_asset_card(card)["stats"]["table_row_changes"]
+    del rows[4:]
+    assert db.upsert_asset_card(card)["stats"]["table_row_changes"]["removed"] == 2
+
+
 def test_repeat_and_independent_changes(test_db):
     card = sample()
     first = db.upsert_asset_card(card)
@@ -309,6 +357,10 @@ def test_repeat_and_independent_changes(test_db):
     card["table_rows"][1]["value"] = None
     db.upsert_asset_card(card)
     assert "table_rows" in card["stats"]["save_stages_ms"]
+    assert card["stats"]["table_row_changes"] == {
+        "updated": 1, "inserted": 0, "removed": 0, "value": 1,
+        "path": 0, "parent_id": 0, "metadata": 0, "json_only": 0,
+    }
     assert "build_search" not in card["stats"]["save_stages_ms"]
     with db.connect() as conn:
         assert [r["value_text"] for r in conn.execute(

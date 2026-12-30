@@ -7,6 +7,21 @@ from app.mpvm_identity import Principal, current
 from app.services import removal_recovery, scan_lease
 
 
+def test_stopped_heartbeat_does_not_renew_after_waking_for_finalization():
+    lease = scan_lease.Lease("run", "worker", Event())
+    token = scan_lease._current.set(lease)
+    try:
+        with (
+            patch.object(lease.done, "wait", side_effect=lambda _: scan_lease.stop_heartbeat()),
+            patch.object(scan_lease.postprocess, "renew_scan") as renew,
+        ):
+            lease.heartbeat()
+        assert lease.done.is_set() and not lease.draining.is_set()
+        renew.assert_not_called()
+    finally:
+        scan_lease._current.reset(token)
+
+
 @pytest.mark.parametrize("outcome", [True, False, ConnectionError("disconnected")])
 def test_heartbeat_distinguishes_cancellation_and_loss(outcome):
     wake = Event()

@@ -107,6 +107,7 @@ class SaveState:
     documents: dict[str, str] = field(default_factory=dict)
     reasons: dict[str, str] = field(default_factory=dict)
     finding_counts: dict[str, int] = field(default_factory=dict)
+    row_changes: dict[str, int] = field(default_factory=dict)
     prior_remote: str | None = None
     initial_reason: str = "new_card"
     written: set[str] = field(default_factory=set)

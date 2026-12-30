@@ -4,6 +4,7 @@ import threading
 import time
 from typing import Any
 
+from ..diagnostics import log_event
 from .client_base import (
     ClientBase,
     MpVmApiError,
@@ -57,20 +58,36 @@ class AssetRemovalApi(ClientBase):
         poll_seconds: float = 10,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, str, dict[str, Any] | None]:
-        deadline = time.monotonic() + timeout_seconds
+        started = time.monotonic()
+        deadline = started + timeout_seconds
         last_data: dict[str, Any] | None = None
         last_message = f"operation {operation_id} is not finished"
+        delay = min(1.0, poll_seconds)
+        polls = 0
         while time.monotonic() < deadline:
             if cancel_event and cancel_event.is_set():
                 return False, "cancelled by operator", last_data
+            requested = time.monotonic()
             last_data = self.get_asset_removal_operation(access_token, operation_id)
+            polls += 1
             done, ok, message = parse_asset_removal_operation(last_data)
+            if polls == 1 or done:
+                log_event("app", "asset_removal_poll", operation_id=operation_id, polls=polls, done=done,
+                          requested_ms=round((requested - started) * 1000, 2),
+                          elapsed_ms=round((time.monotonic() - started) * 1000, 2))
             last_message = message
             if done:
                 return ok, message, last_data
+            # First read is immediate. Check short operations again at 1, 3, 7s,
+            # then back off to the caller's cadence without oversleeping the deadline.
+            now = time.monotonic()
+            until_regular = started + poll_seconds - now
+            interval = min(delay, until_regular) if until_regular > 0 else poll_seconds
+            wait = max(0.0, min(interval, deadline - now))
+            delay = min(poll_seconds, delay * 2)
             if cancel_event:
-                if cancel_event.wait(poll_seconds):
+                if cancel_event.wait(wait):
                     return False, "cancelled by operator", last_data
             else:
-                time.sleep(poll_seconds)
+                time.sleep(wait)
         return False, f"timeout after {timeout_seconds / 60:.1f} minute(s); last status: {last_message}", last_data

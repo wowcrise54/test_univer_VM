@@ -32,7 +32,9 @@ def _same_node(item: dict[str, Any], node: dict[str, Any]) -> bool:
     return json.dumps(item, sort_keys=True) == json.dumps(node, sort_keys=True)
 
 
-def _same_shape(item: Any, sample: Any) -> bool:
+def _same_shape(item: Any, sample: Any, *, nullable: bool = False) -> bool:
+    if nullable and (item is None or sample is None):
+        return not isinstance(item, dict | list) and not isinstance(sample, dict | list)
     if type(item) is not type(sample) or isinstance(item, list):
         return False
     if not isinstance(item, dict):
@@ -45,12 +47,12 @@ def _same_shape(item: Any, sample: Any) -> bool:
         return False
     if "objectId" in item and (not is_object_ref(item) or item["type"] != sample["type"]):
         return False
-    return all(_same_shape(value, sample[name]) for name, value in item.items())
+    return all(_same_shape(value, sample[name], nullable=nullable) for name, value in item.items())
 
 
 @dataclass(slots=True)
 class _PageChecks:
-    sample: dict[str, Any]
+    samples: list[dict[str, Any]] = field(default_factory=list)
     waiting: list[dict[str, Any]] = field(default_factory=list)
     remaining: int = 0
 
@@ -269,7 +271,15 @@ class AssetTreeSource:
                     and item.get("type") == kind and item.get("objectId") == ref["id"]):
                 group = batch_checks.get(kind)
                 if group is None:
-                    group = batch_checks[kind] = _PageChecks(item)
+                    group = batch_checks[kind] = _PageChecks()
+                # Null and populated properties often alternate on a page.
+                # Verify each shape independently, with bounded comparisons.
+                if not any(_same_shape(item, sample) for sample in group.samples):
+                    baseline = group.samples[0] if group.samples else item
+                    if len(group.samples) >= 8 or not _same_shape(item, baseline, nullable=True):
+                        request_node(ref)
+                        return
+                    group.samples.append(item)
                 elif not self._sample(key):
                     group.waiting.append(ref)
                     return
@@ -322,12 +332,9 @@ class AssetTreeSource:
             group.remaining -= 1
             if group.remaining or not group.waiting:
                 return
-            verified = kind not in self.rejected_types and (
-                not automatic or self._covers_metadata(kind, group.sample["data"])
-            )
             for candidate in group.waiting:
                 item = candidate["item"]
-                if not verified or not _same_shape(item, group.sample):
+                if kind in self.rejected_types or (automatic and not self._covers_metadata(kind, item["data"])):
                     request_node(candidate)
                     continue
                 key = f"{kind}|{candidate['id']}"
