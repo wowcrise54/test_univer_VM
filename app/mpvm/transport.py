@@ -4,12 +4,14 @@ import logging
 import threading
 import time
 import warnings
+from array import array
 from contextlib import ExitStack
 from typing import Any
 
-from requests import Response
+from requests import RequestException, Response, Timeout
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import InsecureRequestWarning
+from urllib3.exceptions import TimeoutError as UrllibTimeout
 from urllib3.util import Retry
 
 from ..diagnostics import DiagnosticSession, log_event
@@ -56,14 +58,30 @@ def build_retry_adapter() -> HTTPAdapter:
     return HTTPAdapter(max_retries=retry)
 
 
+def _is_timeout(error: BaseException) -> bool:
+    # requests can wrap an exhausted read timeout in ConnectionError(MaxRetryError).
+    cause = error.args[0] if error.args else None
+    return isinstance(error, Timeout | UrllibTimeout | TimeoutError) or isinstance(
+        getattr(cause, "reason", cause), UrllibTimeout | TimeoutError,
+    )
+
+
 class LimitedSession(DiagnosticSession):
     def __init__(self) -> None:
         super().__init__()
         self._permit_wait_us = 0
         self._http_us = 0
+        self._timeouts = 0
+        self._permit_timeouts = 0
+        self._responses_429 = 0
+        # Only short-lived, per-card worker sessions collect individual timings.
+        self.http_samples_us: array[int] | None = None
 
     def telemetry(self) -> dict[str, int]:
-        return {**super().telemetry(), "permit_wait_us": self._permit_wait_us, "http_us": self._http_us}
+        return {
+            **super().telemetry(), "permit_wait_us": self._permit_wait_us, "http_us": self._http_us,
+            "timeouts": self._timeouts, "permit_timeouts": self._permit_timeouts, "responses_429": self._responses_429,
+        }
 
     def _send_request(self, method: str, url: str, **kwargs: Any) -> Response:
         from ..services.personal_sessions import ReconnectRequired, invalidate, refresh
@@ -93,6 +111,9 @@ class LimitedSession(DiagnosticSession):
             waiting = time.perf_counter_ns()
             try:
                 results = stack.enter_context(permit(url))
+            except Timeout:
+                self._permit_timeouts += 1
+                raise
             finally:
                 self._permit_wait_us += (time.perf_counter_ns() - waiting) // 1000
             token = check_request(url, kwargs.get("headers"))
@@ -100,8 +121,19 @@ class LimitedSession(DiagnosticSession):
             started = time.perf_counter_ns()
             try:
                 response = super()._send_request(method, url, **kwargs)
+            except RequestException as exc:
+                self._timeouts += int(_is_timeout(exc))
+                raise
             finally:
-                self._http_us += (time.perf_counter_ns() - started) // 1000
+                elapsed = (time.perf_counter_ns() - started) // 1000
+                self._http_us += elapsed
+                if self.http_samples_us is not None:
+                    self.http_samples_us.append(elapsed)
+            self._responses_429 += int(response.status_code == 429)
+            for retry in getattr(getattr(response.raw, "retries", None), "history", ()) or ():
+                self._responses_429 += int(getattr(retry, "status", None) == 429)
+                if isinstance(error := getattr(retry, "error", None), BaseException):
+                    self._timeouts += int(_is_timeout(error))
             results.append(response)
             if kwargs.get("stream"):
                 held = stack.pop_all()

@@ -2,10 +2,11 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from os import getenv
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
+from weakref import WeakValueDictionary
 
 import requests
 
@@ -36,6 +37,8 @@ _RENEW_SECONDS = 25
 _leases: dict[UUID, float] = {}
 _lock = Lock()
 _worker: Thread | None = None
+_decisions: WeakValueDictionary[str, Lock] = WeakValueDictionary()
+_waiters: dict[tuple[str, str], dict[UUID, Event]] = {}
 
 
 def _renew() -> None:
@@ -74,6 +77,44 @@ def feedback(response: requests.Response, elapsed: float) -> int:
     return 1 if response.status_code < 400 else 0
 
 
+def _acquire(endpoint: str, token: UUID, deadline: float) -> None:
+    category = lane.get()
+    key = (endpoint, category)
+    with _lock:
+        decision = _decisions.setdefault(endpoint, Lock())
+    wake = None
+    delay = 0.05
+    try:
+        while True:
+            # Only one local connection needs to contend for the same PostgreSQL policy row.
+            if not decision.acquire(timeout=max(0, deadline - monotonic())):
+                raise requests.Timeout("MP VM request queue timeout")
+            try:
+                if store.acquire(endpoint, token, category, CEILING, ROTATION):
+                    return
+                if wake is None:
+                    wake = Event()
+                    with _lock:
+                        _waiters.setdefault(key, {})[token] = wake
+            finally:
+                decision.release()
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise requests.Timeout("MP VM request queue timeout")
+            # Other processes cannot signal this event, so retain bounded polling.
+            wake.wait(min(remaining, delay))
+            wake.clear()
+            if monotonic() >= deadline:
+                raise requests.Timeout("MP VM request queue timeout")
+            delay = min(0.5, delay * 1.5)
+    finally:
+        if wake is not None:
+            with _lock:
+                del _waiters[key][token]
+                if not _waiters[key]:
+                    del _waiters[key]
+
+
 @contextmanager
 def permit(url: str) -> Iterator[list[requests.Response]]:
     endpoint = origin(url)
@@ -83,12 +124,7 @@ def permit(url: str) -> Iterator[list[requests.Response]]:
     outcome = 0
     responses: list[requests.Response] = []
     try:
-        delay = 0.05
-        while not store.acquire(endpoint, token, lane.get(), CEILING, ROTATION):
-            if monotonic() >= deadline:
-                raise requests.Timeout("MP VM request queue timeout")
-            sleep(delay)
-            delay = min(0.5, delay * 1.5)
+        _acquire(endpoint, token, deadline)
         _track(token)
         started = monotonic()
         observe("admission", started - waiting)
@@ -110,3 +146,9 @@ def permit(url: str) -> Iterator[list[requests.Response]]:
         except Exception:
             # A completed remote mutation must not appear failed because of local cleanup.
             log_exception("runtime", "mpvm.permit.release_failed")
+        else:
+            # Wake the local head of each lane. PostgreSQL still decides the weighted turn.
+            with _lock:
+                for (target, _category), pending in _waiters.items():
+                    if target == endpoint:
+                        next(iter(pending.values())).set()

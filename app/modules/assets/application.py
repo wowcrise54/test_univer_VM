@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +28,7 @@ from ...repositories.asset_cards import cards as cards_repo
 from ...repositories.asset_cards import guard
 from ...repositories.external_operations import ReviewRequired
 from ...services.asset_card_build_jobs import register_asset_card_build_job
+from ...services.asset_card_builder import AssetCardRequestExecutor
 from ...services.execution_mode import external, forward, invoke
 from .contracts import (
     AssetCardAssetQueryRequest,
@@ -84,31 +85,37 @@ class AssetCommands:
             "raw": raw_response,
         }
 
+    @contextmanager
+    def _exclusive_build(
+        self, asset_id: str, payload: AssetCardBuildRequest | AssetCardUpdateRequest,
+    ) -> Iterator[dict[str, Any]]:
+        client, token = self.deps.require_mpvm()
+        docker_pdql = validate_docker_vulnerability_pdql(payload.docker_vulnerability_pdql)
+        with _exclusive_card(asset_id):
+            with closing(AssetCardRequestExecutor(
+                auth=client.auth, token=token, workers=self.deps.CONTAINER.limits.card_requests,
+            )) as executor:
+                try:
+                    card = self.deps.build_asset_card(
+                        client=None, token=token, asset_id=asset_id, request_executor=executor,
+                        timeline_timestamp=payload.timeline_timestamp,
+                        limit_per_collection=payload.limit_per_collection,
+                        max_items_per_collection=payload.max_items_per_collection,
+                        max_depth=payload.max_depth,
+                        docker_vulnerability_pdql=docker_pdql,
+                    )
+                except (MpVmApiError, requests.RequestException) as exc:
+                    raise request_error(exc) from exc
+            yield card
+
     def build_asset_card_endpoint(self, payload: AssetCardBuildRequest) -> dict[str, Any]:
         if forward():
             return invoke("build", payload)
         deps = self.deps
-        client, token = deps.require_mpvm()
         asset_id = payload.asset_id.strip()
         if not asset_id:
             raise ServiceError(status_code=422, detail="asset_id is required")
-        docker_pdql = validate_docker_vulnerability_pdql(payload.docker_vulnerability_pdql)
-
-        with _exclusive_card(asset_id):
-            try:
-                card = deps.build_asset_card(
-                    client=client,
-                    token=token,
-                    asset_id=asset_id,
-                    timeline_timestamp=payload.timeline_timestamp,
-                    limit_per_collection=payload.limit_per_collection,
-                    max_items_per_collection=payload.max_items_per_collection,
-                    max_depth=payload.max_depth,
-                    docker_vulnerability_pdql=docker_pdql,
-                )
-            except (MpVmApiError, requests.RequestException) as exc:
-                raise request_error(exc) from exc
-
+        with self._exclusive_build(asset_id, payload) as card:
             saved_card = cards_repo.upsert_asset_card(card) if payload.save_to_db else None
             if saved_card is not None and (card.get("stats") or {}).get("complete") is not False:
                 deps.CONTAINER.services.remediation.reconcile_asset(str(saved_card["asset_id"]))
@@ -317,23 +324,7 @@ class AssetCommands:
         if not cards_repo.asset_card_exists(asset_id):
             raise ServiceError(status_code=404, detail="Asset card not found in local DB.")
 
-        client, token = deps.require_mpvm()
-        docker_pdql = validate_docker_vulnerability_pdql(payload.docker_vulnerability_pdql)
-        with _exclusive_card(asset_id):
-            try:
-                card = deps.build_asset_card(
-                    client=client,
-                    token=token,
-                    asset_id=asset_id,
-                    timeline_timestamp=payload.timeline_timestamp,
-                    limit_per_collection=payload.limit_per_collection,
-                    max_items_per_collection=payload.max_items_per_collection,
-                    max_depth=payload.max_depth,
-                    docker_vulnerability_pdql=docker_pdql,
-                )
-            except (MpVmApiError, requests.RequestException) as exc:
-                raise request_error(exc) from exc
-
+        with self._exclusive_build(asset_id, payload) as card:
             saved_card = cards_repo.upsert_asset_card(card)
             if (card.get("stats") or {}).get("complete") is False:
                 raise ServiceError(status_code=409, detail="Неполная сборка. Предыдущая карточка не заменена.")

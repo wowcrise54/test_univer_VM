@@ -79,77 +79,90 @@ class AssetTreeSource:
     def _sample(self, key: str) -> bool:
         return crc32(f"{self.timeline_token}|{key}".encode()) % 100 < self.resources.verify_percent
 
-    def metadata_for_types(self, asset_types: list[str]) -> None:
-        ordered_types = list(dict.fromkeys(item for item in asset_types if item and item not in self.schemas))
-        if not ordered_types:
-            return
+    def _use_schema(self, kind: str, schema: AssetMetadata | None) -> None:
+        schema = schema or AssetMetadata({})
+        self.schemas[kind] = schema.windows if self.windows_asset else schema
+        self.metadata_cache[kind] = deepcopy(self.schemas[kind].document)
 
-        owned: dict[str, Future[AssetMetadata | None]] = {}
-        waiting: dict[str, Future[AssetMetadata | None]] = {}
-        ready: dict[str, AssetMetadata] = {}
-        namespace = f"{binding()}:{self.api_url}"
+    def _reserve_metadata(
+        self, kind: str, owned: dict[str, Future[AssetMetadata | None]], waiting: dict[str, Future[AssetMetadata | None]],
+    ) -> None:
+        key = (f"{binding()}:{self.api_url}", kind)
         resources = self.resources
         with resources.lock:
-            now = time.monotonic()
-            for kind in ordered_types:
-                key = (namespace, kind)
-                cached = resources.cache.pop(key, None)
-                if resources.ttl and cached and now - cached[0] < resources.ttl:
-                    # Refresh recency without extending the lifetime of a schema.
-                    resources.cache[key] = cached
-                    ready[kind] = cached[1]
-                elif key in resources.inflight:
-                    waiting[kind] = resources.inflight[key]
-                else:
-                    owned[kind] = resources.inflight[key] = Future()
-        try:
-            self.stats["metadata_cache_hits"] = self.stats.get("metadata_cache_hits", 0) + len(ready)
-            operations = [
-                ("metadata", lambda remote, kind=kind: remote.get_asset_metadata(self.token, kind))
-                for kind in owned
-            ]
-            settled = self.run_operations(operations) if operations else []
-            for (kind, future), (value, error) in zip(owned.items(), settled, strict=True):
-                if (error is not None or not isinstance(value, dict) or not value
-                        or value.get("truncated") or value.get("hasMore")
-                        or ("properties" in value and not isinstance(value["properties"], list))):
-                    self.warn(f"metadata {kind}: {error or 'invalid response'}")
-                    continue
-                self.stats["metadata_requests"] += 1
-                schema = ready[kind] = AssetMetadata(value)
-                if resources.ttl:
-                    with resources.lock:
-                        resources.cache[namespace, kind] = (time.monotonic(), schema)
-                        if len(resources.cache) > 128:
-                            resources.cache.pop(next(iter(resources.cache)))
-                future.set_result(schema)
-        finally:
-            with resources.lock:
-                for kind in owned:
-                    resources.inflight.pop((namespace, kind), None)
-            for future in owned.values():
-                if not future.done():
-                    future.set_result(None)
-
-        for kind, future in waiting.items():
-            while True:
-                if self.request_executor and self.request_executor.cancel_event.is_set():
-                    raise AssetCardBuildCancelled("Asset card build was cancelled.")
-                try:
-                    shared = future.result(timeout=0.25)
-                    break
-                except TimeoutError:
-                    continue
-            if shared is None:
-                self.warn(f"metadata {kind}: unavailable after concurrent load")
+            cached = resources.cache.pop(key, None)
+            if resources.ttl and cached and time.monotonic() - cached[0] < resources.ttl:
+                resources.cache[key] = cached
+            elif key in resources.inflight:
+                waiting[kind] = resources.inflight[key]
+                return
             else:
-                ready[kind] = shared
-                self.stats["metadata_shared_loads"] = self.stats.get("metadata_shared_loads", 0) + 1
+                owned[kind] = resources.inflight[key] = Future()
+                return
+        self.stats["metadata_cache_hits"] = self.stats.get("metadata_cache_hits", 0) + 1
+        self._use_schema(kind, cached[1])
 
-        for kind in ordered_types:
-            schema = ready.get(kind) or AssetMetadata({})
-            self.schemas[kind] = schema.windows if self.windows_asset else schema
-            self.metadata_cache[kind] = deepcopy(self.schemas[kind].document)
+    def _publish_metadata(
+        self, kind: str, owned: dict[str, Future[AssetMetadata | None]], schema: AssetMetadata | None,
+    ) -> None:
+        key = (f"{binding()}:{self.api_url}", kind)
+        resources = self.resources
+        with resources.lock:
+            if schema and resources.ttl:
+                resources.cache[key] = (time.monotonic(), schema)
+                if len(resources.cache) > 128:
+                    resources.cache.pop(next(iter(resources.cache)))
+            resources.inflight.pop(key, None)
+        owned.pop(kind).set_result(schema)
+
+    def _metadata_result(
+        self, kind: str, owned: dict[str, Future[AssetMetadata | None]], value: Any, error: Exception | None,
+    ) -> None:
+        schema = None
+        if (error is not None or not isinstance(value, dict) or not value
+                or value.get("truncated") or value.get("hasMore")
+                or ("properties" in value and not isinstance(value["properties"], list))):
+            self.warn(f"metadata {kind}: {error or 'invalid response'}")
+        else:
+            self.stats["metadata_requests"] += 1
+            schema = AssetMetadata(value)
+        self._publish_metadata(kind, owned, schema)
+        self._use_schema(kind, schema)
+
+    def _wait_metadata(self, kind: str, future: Future[AssetMetadata | None]) -> None:
+        while True:
+            if self.request_executor and self.request_executor.cancel_event.is_set():
+                raise AssetCardBuildCancelled("Asset card build was cancelled.")
+            try:
+                shared = future.result(timeout=0.25)
+                break
+            except TimeoutError:
+                continue
+        if shared is None:
+            self.warn(f"metadata {kind}: unavailable after concurrent load")
+        else:
+            self.stats["metadata_shared_loads"] = self.stats.get("metadata_shared_loads", 0) + 1
+        self._use_schema(kind, shared)
+
+    def metadata_for_types(self, asset_types: list[str]) -> None:
+        owned: dict[str, Future[AssetMetadata | None]] = {}
+        waiting: dict[str, Future[AssetMetadata | None]] = {}
+        try:
+            for kind in dict.fromkeys(asset_types):
+                if kind and kind not in self.schemas:
+                    self._reserve_metadata(kind, owned, waiting)
+            if owned:
+                operations = [
+                    ("metadata", lambda remote, kind=kind: remote.get_asset_metadata(self.token, kind))
+                    for kind in owned
+                ]
+                for kind, (value, error) in zip(list(owned), self.run_operations(operations), strict=True):
+                    self._metadata_result(kind, owned, value, error)
+        finally:
+            for kind in list(owned):
+                self._publish_metadata(kind, owned, None)
+        for kind, future in waiting.items():
+            self._wait_metadata(kind, future)
 
     def run_operations(
         self,
@@ -177,7 +190,7 @@ class AssetTreeSource:
                 value, error = self.run_operations([operation])[0]
                 yield index, value, error
 
-    def _node_result(self, spec: dict[str, Any], value: Any, error: Exception | None) -> None:
+    def _node_result(self, spec: dict[str, Any], value: Any, error: Exception | None) -> dict[str, Any] | None:
         key = f"{spec['type']}|{spec['id']}"
         if error is not None:
             self.warn(f"node {spec['path']} ({spec['type']}/{spec['id']}): {error}")
@@ -187,8 +200,11 @@ class AssetTreeSource:
             if (value.get("objectId") != spec["id"] or value.get("type") != spec["type"]
                     or not isinstance(value.get("data"), dict) or value.get("truncated") or value.get("hasMore")):
                 self.warn(f"node {spec['path']}: incomplete or mismatched response")
+            else:
+                return value
         else:
             self.warn(f"node {spec['path']}: invalid response")
+        return None
 
     def _checks(self, kind: str) -> dict[str, int]:
         return self.stats.setdefault("full_node_checks", {}).setdefault(
@@ -325,18 +341,42 @@ class AssetTreeSource:
         for spec in collections:
             queue_collection(spec)
 
-        # One outstanding page per collection. A completed page immediately
-        # makes its children and next offset eligible for the same worker pool.
-        for index, response, error in self._completions(operations):
+        owned: dict[str, Future[AssetMetadata | None]] = {}
+        waiting: dict[str, Future[AssetMetadata | None]] = {}
+        deferred: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+
+        def finish_node(index: int, node: dict[str, Any] | None) -> None:
+            ref = tasks[index][0]
+            if index in probes:
+                check_probe(probes.pop(index), ref, node)
+            if node is not None:
+                expand_ready(ref, node)
+
+        def finish_type(kind: str) -> None:
+            for index, node in deferred.pop(kind):
+                finish_node(index, node)
+
+        def handle(index: int, response: Any, error: Exception | None) -> None:
             spec, page = tasks[index]
+            if "metadata" in spec:
+                kind = spec["metadata"]
+                self._metadata_result(kind, owned, response, error)
+                finish_type(kind)
+                return
             if page is None:
-                self._node_result(spec, response, error)
-                if index in probes:
-                    check_probe(probes.pop(index), spec, response)
-                if (error is None and isinstance(response, dict) and response.get("objectId") == spec["id"]
-                        and response.get("type") == spec["type"] and isinstance(response.get("data"), dict)):
-                    expand_ready(spec, response)
-                continue
+                node = self._node_result(spec, response, error)
+                kind = spec["type"]
+                if self.request_executor and kind not in self.schemas and node is not None:
+                    if kind not in deferred:
+                        self._reserve_metadata(kind, owned, waiting)
+                        if kind in owned:
+                            tasks.append(({"metadata": kind}, None))
+                            operations.append(("metadata", lambda remote: remote.get_asset_metadata(self.token, kind)))
+                    if kind not in self.schemas:
+                        deferred.setdefault(kind, []).append((index, node))
+                        return
+                finish_node(index, node)
+                return
             if error is not None:
                 page.error = str(error) or type(error).__name__
             elif not valid_collection_response(response):
@@ -361,10 +401,27 @@ class AssetTreeSource:
                 self.warn(f"collection {spec['path']} offset {page.offset}: {page.error}")
             elif not page.done:
                 queue_page(spec, page)
-                continue
+                return
             if spec.get("has_items") is False and page.offset:
                 self.stats["empty_collection_mismatches"] = self.stats.get("empty_collection_mismatches", 0) + 1
                 if skip_empty:
                     self.warn(f"collection {spec['path']}: nonempty despite hasItems=false")
             spec["reported_count"] = page.total
             spec["truncated"] = bool(page.error)
+
+        # Drain our own requests before waiting on another card, so two collectors
+        # owning different types can never block each other's metadata publication.
+        try:
+            offset = 0
+            while operations:
+                for index, response, error in self._completions(operations):
+                    handle(offset + index, response, error)
+                operations.clear()
+                offset = len(tasks)
+                for kind, future in waiting.items():
+                    self._wait_metadata(kind, future)
+                    finish_type(kind)
+                waiting.clear()
+        finally:
+            for kind in list(owned):
+                self._publish_metadata(kind, owned, None)

@@ -87,6 +87,61 @@ def test_cancel_after_refill_stops_new_requests_and_keeps_manual_progress(monkey
     assert executor.request_counts == {"vulnerability_collection": 2}
 
 
+def test_http_timing_combines_workers_before_computing_p95(monkeypatch):
+    from array import array
+    from contextlib import nullcontext
+
+    import requests
+    from urllib3.exceptions import ReadTimeoutError
+
+    from app.diagnostics import DiagnosticSession
+    from app.mpvm.transport import LimitedSession
+    from app.services import asset_card_builder as builder
+    from app.services import mpvm_capacity
+
+    client = SimpleNamespace(session=LimitedSession())
+    resources = AssetResources(client_factory=lambda _: client)
+    monkeypatch.setattr(builder, "resources", lambda: resources)
+    monkeypatch.setattr(mpvm_capacity, "permit", lambda _: nullcontext([]))
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b"{}"
+    response.raw = SimpleNamespace(retries=SimpleNamespace(history=[
+        SimpleNamespace(status=429), SimpleNamespace(status=None, error=ReadTimeoutError(None, "/", "slow")),
+    ]))
+    monkeypatch.setattr(DiagnosticSession, "_send_request", lambda *_a, **_kw: response)
+    executor = builder.AssetCardRequestExecutor(auth=None, token="", workers=2)
+
+    def request(remote):
+        return remote.session.get("https://fixture.invalid")
+
+    def timeout(*_args, **_kwargs):
+        raise requests.Timeout("test timeout")
+
+    try:
+        assert executor.call(request).status_code == 200
+        monkeypatch.setattr(DiagnosticSession, "_send_request", timeout)
+        with pytest.raises(requests.Timeout):
+            executor.call(request)
+        monkeypatch.setattr(mpvm_capacity, "permit", timeout)
+        with pytest.raises(requests.Timeout):
+            executor.call(request)
+        http = executor.telemetry()["http"]
+        assert http["timed_calls"] == 2 and http["requests"] == 3
+        assert http["responses_429"] == 1 and http["rate_limited"] == 0
+        assert http["timeouts"] == 2 and http["permit_timeouts"] == 1
+        assert http["errors"] == http["retries"] == 2
+        other = LimitedSession()
+        assert other.http_samples_us is None
+        client.session.http_samples_us = array("Q", [1000] * 18)
+        other.http_samples_us = array("Q", [5000, 17000])
+        executor._clients.append(SimpleNamespace(session=other))
+        combined = executor.telemetry()["http"]
+        assert combined["p95_ms"] == 5 and combined["mean_ms"] == 2
+    finally:
+        executor.close()
+
+
 def test_nested_rows_keep_indices_and_parent_without_technical_fields():
     rows = CardRows([])
     rows.add_embedded_data_rows({
@@ -557,6 +612,83 @@ def test_slow_collection_does_not_block_another_page_or_child(monkeypatch):
     assert not warnings
     assert [c["fetched_count"] for c in collections] == [1, 2]
     assert executor.discovered == executor.completed == 6
+
+
+def test_slow_type_description_does_not_stall_ready_collections(monkeypatch):
+    from app.services import asset_card_builder as builder
+
+    started, ready = threading.Event(), threading.Event()
+
+    def metadata(_token, kind):
+        if kind == "Slow":
+            started.set()
+            assert ready.wait(3), "unrelated collection stalled behind metadata"
+        return {"properties": []}
+
+    def node(_t, kind, obj, _point):
+        if kind == "Fast":
+            assert started.wait(3)
+        return {"type": kind, "objectId": obj, "data": {"files": {"hasItems": True}}}
+
+    def collection(*args, **kwargs):
+        ready.set()
+        return {"items": [1], "count": 1}
+
+    client = SimpleNamespace(get_asset_metadata=metadata, get_asset_tree_node=node,
+                             get_asset_tree_collection=collection, session=SimpleNamespace(close=lambda: None))
+    resources = AssetResources(semaphore=threading.BoundedSemaphore(2), client_factory=lambda _: client)
+    monkeypatch.setattr(builder, "resources", lambda: resources)
+    executor = builder.AssetCardRequestExecutor(auth=None, token="", workers=2)
+    adapter, warnings = source(executor=executor, resources=resources)
+    root = {"type": "Host", "objectId": "h", "data": {
+        "a": {"type": "Slow", "objectId": "a"}, "b": {"type": "Fast", "objectId": "b"},
+    }}
+    collections = []
+    try:
+        traverse_tree(adapter, root, "h", 4, [], collections, [])
+    finally:
+        executor.close()
+    assert not warnings and not resources.inflight
+    assert executor.discovered == executor.completed == 7
+    assert [group["path"] for group in collections] == ["asset.a.files", "asset.b.files"]
+
+
+def test_queued_schema_waits_for_peer_then_resumes_nested_reads(monkeypatch):
+    from app.mpvm.asset_metadata import AssetMetadata
+    from app.services import asset_card_builder as builder
+
+    peer = Future()
+
+    def metadata(_token, kind):
+        assert kind != "Shared"
+        if kind == "Local":
+            peer.set_result(AssetMetadata({"properties": []}))
+        return {"properties": []}
+
+    client = SimpleNamespace(
+        get_asset_metadata=metadata,
+        get_asset_tree_node=lambda _t, kind, obj, _p: {
+            "type": kind, "objectId": obj, "data": {"files": {"hasItems": True}} if kind == "Shared" else {},
+        },
+        get_asset_tree_collection=lambda *_a, **_kw: {"items": [{"type": "Local", "objectId": "c"}], "count": 1},
+        session=SimpleNamespace(close=lambda: None),
+    )
+    resources = AssetResources(client_factory=lambda _: client)
+    monkeypatch.setattr(builder, "resources", lambda: resources)
+    executor = builder.AssetCardRequestExecutor(auth=None, token="", workers=1)
+    adapter, warnings = source(executor=executor, resources=resources)
+    resources.inflight[f"{binding()}:{adapter.api_url}", "Shared"] = peer
+    root = {"type": "Host", "objectId": "h", "data": {
+        "a": {"type": "Shared", "objectId": "a"}, "b": {"type": "Local", "objectId": "b"},
+    }}
+    nodes = []
+    try:
+        traverse_tree(adapter, root, "h", 4, nodes, [], [])
+    finally:
+        executor.close()
+    assert not warnings and adapter.stats["metadata_shared_loads"] == 1
+    assert executor.discovered == executor.completed == 6
+    assert [node["path"] for node in nodes] == ["asset.a", "asset.a.files[0]", "asset.b"]
 
 
 def test_ready_branches_cross_levels_and_keep_the_canonical_path(monkeypatch):

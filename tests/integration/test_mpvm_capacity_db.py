@@ -4,7 +4,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from uuid import uuid4
 
 import pytest
@@ -253,3 +253,33 @@ def test_timeout_and_independent_endpoints(test_db, monkeypatch):
                     pytest.fail("over limit")
     with connect() as conn:
         assert not conn.execute("SELECT 1 FROM mpvm_permits").fetchone()
+    assert not gate._waiters
+
+
+def test_local_release_wakes_waiter_before_poll_and_rechecks_in_postgres(test_db, monkeypatch):
+    parked = Event()
+    url = "https://local-release.example"
+
+    class WaitForSignal(Event):
+        def wait(self, timeout=None):
+            parked.set()
+            assert super().wait(3), "local release did not wake the waiter"
+            return True
+
+    def queued_request():
+        with gate.permit(url):
+            with connect() as conn:
+                return conn.execute("SELECT running FROM mpvm_permits").fetchall()
+
+    monkeypatch.setattr(gate, "CEILING", 1)
+    monkeypatch.setattr(gate, "Event", WaitForSignal)
+    with ThreadPoolExecutor(1) as pool:
+        with gate.permit(url):
+            pending = pool.submit(queued_request)
+            assert parked.wait(3)
+            with gate.permit("https://another.example"):
+                pass
+            with gate._lock:
+                assert not next(iter(gate._waiters[(gate.origin(url), lane.get())].values())).is_set()
+        assert pending.result(timeout=5) == [{"running": True}]
+    assert not gate._waiters

@@ -4,10 +4,12 @@ import logging
 import re
 import threading
 import time
+from array import array
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextvars import copy_context
 from datetime import UTC, datetime
+from math import ceil
 from queue import SimpleQueue
 from typing import Any
 
@@ -27,6 +29,7 @@ from ..mpvm.common import (
     first_present,
 )
 from ..mpvm.endpoints import DOCKER_VULNERABILITY_PDQL
+from ..mpvm.transport import LimitedSession
 from ..mpvm_lanes import WorkloadExecutor as ThreadPoolExecutor
 from .asset_vulnerability_snapshot import AssetCardBuildCancelled as AssetCardBuildCancelled
 from .asset_vulnerability_snapshot import build_asset_vulnerability_snapshot as build_asset_vulnerability_snapshot
@@ -68,6 +71,8 @@ class AssetCardRequestExecutor:
         client = getattr(self._worker_state, "client", None)
         if client is None:
             client = (self.resources.client_factory or MpVmClient)(self.auth)
+            if isinstance(client.session, LimitedSession):
+                client.session.http_samples_us = array("Q")
             self._worker_state.client = client
             with self._clients_lock:
                 self._clients.append(client)
@@ -236,12 +241,23 @@ class AssetCardRequestExecutor:
 
     def telemetry(self) -> dict[str, Any]:
         with self._progress_lock, self._telemetry_lock:
-            http = {"requests": 0, "retries": 0, "errors": 0, "rate_limited": 0, "permit_wait_us": 0, "http_us": 0}
+            http: dict[str, Any] = {
+                "requests": 0, "retries": 0, "errors": 0, "rate_limited": 0, "permit_wait_us": 0, "http_us": 0,
+                "timeouts": 0, "permit_timeouts": 0, "responses_429": 0,
+            }
+            samples: list[int] = []
             for client in self._clients:
+                if isinstance(client.session, LimitedSession) and client.session.http_samples_us is not None:
+                    samples.extend(client.session.http_samples_us)
                 telemetry = getattr(client.session, "telemetry", None)
                 snapshot = telemetry() if callable(telemetry) else {}
                 for key in http:
                     http[key] += int(snapshot.get(key) or 0)
+            if samples:
+                samples.sort()
+                http["timed_calls"] = len(samples)
+                http["mean_ms"] = round(sum(samples) / len(samples) / 1000, 2)
+                http["p95_ms"] = round(samples[ceil(0.95 * len(samples)) - 1] / 1000, 2)
             return {
                 "peak_active_requests": self.peak_active,
                 "queue_wait_ms": round(self.queue_wait_ms, 2),

@@ -26,6 +26,7 @@ def client():
 @pytest.fixture
 def container():
     fake = MagicMock(name="CONTAINER")
+    fake.limits.card_requests = 6
     with patch.object(main.runtime, "CONTAINER", fake):
         yield fake
 
@@ -107,6 +108,10 @@ def test_build_card_saves_reconciles_and_snapshots(client, mpvm, container):
         saved = client.post("/api/asset-cards/build", json={"asset_id": " a1 "}).json()
         unsaved = client.post("/api/asset-cards/build", json={"asset_id": "a1", "save_to_db": False}).json()
     assert saved["saved"] is True and build.call_args.kwargs["asset_id"] == "a1"
+    executor = build.call_args.kwargs["request_executor"]
+    assert executor.worker_count == 6 and executor.auth is mpvm.auth
+    with pytest.raises(RuntimeError, match="shutdown"):
+        executor.submit(lambda _: None)
     assert unsaved["saved"] is False and unsaved["saved_card"] is None
     upsert.assert_called_once()
     container.services.remediation.reconcile_asset.assert_called_once_with("a1")
